@@ -1,198 +1,112 @@
-# Rust Architecture
+# Architecture
 
-Skiff is a Rust implementation with deterministic consensus logic and
-replaceable storage and transport implementations.
-
-## Goals
-
-- Keep consensus state deterministic and independent of sockets, threads, wall
-  clocks, and filesystems.
-- Sustain approximately 1 Gbit/s multicast replication on the RK1 cluster.
-- Never acknowledge replication beyond a locally durable contiguous WAL prefix.
-- Bound memory, files, recovery work, and backpressure explicitly.
-- Test protocol behavior deterministically before using real network or storage.
+Skiff is a small deterministic consensus implementation. Consensus policy lives
+in one place, and the executable only delivers events and executes effects.
 
 ## Workspace
 
 ```text
-crates/skiff-core  Pure replication state and effects
-crates/skiff-storage  Memory storage and checksummed segmented WAL
-crates/skiff-transport Protocol codec, TCP, UDP, multicast, and simulation
-crates/skiff-node  Runtime composition and static-leader integration gate
+skiff-core       deterministic Node, messages, events, and effects
+skiff-storage    memory and file-backed durable state
+skiff-transport  bounded wire codec, UDP, and deterministic simulation
+skiff-node       CLI, synchronous runtime driver, and OTLP telemetry
 ```
 
-`skiff-core` consumes explicit events and returns effects. Tests decide when a
-message arrives and when storage becomes durable. The core has no async runtime
-or operating-system dependency.
-
-`skiff-storage` defines log and hard-state capabilities. `MemoryStorage` supports
-portable deterministic tests. `SegmentedWal` reports a durable contiguous index
-only after a two-phase checkpoint: record bytes complete `fdatasync`, then the
-alternate durable-header generation completes a second `fdatasync`.
-
-`skiff-transport` owns both protocol framing and delivery. It defines the bounded
-MTU-1500 datagram, validates protocol identity, lengths, fields, and CRC32C, and
-provides framed TCP, portable UDP/multicast, deterministic simulation, and Linux
-batched datagram primitives. The portable path runs on macOS and Linux; Linux
-batching and CPU affinity remain optional platform optimizations.
-
-`skiff-node` currently supplies the first integration gate: a static leader
-persists locally while multicasting to one or two followers. Each follower feeds
-decoded appends through `skiff-core` to a bounded WAL worker and emits cumulative
-unicast acknowledgements only from durable-completion events. With two followers,
-the leader validates and tracks each peer independently and commits the highest
-current-term index held by a durable voter majority. Subsequent appends propagate
-that commit index, and a terminal retransmission propagates the final commit.
-This is a fixed-leader benchmark gate, not complete Raft.
-
-The second voter is configured with `--second-follower-id` and
-`--second-follower-ip`; omitting both preserves the two-node benchmark. The two
-options must appear together, and all voter IDs and follower IPs must be unique.
-
-The follower reports a detected sequence gap with a coalesced, checksummed
-`RepairRequest` carrying the exact missing index and its separate durable index.
-The leader validates the request against peer identity, source, term, and its
-highest sent index before retransmitting that entry. Durable lag never triggers
-repair and received progress never advances commit. The static benchmark can
-regenerate an entry because every command is identical; production catch-up
-must read the actual entry from the WAL and send it peer-to-peer rather than
-multicasting repairs.
-
-## Telemetry
-
-`skiff-node` exports bounded OTLP metrics when either
-`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
-Export uses OTLP/HTTP protobuf from a background SDK thread every five seconds;
-short runs explicitly flush at completion. With neither variable set, telemetry
-is a no-op. These are push-based metrics: Prometheus stores the Collector's
-forwarded samples and does not scrape `skiff-node`. For the cluster LGTM
-collector:
-
-```sh
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://10.43.109.52:4318
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-```
-
-Use `http://lgtm.telemetry.svc.cluster.local:4318` instead when running inside
-the Kubernetes cluster. The collector currently has no node-local listener, so
-`127.0.0.1:4318` is not a valid endpoint.
-
-Grafana is available at `http://grafana.turing.local` or through the fallback
-NodePort at `http://192.168.1.165:30030`. The provisioned dashboard is **Skiff
-Static Durable Replication** (`skiff-static-durable`). Its source of truth is
-`cluster/turing/k8s/observability/dashboards/skiff-overview.json`.
-
-Metrics cover sent or accepted entries, malformed packets, sequence gaps,
-repairs, pacing lateness and resynchronization, WAL groups and duration, WAL
-in-flight work, retained/reordered data, durable prefixes, commit index, and run
-completion. Role and node ID are resource attributes rather than per-record
-labels. Instrumentation records once per send batch, receive batch, or WAL
-group; it deliberately emits no per-packet logs or spans.
-
-## Segmented WAL
-
-The production default is a 1 GiB segment. Segment files are physically
-preallocated with `posix_fallocate` on Linux. At 75% usage, a background worker
-preallocates the next `.prep` segment so allocation is normally outside the
-rollover path.
-
-Each committed segment contains:
+The dependency direction is one way:
 
 ```text
-4 KiB header region
-  two checksummed generation slots
-  segment ID, first index, capacity
-  durable index and durable byte offset
-
-aligned records
-  format magic and bounded total length
-  log index and term
-  command length and bytes
-  CRC32C
-  commit magic and repeated log index
+skiff-node -> skiff-core
+           -> skiff-storage -> skiff-core
+           -> skiff-transport -> skiff-core
 ```
 
-The record flush completes before publishing its alternate header slot, so a
-valid newer generation cannot reference record bytes from an interrupted first
-phase. Recovery selects the newest valid generation, validates every record
-through its durable offset, and ignores bytes beyond it. Corruption inside the
-durable prefix is fatal rather than silently truncating acknowledged state.
+`skiff-core` has no operating-system, filesystem, clock, thread, or socket
+dependency.
 
-The WAL holds a nonblocking exclusive lock on `writer.lock` for its lifetime.
-Storage errors after writing begins poison that instance; callers must stop and
-restart through recovery rather than continue from ambiguous partial progress.
+## Core
 
-The next segment is activated by writing and synchronizing its initial header,
-renaming `.prep` to `.wal`, and synchronizing the directory. Rotation first
-synchronizes the completed segment.
+`skiff_core::Node` is the only consensus state machine. It owns:
 
-## Persistent Hard State
+- term, vote, role, and recognized leader;
+- voter membership and candidate votes;
+- log entries and follower progress;
+- durable, committed, apply-requested, and applied indexes.
 
-`skiff-storage` provides `HardStateStore` for the Raft `current_term` and
-`voted_for` fields. It deliberately uses explicit byte encoding rather than an
-mmapped Rust struct. The fixed 8 KiB `hard-state` file contains two checksummed
-4 KiB copies with format versions and monotonically increasing generations.
+All state changes enter through `Node::step(Event)` and return `Effect` values.
+The runtime must complete hard-state persistence before dependent messages are
+sent, make log entries durable before successful append responses, and confirm
+application before `applied_index` advances.
 
-Each update writes the inactive copy with `pwrite`, calls `fdatasync`, writes the
-same generation to the second copy, and calls `fdatasync` again before returning.
-Publishing both copies prevents corruption of one post-sync slot from reverting
-the node to an older term or vote. Recovery accepts a complete newer first copy
-after a crash interrupted the second publication, ignores a torn first copy,
-and fails if neither copy is valid or equal generations disagree.
+The canonical RPC model contains `RequestVote`, `VoteResponse`, `AppendEntries`,
+and `AppendResponse`. Heartbeats are empty `AppendEntries` messages. Catch-up is
+streamed one entry at a time so core effects remain within the datagram bound.
 
-Initial creation writes and synchronizes both copies in `hard-state.prep`, then
-renames it and synchronizes the directory. A separate `hard-state.lock` prevents
-multiple hard-state writers while allowing the same node to hold the segmented
-WAL's `writer.lock`. Storage failures poison the open store until restart and
-recovery. Terms cannot regress; a vote cannot change or be cleared within its
-term, while entering a higher term can atomically clear or replace the vote.
-Historical RK1 hardware results are retained in the `barge` repository; fleet
-p99 was at most 2.11 ms for the complete two-`fdatasync` transition.
+## Storage
 
-## Elections
+The `Storage` interface is shared by `MemoryStorage` and `FileStorage`. It covers
+recovery, hard-state persistence, contiguous log append, durability, and indexed
+reads. `FileStorage` combines the segmented WAL and hard-state file and publishes
+a synchronized initialization manifest so missing WAL segments are fatal rather
+than interpreted as a fresh node.
 
-`skiff-core::Election` is a deterministic election state machine with explicit
-election timeout, heartbeat timeout, message, and hard-state completion events.
-It emits persistence, send, and timer-reset effects. A campaign persists the new
-term and self-vote before sending `RequestVote`; a granted vote is persisted
-before its response; and a higher term is persisted before stepping down or
-accepting its leader. Candidate logs are compared lexicographically by last term
-and index. Votes are deduplicated against the fixed voter set, and a majority
-promotes a candidate to leader and starts heartbeats.
+The segmented WAL uses checksummed records and alternating durable header
+generations. Record bytes are synchronized before the header generation that
+publishes their durable prefix. Recovery rejects corruption inside that prefix
+and ignores bytes beyond it. Linux uses `posix_fallocate`; macOS attempts
+`F_PREALLOCATE` before setting the segment length.
 
-`skiff-transport` provides checksummed `RequestVote`, `VoteResponse`, and `Heartbeat`
-datagrams. The `skiff-node election` hardware gate binds each node to a unicast
-address and accepts a message only when its packet sender and UDP source both
-match a configured `--peer ID@IP:PORT`. Election deadlines are randomized per
-node and generation within configured bounds. Every persistence effect is
-completed synchronously through `HardStateStore` before dependent packets are
-sent.
+Durable suffix truncation is not implemented. Conflicting retained entries are
+rejected until storage and core can replace a suffix atomically.
 
-The hardware gate elected node 1 in term 1, re-elected node 2 in term 2 with node
-1 offline, converged deliberately divergent persisted terms, and made a stale
-node durably adopt term 4 and follow the active leader. Historical results are
-retained in the `barge` repository.
+## Transport
 
-## Current Correctness Boundary
+`DatagramTransport` is implemented by portable `UdpTransport` and
+`SimulatedTransport`. Both are used through the same interface by the runtime and
+tests. Platform syscall details are not public API.
 
-The Rust core currently implements deterministic follower append, durability,
-acknowledgement, and ordered application behavior. `LeaderProgress` tracks a
-fixed voter set, rejects stale-term and unknown-voter progress, selects a durable
-majority index, and enforces Raft's current-term commit rule. Conflicting retained
-entries are rejected because durable suffix truncation is not implemented yet.
-This is deliberately safer than claiming incomplete conflict repair.
+The versioned codec maps `skiff_core::Message` losslessly into a checksummed UDP
+payload bounded to 1452 bytes, which avoids IPv6 fragmentation on a 1500-byte
+MTU. Sender identity is established by the runtime's exact configured source
+address mapping; cryptographic peer authentication is not implemented.
 
-It is not complete Raft. The election gate is not yet joined to multicast append
-and quorum commit in one dynamic-role service. Leader state-machine application,
-safe conflict repair, snapshots, and crash/restart state-machine replay also
-remain required before fault-tolerance claims.
+## Runtime
 
-## Next Slices
+`skiff-node` has one mode. It recovers `Node` from `Storage`, receives and
+authenticates datagrams, executes persistence/send/timer/application effects,
+and feeds completions back into core. Persistence is currently synchronous,
+which keeps completion ordering explicit and avoids an asynchronous operation-ID
+layer.
 
-1. Replace the benchmark's exact-index multicast repair with peer-specific
-   unicast or TCP catch-up backed by actual WAL entries.
-2. Build the complete node harness on the deterministic transport and memory
-   storage to cover partitions, delay, duplication, crashes, and restarts.
-3. Join elections to dynamic-role append/commit processing and complete Raft
-   conflict rules.
-4. Add checksummed snapshots and whole-segment compaction.
+Outbound traffic is bounded by datagram count and bytes. Empty heartbeats can be
+coalesced under backpressure; entry-bearing messages and responses cannot.
+
+The runtime records low-cardinality OpenTelemetry metrics at real event,
+effect, persistence, application, receive/send, and queue transitions. Node ID
+is a resource attribute and role is a gauge. Export is enabled only when an OTLP
+metrics endpoint environment variable is present; otherwise telemetry is a
+zero-cost optional path with no exporter. Timed completion and runtime failures
+both publish shutdown status and synchronously flush the provider.
+
+Commands currently have no application semantics. The runtime uses an explicit
+contiguous application boundary so completion is honest, but a real state
+machine and persisted application progress remain required.
+
+## Correctness Boundary
+
+Implemented:
+
+- durable term and vote transitions before dependent sends;
+- elections and role changes in the same state machine as replication;
+- durable follower acknowledgements;
+- current-term quorum commit;
+- explicit application completion;
+- deterministic transport and memory storage;
+- file recovery with corruption and missing-WAL detection.
+
+Not yet implemented:
+
+- durable conflicting-suffix replacement;
+- persisted commit/application progress and replay;
+- snapshots, compaction, and membership changes;
+- cryptographic peer authentication;
+- a defined command state machine.
