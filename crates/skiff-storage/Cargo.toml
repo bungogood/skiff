@@ -6,13 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-clap.workspace = true
 crc32c.workspace = true
 libc.workspace = true
 skiff-core = { path = "../skiff-core" }
 thiserror.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

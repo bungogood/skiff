@@ -1,5 +1,5 @@
-use skiff_core::{Entry, HardState};
-use skiff_storage::{Error, HardStateStorage, LogStore, MemoryStorage};
+use skiff_core::{Entry, HardState, RecoveredState};
+use skiff_storage::{Error, MemoryStorage, Storage};
 
 fn entry(index: u64) -> Entry {
     Entry {
@@ -12,59 +12,71 @@ fn entry(index: u64) -> Entry {
 #[test]
 fn append_and_sync_have_distinct_durability() {
     let mut storage = MemoryStorage::default();
-    storage.append_batch(&[entry(1), entry(2)]).unwrap();
+    storage.append_log(&[entry(1), entry(2)]).unwrap();
 
-    assert_eq!(storage.last_index(), 2);
-    assert_eq!(storage.durable_index(), 0);
-    assert_eq!(storage.sync().unwrap(), 2);
-    assert_eq!(storage.durable_index(), 2);
+    assert!(storage.recovered_state().log.is_empty());
+    assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
+    assert_eq!(storage.term(2).unwrap(), Some(1));
+    assert_eq!(storage.sync_log().unwrap(), 2);
+    assert_eq!(storage.recovered_state().log, vec![entry(1), entry(2)]);
 }
 
 #[test]
 fn restart_discards_only_the_unsynced_suffix() {
     let mut storage = MemoryStorage::default();
-    storage.append_batch(&[entry(1)]).unwrap();
-    storage.sync().unwrap();
-    storage.append_batch(&[entry(2)]).unwrap();
+    storage.append_log(&[entry(1)]).unwrap();
+    storage.sync_log().unwrap();
+    storage.append_log(&[entry(2)]).unwrap();
 
     let storage = storage.restart();
-    assert_eq!(storage.last_index(), 1);
-    assert_eq!(storage.durable_index(), 1);
-    assert_eq!(
-        storage.entries().cloned().collect::<Vec<_>>(),
-        vec![entry(1)]
-    );
+    assert_eq!(storage.recovered_state().log, vec![entry(1)]);
+    assert_eq!(storage.entries(1..2).unwrap(), vec![entry(1)]);
 }
 
 #[test]
 fn invalid_batch_is_rejected_without_appending_its_prefix() {
     let mut storage = MemoryStorage::default();
     assert!(matches!(
-        storage.append_batch(&[entry(1), entry(3)]),
+        storage.append_log(&[entry(1), entry(3)]),
         Err(Error::NonContiguous {
             expected: 2,
             actual: 3
         })
     ));
-    assert_eq!(storage.last_index(), 0);
+    assert!(storage.recovered_state().log.is_empty());
+    assert_eq!(storage.entry(1).unwrap(), None);
 }
 
 #[test]
 fn hard_state_matches_file_store_transition_rules() {
     let mut storage = MemoryStorage::default();
     storage
-        .persist(HardState {
+        .persist_hard_state(HardState {
             current_term: 2,
             voted_for: Some(1),
         })
         .unwrap();
-    assert_eq!(storage.generation(), 1);
+    assert_eq!(storage.recovered_state().hard_state.current_term, 2);
 
     assert!(matches!(
-        storage.persist(HardState {
+        storage.persist_hard_state(HardState {
             current_term: 2,
             voted_for: Some(2),
         }),
         Err(Error::InvalidHardState(_))
     ));
+}
+
+#[test]
+fn constructs_from_the_core_recovery_model() {
+    let recovered = RecoveredState {
+        hard_state: HardState {
+            current_term: 1,
+            voted_for: Some(2),
+        },
+        log: vec![entry(1)],
+    };
+
+    let storage = MemoryStorage::from_recovered(recovered.clone()).unwrap();
+    assert_eq!(storage.recovered_state(), recovered);
 }

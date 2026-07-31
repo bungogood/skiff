@@ -1,56 +1,205 @@
-use skiff_core::LeaderProgress;
+use skiff_core::{Effect, Event, HardState, Message, Node, Role};
 
-fn new_progress() -> LeaderProgress {
-    LeaderProgress::new(1, 2, [2, 3]).expect("valid three-voter cluster")
+fn leader() -> Node {
+    let mut node = Node::new(1, [2, 3]).unwrap();
+    let state = HardState {
+        current_term: 1,
+        voted_for: Some(1),
+    };
+    node.step(Event::Campaign);
+    node.step(Event::HardStatePersisted(state));
+    node.step(Event::Received {
+        from: 2,
+        message: Message::VoteResponse {
+            term: 1,
+            granted: true,
+        },
+    });
+    assert_eq!(node.role(), Role::Leader);
+    node
 }
 
-#[test]
-fn leader_commits_after_one_follower_is_durable() {
-    let mut progress = new_progress();
-    assert!(progress.record_durable(1, 2, 10));
-    assert!(progress.record_durable(2, 2, 10));
-
-    assert_eq!(progress.advance_commit(|_| Some(2)), 10);
-    assert_eq!(progress.durable_index(3), Some(0));
-}
-
-#[test]
-fn leader_does_not_commit_without_a_durable_majority() {
-    let mut progress = new_progress();
-    assert!(progress.record_durable(2, 2, 10));
-    assert!(progress.record_durable(3, 2, 10));
-
-    assert_eq!(progress.advance_commit(|_| Some(2)), 10);
-
-    let mut progress = new_progress();
-    assert!(progress.record_durable(1, 2, 10));
-    assert_eq!(progress.advance_commit(|_| Some(2)), 0);
-}
-
-#[test]
-fn leader_only_advances_commit_through_a_current_term_entry() {
-    let mut progress = new_progress();
-    for node_id in [1, 2] {
-        assert!(progress.record_durable(node_id, 2, 10));
-    }
-    assert_eq!(progress.advance_commit(|_| Some(1)), 0);
-
-    for node_id in [1, 2] {
-        assert!(progress.record_durable(node_id, 2, 11));
-    }
+fn propose_durable(node: &mut Node) {
+    assert!(matches!(
+        node.step(Event::Propose(b"command".to_vec())).as_slice(),
+        [Effect::PersistLog(entries)] if entries.len() == 1
+    ));
+    let effects = node.step(Event::LogDurable(1));
+    assert_eq!(node.commit_index(), 0);
     assert_eq!(
-        progress.advance_commit(|index| Some(if index == 11 { 2 } else { 1 })),
-        11
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Send {
+                message: Message::AppendEntries { entries, .. }, ..
+            } if entries.len() == 1))
+            .count(),
+        2
     );
 }
 
 #[test]
-fn stale_and_unknown_responses_cannot_advance_progress() {
-    let mut progress = new_progress();
-    assert!(!progress.record_durable(2, 1, 10));
-    assert!(!progress.record_durable(4, 2, 10));
-    assert!(progress.record_durable(1, 2, 10));
+fn leader_commits_after_one_follower_acknowledges_durability() {
+    let mut node = leader();
+    propose_durable(&mut node);
 
-    assert_eq!(progress.advance_commit(|_| Some(2)), 0);
-    assert_eq!(progress.durable_index(2), Some(0));
+    let effects = node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term: 1,
+            accepted: true,
+            match_index: 1,
+            retry_index: 2,
+        },
+    });
+    assert_eq!(node.peer_match_index(2), Some(1));
+    assert_eq!(node.commit_index(), 1);
+    assert_eq!(node.applied_index(), 0);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Apply(_)))
+    );
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            message: Message::AppendEntries {
+                leader_commit: 1,
+                entries,
+                ..
+            },
+            ..
+        } if entries.is_empty()
+    )));
+}
+
+#[test]
+fn leader_does_not_commit_without_its_own_durability() {
+    let mut node = leader();
+    node.step(Event::Propose(b"command".to_vec()));
+    assert!(
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 1,
+                retry_index: 2,
+            },
+        })
+        .is_empty()
+    );
+    assert_eq!(node.commit_index(), 0);
+    assert_eq!(node.peer_match_index(2), Some(0));
+}
+
+#[test]
+fn rejected_append_retries_from_the_follower_supplied_index() {
+    let mut node = leader();
+    propose_durable(&mut node);
+
+    let effects = node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term: 1,
+            accepted: false,
+            match_index: 0,
+            retry_index: 1,
+        },
+    });
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Send {
+            recipient: 2,
+            message: Message::AppendEntries {
+                prev_log_index: 0,
+                entries,
+                ..
+            },
+        }] if entries.len() == 1
+    ));
+}
+
+#[test]
+fn stale_and_unknown_responses_cannot_advance_progress() {
+    let mut node = leader();
+    propose_durable(&mut node);
+    for (from, term) in [(2, 0), (4, 1)] {
+        assert!(
+            node.step(Event::Received {
+                from,
+                message: Message::AppendResponse {
+                    term,
+                    accepted: true,
+                    match_index: 1,
+                    retry_index: 2,
+                },
+            })
+            .is_empty()
+        );
+    }
+    assert_eq!(node.commit_index(), 0);
+    assert_eq!(node.peer_match_index(2), Some(0));
+}
+
+#[test]
+fn heartbeat_timeout_retransmits_a_lost_append() {
+    let mut node = leader();
+    propose_durable(&mut node);
+
+    let effects = node.step(Event::HeartbeatTimeout);
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::Send {
+                    message: Message::AppendEntries { entries, .. },
+                    ..
+                } if entries.len() == 1
+            ))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn catch_up_streams_one_entry_per_accepted_response() {
+    let mut node = leader();
+    for command in [&b"one"[..], &b"two"[..], &b"three"[..]] {
+        node.step(Event::Propose(command.to_vec()));
+    }
+    let initial = node.step(Event::LogDurable(3));
+    assert!(initial.iter().all(|effect| !matches!(
+        effect,
+        Effect::Send {
+            message: Message::AppendEntries { entries, .. },
+            ..
+        } if entries.len() > 1
+    )));
+
+    for (matched, next) in [(1, 2), (2, 3)] {
+        let effects = node.step(Event::Received {
+            from: 2,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: matched,
+                retry_index: matched + 1,
+            },
+        });
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Send {
+                recipient: 2,
+                message: Message::AppendEntries { entries, .. },
+            } if entries.len() == 1 && entries[0].index == next
+        )));
+        assert!(effects.iter().all(|effect| !matches!(
+            effect,
+            Effect::Send {
+                message: Message::AppendEntries { entries, .. },
+                ..
+            } if entries.len() > 1
+        )));
+    }
 }

@@ -1,241 +1,279 @@
-use skiff_core::{Election, ElectionEffect, ElectionEvent, ElectionMessage, HardState, Role};
+use skiff_core::{Effect, Entry, Event, HardState, Message, Node, Role, Timer};
 
-fn election(id: u32) -> Election {
-    Election::new(
-        id,
-        [1, 2, 3].into_iter().filter(|voter| *voter != id),
-        HardState::default(),
-        10,
-        2,
-    )
-    .unwrap()
+fn node(id: u32) -> Node {
+    Node::new(id, [1, 2, 3].into_iter().filter(|peer| *peer != id)).unwrap()
 }
 
-fn persist(election: &mut Election, state: HardState) -> Vec<ElectionEffect> {
-    election.step(ElectionEvent::HardStatePersisted(state))
+fn persist_campaign(node: &mut Node, state: HardState) -> Vec<Effect> {
+    node.step(Event::HardStatePersisted(state))
 }
 
 #[test]
 fn campaign_persists_term_and_self_vote_before_requesting_votes() {
-    let mut election = election(1);
+    let mut node = node(1);
     let state = HardState {
         current_term: 1,
         voted_for: Some(1),
     };
 
     assert_eq!(
-        election.step(ElectionEvent::ElectionTimeout),
-        vec![ElectionEffect::PersistHardState(state)]
+        node.step(Event::Campaign),
+        vec![Effect::PersistHardState(state)]
     );
-    assert_eq!(election.role(), Role::Follower);
-    assert_eq!(election.hard_state(), HardState::default());
+    assert_eq!(node.role(), Role::Follower);
+    assert_eq!(node.hard_state(), HardState::default());
     assert!(
-        election
-            .step(ElectionEvent::Message(ElectionMessage::Heartbeat {
-                leader_id: 2,
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendEntries {
                 term: 1,
-            }))
-            .is_empty()
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entries: Vec::new(),
+            },
+        })
+        .is_empty()
     );
 
-    let effects = persist(&mut election, state);
-    assert_eq!(election.role(), Role::Candidate);
-    assert_eq!(election.hard_state(), state);
-    assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(effect, ElectionEffect::Send { .. }))
-            .count(),
-        2
-    );
-    assert!(effects.contains(&ElectionEffect::ResetElectionTimer));
-}
-
-#[test]
-fn candidate_becomes_leader_after_a_majority_and_sends_heartbeats() {
-    let mut election = election(1);
-    let state = HardState {
-        current_term: 1,
-        voted_for: Some(1),
-    };
-    election.step(ElectionEvent::ElectionTimeout);
-    persist(&mut election, state);
-
-    let effects = election.step(ElectionEvent::Message(ElectionMessage::VoteResponse {
-        voter_id: 2,
-        term: 1,
-        granted: true,
-    }));
-    assert_eq!(election.role(), Role::Leader);
-    assert_eq!(election.leader_id(), Some(1));
+    let effects = persist_campaign(&mut node, state);
+    assert_eq!(node.role(), Role::Candidate);
+    assert_eq!(node.hard_state(), state);
     assert_eq!(
         effects
             .iter()
             .filter(|effect| matches!(
                 effect,
-                ElectionEffect::Send {
-                    message: ElectionMessage::Heartbeat { .. },
+                Effect::Send {
+                    message: Message::RequestVote { .. },
                     ..
                 }
             ))
             .count(),
         2
     );
-    assert!(effects.contains(&ElectionEffect::ResetHeartbeatTimer));
+    assert!(effects.contains(&Effect::ResetTimer(Timer::Election)));
+}
+
+#[test]
+fn candidate_becomes_leader_after_a_majority_and_heartbeats_are_empty_appends() {
+    let mut node = node(1);
+    let state = HardState {
+        current_term: 1,
+        voted_for: Some(1),
+    };
+    node.step(Event::ElectionTimeout);
+    persist_campaign(&mut node, state);
+
+    let effects = node.step(Event::Received {
+        from: 2,
+        message: Message::VoteResponse {
+            term: 1,
+            granted: true,
+        },
+    });
+    assert_eq!(node.role(), Role::Leader);
+    assert_eq!(node.leader_id(), Some(1));
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::Send {
+                    message: Message::AppendEntries { entries, .. },
+                    ..
+                } if entries.is_empty()
+            ))
+            .count(),
+        2
+    );
+    assert!(effects.contains(&Effect::ResetTimer(Timer::Heartbeat)));
 }
 
 #[test]
 fn granted_vote_is_not_sent_before_hard_state_is_persisted() {
-    let mut election = election(1);
-    let request = ElectionMessage::RequestVote {
-        candidate_id: 2,
-        term: 4,
-        last_log_index: 10,
-        last_log_term: 2,
-    };
+    let mut node = node(1);
     let state = HardState {
         current_term: 4,
         voted_for: Some(2),
     };
-
     assert_eq!(
-        election.step(ElectionEvent::Message(request)),
-        vec![ElectionEffect::PersistHardState(state)]
+        node.step(Event::Received {
+            from: 2,
+            message: Message::RequestVote {
+                term: 4,
+                last_log_index: 0,
+                last_log_term: 0,
+            },
+        }),
+        vec![Effect::PersistHardState(state)]
     );
-    assert_eq!(election.hard_state(), HardState::default());
+    assert_eq!(node.hard_state(), HardState::default());
     assert_eq!(
-        persist(&mut election, state),
+        node.step(Event::HardStatePersisted(state)),
         vec![
-            ElectionEffect::Send {
+            Effect::Send {
                 recipient: 2,
-                message: ElectionMessage::VoteResponse {
-                    voter_id: 1,
+                message: Message::VoteResponse {
                     term: 4,
                     granted: true,
                 },
             },
-            ElectionEffect::ResetElectionTimer,
+            Effect::ResetTimer(Timer::Election),
         ]
     );
 }
 
 #[test]
-fn stale_candidate_log_is_rejected_after_persisting_the_higher_term() {
-    let mut election = election(1);
-    let state = HardState {
-        current_term: 4,
+fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
+    let mut node = node(1);
+    let entry = Entry {
+        index: 1,
+        term: 1,
+        command: b"one".to_vec(),
+    };
+    let term_one = HardState {
+        current_term: 1,
+        voted_for: None,
+    };
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendEntries {
+            term: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: 0,
+            entries: vec![entry],
+        },
+    });
+    node.step(Event::HardStatePersisted(term_one));
+    node.step(Event::LogDurable(1));
+
+    let term_two = HardState {
+        current_term: 2,
         voted_for: None,
     };
     assert_eq!(
-        election.step(ElectionEvent::Message(ElectionMessage::RequestVote {
-            candidate_id: 2,
-            term: 4,
-            last_log_index: 100,
-            last_log_term: 1,
-        })),
-        vec![ElectionEffect::PersistHardState(state)]
+        node.step(Event::Received {
+            from: 2,
+            message: Message::RequestVote {
+                term: 2,
+                last_log_index: 0,
+                last_log_term: 0,
+            },
+        }),
+        vec![Effect::PersistHardState(term_two)]
     );
     assert_eq!(
-        persist(&mut election, state),
-        vec![ElectionEffect::Send {
-            recipient: 2,
-            message: ElectionMessage::VoteResponse {
-                voter_id: 1,
-                term: 4,
-                granted: false,
+        node.step(Event::HardStatePersisted(term_two)),
+        vec![
+            Effect::Send {
+                recipient: 2,
+                message: Message::VoteResponse {
+                    term: 2,
+                    granted: false,
+                },
             },
-        }]
+            Effect::ResetTimer(Timer::Election),
+        ]
     );
 }
 
 #[test]
-fn node_cannot_vote_for_two_candidates_in_one_term() {
-    let mut election = Election::new(
-        1,
-        [2, 3],
-        HardState {
-            current_term: 7,
-            voted_for: Some(2),
-        },
-        0,
-        0,
-    )
-    .unwrap();
-
-    let effects = election.step(ElectionEvent::Message(ElectionMessage::RequestVote {
-        candidate_id: 3,
-        term: 7,
-        last_log_index: 0,
-        last_log_term: 0,
-    }));
-    assert_eq!(
-        effects,
-        vec![ElectionEffect::Send {
-            recipient: 3,
-            message: ElectionMessage::VoteResponse {
-                voter_id: 1,
-                term: 7,
-                granted: false,
-            },
-        }]
-    );
-    assert_eq!(election.hard_state().voted_for, Some(2));
-}
-
-#[test]
-fn higher_term_heartbeat_is_persisted_before_step_down() {
-    let mut election = election(1);
+fn higher_term_append_is_persisted_before_leader_is_accepted() {
+    let mut node = node(1);
     let campaign = HardState {
         current_term: 1,
         voted_for: Some(1),
     };
-    election.step(ElectionEvent::ElectionTimeout);
-    persist(&mut election, campaign);
-    election.step(ElectionEvent::Message(ElectionMessage::VoteResponse {
-        voter_id: 2,
-        term: 1,
-        granted: true,
-    }));
-    assert_eq!(election.role(), Role::Leader);
+    node.step(Event::Campaign);
+    node.step(Event::HardStatePersisted(campaign));
+    node.step(Event::Received {
+        from: 2,
+        message: Message::VoteResponse {
+            term: 1,
+            granted: true,
+        },
+    });
 
+    let append = Message::AppendEntries {
+        term: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 0,
+        entries: Vec::new(),
+    };
     let higher = HardState {
         current_term: 2,
         voted_for: None,
     };
     assert_eq!(
-        election.step(ElectionEvent::Message(ElectionMessage::Heartbeat {
-            leader_id: 3,
-            term: 2,
-        })),
-        vec![ElectionEffect::PersistHardState(higher)]
+        node.step(Event::Received {
+            from: 3,
+            message: append,
+        }),
+        vec![Effect::PersistHardState(higher)]
     );
-    assert_eq!(election.role(), Role::Leader);
+    assert_eq!(node.role(), Role::Leader);
 
-    assert_eq!(
-        persist(&mut election, higher),
-        vec![ElectionEffect::ResetElectionTimer]
-    );
-    assert_eq!(election.role(), Role::Follower);
-    assert_eq!(election.leader_id(), Some(3));
+    let effects = node.step(Event::HardStatePersisted(higher));
+    assert_eq!(node.role(), Role::Follower);
+    assert_eq!(node.leader_id(), Some(3));
+    assert!(effects.contains(&Effect::ResetTimer(Timer::Election)));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            recipient: 3,
+            message: Message::AppendResponse { accepted: true, .. },
+        }
+    )));
 }
 
 #[test]
-fn same_term_heartbeat_forces_a_candidate_to_follow() {
-    let mut election = election(1);
-    let state = HardState {
+fn log_durability_completion_is_recorded_while_a_hard_state_write_is_pending() {
+    let mut node = node(1);
+    let term_one = HardState {
         current_term: 1,
+        voted_for: None,
+    };
+    let entry = Entry {
+        index: 1,
+        term: 1,
+        command: b"one".to_vec(),
+    };
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendEntries {
+            term: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: 0,
+            entries: vec![entry],
+        },
+    });
+    node.step(Event::HardStatePersisted(term_one));
+
+    let campaign = HardState {
+        current_term: 2,
         voted_for: Some(1),
     };
-    election.step(ElectionEvent::ElectionTimeout);
-    persist(&mut election, state);
-
     assert_eq!(
-        election.step(ElectionEvent::Message(ElectionMessage::Heartbeat {
-            leader_id: 2,
-            term: 1,
-        })),
-        vec![ElectionEffect::ResetElectionTimer]
+        node.step(Event::Campaign),
+        vec![Effect::PersistHardState(campaign)]
     );
-    assert_eq!(election.role(), Role::Follower);
-    assert_eq!(election.leader_id(), Some(2));
+    assert!(node.step(Event::LogDurable(1)).is_empty());
+    assert_eq!(node.durable_index(), 1);
+
+    let effects = node.step(Event::HardStatePersisted(campaign));
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Send {
+            message: Message::RequestVote {
+                last_log_index: 1,
+                last_log_term: 1,
+                ..
+            },
+            ..
+        }
+    )));
 }

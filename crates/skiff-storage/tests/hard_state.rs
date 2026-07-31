@@ -1,7 +1,8 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
-use skiff_storage::{Config, Error, HardState, HardStateStore, SegmentedWal};
+use skiff_core::HardState;
+use skiff_storage::{Config, Error, HardStateStore, SegmentedWal};
 use tempfile::TempDir;
 
 fn state(current_term: u64, voted_for: Option<u32>) -> HardState {

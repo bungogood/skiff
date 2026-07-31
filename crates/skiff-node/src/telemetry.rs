@@ -7,39 +7,39 @@ use opentelemetry::metrics::{Counter, Gauge, Histogram, MeterProvider as _};
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{Aggregation, PeriodicReader, SdkMeterProvider, Stream};
+use skiff_core::{LogIndex, Node, Role};
 
 const EXPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
-pub struct Telemetry {
+pub(crate) struct Telemetry {
     inner: Option<Arc<Instruments>>,
 }
 
 struct Instruments {
     provider: SdkMeterProvider,
-    network_entries: Counter<u64>,
-    network_malformed: Counter<u64>,
-    network_gaps: Counter<u64>,
-    repair_sends: Counter<u64>,
-    pacing_resyncs: Counter<u64>,
+    messages_received: Counter<u64>,
+    messages_sent: Counter<u64>,
+    malformed_datagrams: Counter<u64>,
+    unauthenticated_datagrams: Counter<u64>,
+    proposals: Counter<u64>,
+    hard_state_duration_ns: Histogram<u64>,
     wal_groups: Counter<u64>,
     wal_entries: Counter<u64>,
-    pacing_lateness_ns: Histogram<u64>,
     wal_group_duration_ns: Histogram<u64>,
-    sent_index: Gauge<u64>,
     local_durable_index: Gauge<u64>,
-    peer_durable_index: Gauge<u64>,
     commit_index: Gauge<u64>,
-    reorder_entries: Gauge<u64>,
-    retained_log_bytes: Gauge<u64>,
-    wal_groups_inflight: Gauge<u64>,
-    wal_durable_index: Gauge<u64>,
+    apply_index: Gauge<u64>,
+    current_term: Gauge<u64>,
+    role: Gauge<u64>,
+    outbound_datagrams: Gauge<u64>,
+    outbound_bytes: Gauge<u64>,
     run_complete: Gauge<u64>,
 }
 
 impl Telemetry {
     #[allow(clippy::too_many_lines)]
-    pub fn from_env(role: &'static str, node_id: u32) -> Result<Self, String> {
+    pub(crate) fn from_env(node_id: u32) -> Result<Self, String> {
         if !export_configured() {
             return Ok(Self::default());
         }
@@ -54,8 +54,7 @@ impl Telemetry {
         let resource = Resource::builder()
             .with_service_name("skiff-node")
             .with_attributes([
-                KeyValue::new("service.instance.id", format!("{role}-{node_id}")),
-                KeyValue::new("skiff.role", role),
+                KeyValue::new("service.instance.id", node_id.to_string()),
                 KeyValue::new("skiff.node.id", i64::from(node_id)),
             ])
             .build();
@@ -64,31 +63,13 @@ impl Telemetry {
             .with_resource(resource)
             .with_view(|instrument| {
                 let boundaries = match instrument.name() {
-                    "skiff.pacing.lateness" => vec![
-                        1_000.0,
-                        2_000.0,
-                        5_000.0,
-                        10_000.0,
-                        20_000.0,
-                        50_000.0,
-                        100_000.0,
-                        200_000.0,
-                        500_000.0,
-                        1_000_000.0,
-                        2_000_000.0,
-                        5_000_000.0,
-                        10_000_000.0,
-                    ],
-                    "skiff.wal.group.duration" => vec![
+                    "skiff.hard_state.persistence.duration" | "skiff.wal.group.duration" => vec![
                         100_000.0,
                         250_000.0,
                         500_000.0,
                         1_000_000.0,
-                        1_500_000.0,
                         2_000_000.0,
-                        3_000_000.0,
                         5_000_000.0,
-                        7_500_000.0,
                         10_000_000.0,
                         20_000_000.0,
                         50_000_000.0,
@@ -107,96 +88,98 @@ impl Telemetry {
             .build();
         let meter = provider.meter("skiff-node");
         let inner = Instruments {
-            network_entries: meter
-                .u64_counter("skiff.network.entries")
-                .with_description("Append entries sent or accepted")
-                .with_unit("{entry}")
-                .build(),
-            network_malformed: meter
-                .u64_counter("skiff.network.malformed")
-                .with_description("Rejected or malformed datagrams")
-                .with_unit("{packet}")
-                .build(),
-            network_gaps: meter
-                .u64_counter("skiff.network.gaps")
-                .with_description("Append sequence gaps observed by a follower")
-                .with_unit("{gap}")
-                .build(),
-            repair_sends: meter
-                .u64_counter("skiff.network.repair.sends")
-                .with_description("Experimental repair datagrams sent")
-                .with_unit("{packet}")
-                .build(),
-            pacing_resyncs: meter
-                .u64_counter("skiff.pacing.resyncs")
-                .with_description("Sender pacing deadline resynchronizations")
-                .with_unit("{resync}")
-                .build(),
-            wal_groups: meter
-                .u64_counter("skiff.wal.groups")
-                .with_description("Durably completed WAL groups")
-                .with_unit("{group}")
-                .build(),
-            wal_entries: meter
-                .u64_counter("skiff.wal.entries")
-                .with_description("Entries durably completed by the WAL worker")
-                .with_unit("{entry}")
-                .build(),
-            pacing_lateness_ns: meter
-                .u64_histogram("skiff.pacing.lateness")
-                .with_description("Sender wake-up lateness against its pacing deadline")
-                .with_unit("ns")
-                .build(),
-            wal_group_duration_ns: meter
-                .u64_histogram("skiff.wal.group.duration")
-                .with_description("WAL append and durable checkpoint duration per group")
-                .with_unit("ns")
-                .build(),
-            sent_index: gauge(
+            messages_received: counter(
                 &meter,
-                "skiff.log.sent.index",
-                "Highest multicast log index sent",
+                "skiff.network.messages.received",
+                "Authenticated, decoded consensus messages received",
+                "{message}",
             ),
-            local_durable_index: gauge(
+            messages_sent: counter(
+                &meter,
+                "skiff.network.messages.sent",
+                "Consensus messages sent by the transport",
+                "{message}",
+            ),
+            malformed_datagrams: counter(
+                &meter,
+                "skiff.network.malformed",
+                "Truncated or malformed datagrams rejected",
+                "{datagram}",
+            ),
+            unauthenticated_datagrams: counter(
+                &meter,
+                "skiff.network.unauthenticated",
+                "Datagrams rejected because their source is not a configured peer",
+                "{datagram}",
+            ),
+            proposals: counter(
+                &meter,
+                "skiff.proposals",
+                "Proposals delivered to the consensus state machine",
+                "{proposal}",
+            ),
+            hard_state_duration_ns: duration_histogram(
+                &meter,
+                "skiff.hard_state.persistence.duration",
+                "Hard-state persistence duration",
+            ),
+            wal_groups: counter(
+                &meter,
+                "skiff.wal.groups",
+                "Durably completed log persistence groups",
+                "{group}",
+            ),
+            wal_entries: counter(
+                &meter,
+                "skiff.wal.entries",
+                "Entries completed by durable log persistence",
+                "{entry}",
+            ),
+            wal_group_duration_ns: duration_histogram(
+                &meter,
+                "skiff.wal.group.duration",
+                "Log append and synchronization duration per persistence group",
+            ),
+            local_durable_index: index_gauge(
                 &meter,
                 "skiff.log.local.durable.index",
                 "Highest locally durable log index",
             ),
-            peer_durable_index: gauge(
-                &meter,
-                "skiff.log.peer.durable.index",
-                "Highest peer durable index observed by the leader",
-            ),
-            commit_index: gauge(
+            commit_index: index_gauge(
                 &meter,
                 "skiff.log.commit.index",
                 "Highest quorum-committed log index",
             ),
-            reorder_entries: gauge(
+            apply_index: index_gauge(
                 &meter,
-                "skiff.network.reorder.entries",
-                "Entries currently retained in the reorder window",
+                "skiff.log.apply.index",
+                "Highest application-completed log index",
             ),
-            retained_log_bytes: meter
-                .u64_gauge("skiff.log.retained.bytes")
-                .with_description("Command bytes retained by the follower core")
+            current_term: meter
+                .u64_gauge("skiff.current.term")
+                .with_description("Current consensus term")
+                .with_unit("{term}")
+                .build(),
+            role: meter
+                .u64_gauge("skiff.current.role")
+                .with_description("Current role: follower=0, candidate=1, leader=2")
+                .with_unit("{role}")
+                .build(),
+            outbound_datagrams: meter
+                .u64_gauge("skiff.network.outbound.queued.datagrams")
+                .with_description("Datagrams currently queued for transport")
+                .with_unit("{datagram}")
+                .build(),
+            outbound_bytes: meter
+                .u64_gauge("skiff.network.outbound.queued.bytes")
+                .with_description("Encoded bytes currently queued for transport")
                 .with_unit("By")
                 .build(),
-            wal_groups_inflight: gauge(
-                &meter,
-                "skiff.wal.groups.inflight",
-                "WAL groups queued or being persisted",
-            ),
-            wal_durable_index: gauge(
-                &meter,
-                "skiff.wal.durable.index",
-                "Highest index completed by the WAL worker",
-            ),
-            run_complete: gauge(
-                &meter,
-                "skiff.run.complete",
-                "One when the node exited without a locally detected incomplete stream",
-            ),
+            run_complete: meter
+                .u64_gauge("skiff.run.complete")
+                .with_description("One for clean shutdown and zero for incomplete shutdown")
+                .with_unit("{run}")
+                .build(),
             provider,
         };
         Ok(Self {
@@ -204,80 +187,80 @@ impl Telemetry {
         })
     }
 
-    pub fn pacing_batch(&self, entries: u64, sent_index: u64, lateness_ns: u64, resync: bool) {
+    pub(crate) fn message_received(&self) {
         if let Some(inner) = &self.inner {
-            inner.network_entries.add(entries, &[]);
-            inner.sent_index.record(sent_index, &[]);
-            inner.pacing_lateness_ns.record(lateness_ns, &[]);
-            if resync {
-                inner.pacing_resyncs.add(1, &[]);
-            }
+            inner.messages_received.add(1, &[]);
         }
     }
 
-    pub fn repair_sent(&self) {
+    pub(crate) fn messages_sent(&self, count: usize) {
         if let Some(inner) = &self.inner {
-            inner.repair_sends.add(1, &[]);
+            inner.messages_sent.add(as_u64(count), &[]);
         }
     }
 
-    pub fn leader_progress(&self, local_durable: u64, peer_durable: u64, commit: u64) {
+    pub(crate) fn malformed_datagram(&self) {
         if let Some(inner) = &self.inner {
-            inner.local_durable_index.record(local_durable, &[]);
-            inner.peer_durable_index.record(peer_durable, &[]);
-            inner.commit_index.record(commit, &[]);
+            inner.malformed_datagrams.add(1, &[]);
         }
     }
 
-    pub fn local_durable(&self, durable_index: u64) {
+    pub(crate) fn unauthenticated_datagram(&self) {
         if let Some(inner) = &self.inner {
+            inner.unauthenticated_datagrams.add(1, &[]);
+        }
+    }
+
+    pub(crate) fn proposal(&self) {
+        if let Some(inner) = &self.inner {
+            inner.proposals.add(1, &[]);
+        }
+    }
+
+    pub(crate) fn hard_state_persisted(&self, duration: Duration) {
+        if let Some(inner) = &self.inner {
+            inner
+                .hard_state_duration_ns
+                .record(duration_ns(duration), &[]);
+        }
+    }
+
+    pub(crate) fn log_persisted(
+        &self,
+        entries: usize,
+        duration: Duration,
+        durable_index: LogIndex,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner.wal_groups.add(1, &[]);
+            inner.wal_entries.add(as_u64(entries), &[]);
+            inner
+                .wal_group_duration_ns
+                .record(duration_ns(duration), &[]);
             inner.local_durable_index.record(durable_index, &[]);
         }
     }
 
-    pub fn peer_durable(&self, durable_index: u64) {
+    pub(crate) fn node_state(&self, node: &Node, applied_index: LogIndex) {
         if let Some(inner) = &self.inner {
-            inner.peer_durable_index.record(durable_index, &[]);
-        }
-    }
-
-    pub fn follower_batch(
-        &self,
-        accepted: u64,
-        malformed: u64,
-        gaps: u64,
-        reorder_entries: usize,
-        retained_log_bytes: usize,
-    ) {
-        if let Some(inner) = &self.inner {
-            inner.network_entries.add(accepted, &[]);
-            inner.network_malformed.add(malformed, &[]);
-            inner.network_gaps.add(gaps, &[]);
+            inner.local_durable_index.record(node.durable_index(), &[]);
+            inner.commit_index.record(node.commit_index(), &[]);
+            inner.apply_index.record(applied_index, &[]);
             inner
-                .reorder_entries
-                .record(u64::try_from(reorder_entries).unwrap_or(u64::MAX), &[]);
-            inner
-                .retained_log_bytes
-                .record(u64::try_from(retained_log_bytes).unwrap_or(u64::MAX), &[]);
+                .current_term
+                .record(node.hard_state().current_term, &[]);
+            inner.role.record(role_value(node.role()), &[]);
         }
     }
 
-    pub fn wal_group_completed(&self, entries: u64, duration_ns: u64, durable_index: u64) {
+    pub(crate) fn outbound_queue(&self, datagrams: usize, bytes: usize) {
         if let Some(inner) = &self.inner {
-            inner.wal_groups.add(1, &[]);
-            inner.wal_entries.add(entries, &[]);
-            inner.wal_group_duration_ns.record(duration_ns, &[]);
-            inner.wal_durable_index.record(durable_index, &[]);
+            inner.outbound_datagrams.record(as_u64(datagrams), &[]);
+            inner.outbound_bytes.record(as_u64(bytes), &[]);
         }
     }
 
-    pub fn wal_inflight(&self, groups: u64) {
-        if let Some(inner) = &self.inner {
-            inner.wal_groups_inflight.record(groups, &[]);
-        }
-    }
-
-    pub fn finish(&self, complete: bool) -> Result<(), String> {
+    pub(crate) fn finish(&self, complete: bool) -> Result<(), String> {
         if let Some(inner) = &self.inner {
             inner.run_complete.record(u64::from(complete), &[]);
             inner
@@ -289,7 +272,32 @@ impl Telemetry {
     }
 }
 
-fn gauge(
+fn counter(
+    meter: &opentelemetry::metrics::Meter,
+    name: &'static str,
+    description: &'static str,
+    unit: &'static str,
+) -> Counter<u64> {
+    meter
+        .u64_counter(name)
+        .with_description(description)
+        .with_unit(unit)
+        .build()
+}
+
+fn duration_histogram(
+    meter: &opentelemetry::metrics::Meter,
+    name: &'static str,
+    description: &'static str,
+) -> Histogram<u64> {
+    meter
+        .u64_histogram(name)
+        .with_description(description)
+        .with_unit("ns")
+        .build()
+}
+
+fn index_gauge(
     meter: &opentelemetry::metrics::Meter,
     name: &'static str,
     description: &'static str,
@@ -299,6 +307,22 @@ fn gauge(
         .with_description(description)
         .with_unit("{entry}")
         .build()
+}
+
+fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn as_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+fn role_value(role: Role) -> u64 {
+    match role {
+        Role::Follower => 0,
+        Role::Candidate => 1,
+        Role::Leader => 2,
+    }
 }
 
 fn export_configured() -> bool {

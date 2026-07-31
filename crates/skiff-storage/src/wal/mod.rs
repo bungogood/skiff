@@ -10,10 +10,14 @@ use std::time::Instant;
 use skiff_core::{Entry, LogIndex};
 
 use crate::fs::{acquire_lock, duration_ns, sync_directory, sync_with_timing};
-use crate::{Config, Error, LogStore, Stats};
+use crate::{Config, Error, Stats};
 
 use format::{HEADER_SLOT_BYTES, SegmentHeader, encode_header_slot, encode_record};
 use segment::{ActiveSegment, PreparedSegment};
+
+pub(crate) fn has_committed_segments(directory: &Path) -> Result<bool, Error> {
+    Ok(!segment::committed(directory)?.is_empty())
+}
 
 pub struct SegmentedWal {
     _lock_file: File,
@@ -275,26 +279,6 @@ impl SegmentedWal {
         self.preparation = Some(thread::spawn(move || {
             segment::prepare(&directory, segment_bytes, id)
         }));
-    }
-}
-
-impl LogStore for SegmentedWal {
-    type Error = Error;
-
-    fn last_index(&self) -> LogIndex {
-        SegmentedWal::last_index(self)
-    }
-
-    fn durable_index(&self) -> LogIndex {
-        SegmentedWal::durable_index(self)
-    }
-
-    fn append_batch(&mut self, entries: &[Entry]) -> Result<(), Self::Error> {
-        SegmentedWal::append_batch(self, entries)
-    }
-
-    fn sync(&mut self) -> Result<LogIndex, Self::Error> {
-        SegmentedWal::sync(self)
     }
 }
 

@@ -1,53 +1,76 @@
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use skiff_core::{Entry, LogIndex};
+use skiff_core::{Entry, HardState, LogIndex, RecoveredState, Term};
 use thiserror::Error;
 
+mod file_storage;
 mod fs;
 mod hard_state;
 mod memory;
 mod wal;
 
+pub use file_storage::FileStorage;
 pub use hard_state::HardStateStore;
 pub use memory::MemoryStorage;
-pub use skiff_core::HardState;
 pub use wal::SegmentedWal;
 
 use wal::format::{MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES};
 
 pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 
-pub trait LogStore {
+/// Durable state used to execute [`skiff_core::Node`] persistence effects.
+///
+/// Log appends are contiguous and become part of recovery only after
+/// [`Storage::sync_log`]. Suffix truncation is intentionally unsupported: the
+/// current segmented WAL is append-only and cannot implement it safely.
+pub trait Storage {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    fn last_index(&self) -> LogIndex;
-    fn durable_index(&self) -> LogIndex;
-    /// Appends a complete contiguous batch without making it durable.
-    ///
-    /// # Errors
-    ///
-    /// Returns an implementation-specific validation or storage error.
-    fn append_batch(&mut self, entries: &[Entry]) -> Result<(), Self::Error>;
-    /// Makes all appended entries durable and returns the durable index.
-    ///
-    /// # Errors
-    ///
-    /// Returns an implementation-specific storage error.
-    fn sync(&mut self) -> Result<LogIndex, Self::Error>;
-}
-
-pub trait HardStateStorage {
-    type Error: std::error::Error + Send + Sync + 'static;
-
-    fn state(&self) -> HardState;
-    fn generation(&self) -> u64;
+    fn recovered_state(&self) -> RecoveredState;
     /// Durably publishes the next term and vote.
     ///
     /// # Errors
     ///
     /// Returns an error for an invalid transition or storage failure.
-    fn persist(&mut self, next: HardState) -> Result<(), Self::Error>;
+    fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error>;
+    /// Appends a complete contiguous batch without making it durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an implementation-specific validation or storage error.
+    fn append_log(&mut self, entries: &[Entry]) -> Result<(), Self::Error>;
+    /// Makes all appended entries durable and returns the durable index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an implementation-specific storage error.
+    fn sync_log(&mut self) -> Result<LogIndex, Self::Error>;
+    /// Reads one appended entry by index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an implementation-specific read error.
+    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error>;
+    /// Reads an appended, half-open index range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the range is outside the available log.
+    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error>;
+
+    /// Looks up a log term, treating index zero as Raft's sentinel term zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns an implementation-specific read error.
+    fn term(&self, index: LogIndex) -> Result<Option<Term>, Self::Error> {
+        if index == 0 {
+            return Ok(Some(0));
+        }
+        Ok(self.entry(index)?.map(|entry| entry.term))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,10 +119,18 @@ pub enum Error {
         expected: LogIndex,
         actual: LogIndex,
     },
+    #[error("log range {start}..{end} is outside the available log ending at {last_index}")]
+    InvalidRange {
+        start: LogIndex,
+        end: LogIndex,
+        last_index: LogIndex,
+    },
     #[error("WAL record for index {index} does not fit in an empty segment")]
     RecordTooLarge { index: LogIndex },
     #[error("WAL segment preparation thread panicked")]
     PreparationPanicked,
+    #[error("initialized storage in {directory} has no WAL segment files")]
+    MissingWalSegments { directory: PathBuf },
     #[error("storage lock is already held by another writer")]
     Locked,
     #[error("storage writer is poisoned after a partial failure; restart and recover")]
@@ -133,18 +164,25 @@ pub struct Stats {
     pub rotation_max_ns: u64,
 }
 
-impl HardStateStorage for HardStateStore {
-    type Error = Error;
-
-    fn state(&self) -> HardState {
-        HardStateStore::state(self)
+fn read_range(entries: &[Entry], range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
+    let last_index = entries.last().map_or(0, |entry| entry.index);
+    let valid_end = last_index.saturating_add(1);
+    if range.start == 0 || range.start > range.end || range.end > valid_end {
+        return Err(Error::InvalidRange {
+            start: range.start,
+            end: range.end,
+            last_index,
+        });
     }
-
-    fn generation(&self) -> u64 {
-        HardStateStore::generation(self)
-    }
-
-    fn persist(&mut self, next: HardState) -> Result<(), Self::Error> {
-        HardStateStore::persist(self, next)
-    }
+    let start = usize::try_from(range.start - 1).map_err(|_| Error::InvalidRange {
+        start: range.start,
+        end: range.end,
+        last_index,
+    })?;
+    let end = usize::try_from(range.end - 1).map_err(|_| Error::InvalidRange {
+        start: range.start,
+        end: range.end,
+        last_index,
+    })?;
+    Ok(entries[start..end].to_vec())
 }

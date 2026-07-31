@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 crc32c.workspace = true
-libc.workspace = true
+skiff-core = { path = "../skiff-core" }
 thiserror.workspace = true
 
 [lints]

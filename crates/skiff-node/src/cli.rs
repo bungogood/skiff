@@ -1,107 +1,103 @@
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::Parser;
+use skiff_core::NodeId;
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 #[derive(Debug, Parser)]
-#[command(about = "Skiff static-leader durable multicast benchmark")]
+#[command(about = "Run one Skiff consensus node")]
 pub(crate) struct Cli {
-    #[command(subcommand)]
-    pub(crate) command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum Command {
-    Leader(LeaderArgs),
-    Follower(FollowerArgs),
-    Election(ElectionArgs),
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct CommonArgs {
     #[arg(long)]
-    pub(crate) group: Ipv4Addr,
+    pub(crate) node_id: NodeId,
     #[arg(long)]
-    pub(crate) interface: Ipv4Addr,
-    #[arg(long, default_value_t = 9400)]
-    pub(crate) port: u16,
+    pub(crate) bind: SocketAddr,
+    #[arg(long = "peer", required = true)]
+    pub(crate) peers: Vec<PeerArg>,
     #[arg(long)]
     pub(crate) data_dir: PathBuf,
-    #[arg(long, default_value_t = 64)]
-    pub(crate) batch: usize,
-    #[arg(long, default_value_t = 8 * 1024 * 1024)]
-    pub(crate) socket_buffer: usize,
-    #[arg(long, default_value_t = 512)]
-    pub(crate) wal_group_entries: usize,
-    #[arg(long, default_value_t = 64)]
-    pub(crate) wal_queue: usize,
+    #[arg(long, default_value_t = 300)]
+    election_timeout_min_ms: u64,
+    #[arg(long, default_value_t = 600)]
+    election_timeout_max_ms: u64,
+    #[arg(long, default_value_t = 100)]
+    heartbeat_interval_ms: u64,
     #[arg(long)]
-    pub(crate) cpu: Option<usize>,
-    #[arg(long)]
-    pub(crate) wal_cpu: Option<usize>,
+    run_duration_ms: Option<u64>,
+    #[arg(long = "propose")]
+    pub(crate) proposals: Vec<String>,
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct LeaderArgs {
-    #[command(flatten)]
-    pub(crate) common: CommonArgs,
-    #[arg(long, default_value = "0.0.0.0:9401")]
-    pub(crate) ack_bind: SocketAddr,
-    #[arg(long)]
-    pub(crate) send_bind: SocketAddr,
-    #[arg(long, default_value_t = 10.0)]
-    pub(crate) duration: f64,
-    #[arg(long, default_value_t = 950.0)]
-    pub(crate) wire_mbps: f64,
-    #[arg(long, default_value_t = MAX_COMMAND_BYTES)]
-    pub(crate) command_bytes: usize,
-    #[arg(long, default_value_t = 1)]
-    pub(crate) node_id: u32,
-    #[arg(long, default_value_t = 16)]
-    pub(crate) pacing_batch: usize,
-    #[arg(long, default_value_t = 2000)]
-    pub(crate) pacing_resync_us: u64,
-    #[arg(long, default_value_t = 2)]
-    pub(crate) follower_id: u32,
-    #[arg(long)]
-    pub(crate) follower_ip: Ipv4Addr,
-    #[arg(long)]
-    pub(crate) second_follower_id: Option<u32>,
-    #[arg(long)]
-    pub(crate) second_follower_ip: Option<Ipv4Addr>,
+impl Cli {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.node_id == 0 {
+            return Err("node ID must be nonzero".into());
+        }
+        if self.election_timeout_min_ms == 0
+            || self.election_timeout_min_ms > self.election_timeout_max_ms
+            || self.election_timeout_max_ms > 60_000
+            || self.heartbeat_interval_ms == 0
+            || self.heartbeat_interval_ms >= self.election_timeout_min_ms
+        {
+            return Err(
+                "election timeouts must be positive and at most 60000 ms; heartbeat must be shorter"
+                    .into(),
+            );
+        }
+        if self.run_duration_ms == Some(0) {
+            return Err("run duration must be positive".into());
+        }
+        if let Some((index, proposal)) = self
+            .proposals
+            .iter()
+            .enumerate()
+            .find(|(_, proposal)| proposal.len() > MAX_COMMAND_BYTES)
+        {
+            return Err(format!(
+                "proposal {} is {} bytes; maximum is {MAX_COMMAND_BYTES} bytes",
+                index + 1,
+                proposal.len()
+            ));
+        }
+
+        let mut ids = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        for peer in &self.peers {
+            if peer.id == 0 || peer.id == self.node_id {
+                return Err("peer IDs must be nonzero and differ from the local node".into());
+            }
+            if peer.address == self.bind {
+                return Err("peer addresses must differ from the local bind address".into());
+            }
+            if !ids.insert(peer.id) || !addresses.insert(peer.address) {
+                return Err("peer IDs and addresses must be unique".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn election_timeout_range(&self) -> (Duration, Duration) {
+        (
+            Duration::from_millis(self.election_timeout_min_ms),
+            Duration::from_millis(self.election_timeout_max_ms),
+        )
+    }
+
+    pub(crate) fn heartbeat_interval(&self) -> Duration {
+        Duration::from_millis(self.heartbeat_interval_ms)
+    }
+
+    pub(crate) fn run_duration(&self) -> Option<Duration> {
+        self.run_duration_ms.map(Duration::from_millis)
+    }
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct FollowerArgs {
-    #[command(flatten)]
-    pub(crate) common: CommonArgs,
-    #[arg(long)]
-    pub(crate) ack_target: SocketAddr,
-    #[arg(long, default_value_t = 2)]
-    pub(crate) node_id: u32,
-    #[arg(long, default_value_t = 1)]
-    pub(crate) leader_id: u32,
-    #[arg(long)]
-    pub(crate) leader_source: SocketAddrV4,
-    #[arg(long, default_value_t = 2000)]
-    pub(crate) idle_timeout_ms: u64,
-    #[arg(long, default_value_t = 7000)]
-    pub(crate) wal_max_delay_us: u64,
-    #[arg(long, default_value_t = 65536)]
-    pub(crate) reorder_entries: usize,
-    #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
-    pub(crate) max_log_bytes: usize,
-    #[arg(long, default_value_t = 2_000_000)]
-    pub(crate) max_log_entries: u64,
-    #[arg(long, default_value_t = 500)]
-    pub(crate) repair_request_interval_us: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PeerArg {
-    pub(crate) id: u32,
+    pub(crate) id: NodeId,
     pub(crate) address: SocketAddr,
 }
 
@@ -112,6 +108,9 @@ impl FromStr for PeerArg {
         let (id, address) = value
             .split_once('@')
             .ok_or_else(|| "peer must use ID@IP:PORT".to_owned())?;
+        if id.is_empty() || address.is_empty() || address.contains('@') {
+            return Err("peer must use ID@IP:PORT".into());
+        }
         Ok(Self {
             id: id.parse().map_err(|_| "peer ID is invalid".to_owned())?,
             address: address
@@ -121,39 +120,82 @@ impl FromStr for PeerArg {
     }
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct ElectionArgs {
-    #[arg(long)]
-    pub(crate) node_id: u32,
-    #[arg(long)]
-    pub(crate) bind: SocketAddr,
-    #[arg(long = "peer", required = true)]
-    pub(crate) peers: Vec<PeerArg>,
-    #[arg(long)]
-    pub(crate) data_dir: PathBuf,
-    #[arg(long, default_value_t = 10.0)]
-    pub(crate) duration: f64,
-    #[arg(long, default_value_t = 300)]
-    pub(crate) election_min_ms: u64,
-    #[arg(long, default_value_t = 600)]
-    pub(crate) election_max_ms: u64,
-    #[arg(long, default_value_t = 100)]
-    pub(crate) heartbeat_ms: u64,
-    #[arg(long)]
-    pub(crate) cpu: Option<usize>,
-}
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
-pub(crate) fn validate_common(args: &CommonArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if !args.group.is_multicast() {
-        return Err("group must be an IPv4 multicast address".into());
+    use super::{Cli, PeerArg};
+
+    #[test]
+    fn parses_ipv4_and_ipv6_peers() {
+        assert_eq!(
+            "2@127.0.0.1:9002".parse::<PeerArg>().unwrap(),
+            PeerArg {
+                id: 2,
+                address: "127.0.0.1:9002".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            "3@[::1]:9003".parse::<PeerArg>().unwrap().address,
+            "[::1]:9003".parse().unwrap()
+        );
     }
-    if !(1..=1024).contains(&args.batch)
-        || !(1..=65_536).contains(&args.wal_group_entries)
-        || !(1..=4096).contains(&args.wal_queue)
-        || args.socket_buffer == 0
-        || args.socket_buffer > 1 << 30
-    {
-        return Err("batch, queue, and socket sizes must be positive and bounded".into());
+
+    #[test]
+    fn rejects_malformed_peer() {
+        assert!("2:127.0.0.1:9002".parse::<PeerArg>().is_err());
+        assert!("x@127.0.0.1:9002".parse::<PeerArg>().is_err());
+        assert!("2@invalid".parse::<PeerArg>().is_err());
+        assert!("2@127.0.0.1:9002@extra".parse::<PeerArg>().is_err());
     }
-    Ok(())
+
+    #[test]
+    fn validates_unique_peers_and_timeouts() {
+        let cli = Cli::try_parse_from([
+            "skiff-node",
+            "--node-id",
+            "1",
+            "--bind",
+            "127.0.0.1:9001",
+            "--peer",
+            "2@127.0.0.1:9002",
+            "--peer",
+            "2@127.0.0.1:9003",
+            "--data-dir",
+            "/tmp/skiff-test",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.validate().unwrap_err(),
+            "peer IDs and addresses must be unique"
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_initial_proposal() {
+        let proposal = "x".repeat(MAX_COMMAND_BYTES + 1);
+        let cli = Cli::try_parse_from([
+            "skiff-node",
+            "--node-id",
+            "1",
+            "--bind",
+            "127.0.0.1:9001",
+            "--peer",
+            "2@127.0.0.1:9002",
+            "--data-dir",
+            "/tmp/skiff-test",
+            "--propose",
+            &proposal,
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cli.validate().unwrap_err(),
+            format!(
+                "proposal 1 is {} bytes; maximum is {MAX_COMMAND_BYTES} bytes",
+                MAX_COMMAND_BYTES + 1
+            )
+        );
+    }
 }

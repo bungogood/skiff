@@ -1,13 +1,14 @@
-use skiff_core::{Entry, HardState, LogIndex};
+use std::ops::Range;
 
-use crate::{Error, HardStateStorage, LogStore, hard_state::validate_transition};
+use skiff_core::{Entry, HardState, LogIndex, RecoveredState};
+
+use crate::{Error, Storage, hard_state::validate_transition, read_range};
 
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStorage {
     durable_entries: Vec<Entry>,
     unstable_entries: Vec<Entry>,
     hard_state: HardState,
-    generation: u64,
 }
 
 impl MemoryStorage {
@@ -16,25 +17,14 @@ impl MemoryStorage {
     /// # Errors
     ///
     /// Returns an error when entries are not contiguous or hard state is invalid.
-    pub fn from_durable(
-        entries: Vec<Entry>,
-        hard_state: HardState,
-        generation: u64,
-    ) -> Result<Self, Error> {
-        validate_entries(&entries)?;
-        validate_transition(HardState::default(), hard_state)?;
+    pub fn from_recovered(recovered: RecoveredState) -> Result<Self, Error> {
+        validate_entries(&recovered.log)?;
+        validate_transition(HardState::default(), recovered.hard_state)?;
         Ok(Self {
-            durable_entries: entries,
+            durable_entries: recovered.log,
             unstable_entries: Vec::new(),
-            hard_state,
-            generation,
+            hard_state: recovered.hard_state,
         })
-    }
-
-    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.durable_entries
-            .iter()
-            .chain(self.unstable_entries.iter())
     }
 
     #[must_use]
@@ -44,22 +34,28 @@ impl MemoryStorage {
     }
 }
 
-impl LogStore for MemoryStorage {
+impl Storage for MemoryStorage {
     type Error = Error;
 
-    fn last_index(&self) -> LogIndex {
-        self.unstable_entries
+    fn recovered_state(&self) -> RecoveredState {
+        RecoveredState {
+            hard_state: self.hard_state,
+            log: self.durable_entries.clone(),
+        }
+    }
+
+    fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
+        validate_transition(self.hard_state, state)?;
+        self.hard_state = state;
+        Ok(())
+    }
+
+    fn append_log(&mut self, entries: &[Entry]) -> Result<(), Self::Error> {
+        let mut expected = self
+            .unstable_entries
             .last()
             .or_else(|| self.durable_entries.last())
-            .map_or(0, |entry| entry.index)
-    }
-
-    fn durable_index(&self) -> LogIndex {
-        self.durable_entries.last().map_or(0, |entry| entry.index)
-    }
-
-    fn append_batch(&mut self, entries: &[Entry]) -> Result<(), Self::Error> {
-        let mut expected = self.last_index() + 1;
+            .map_or(1, |entry| entry.index + 1);
         for entry in entries {
             if entry.index != expected {
                 return Err(Error::NonContiguous {
@@ -73,33 +69,34 @@ impl LogStore for MemoryStorage {
         Ok(())
     }
 
-    fn sync(&mut self) -> Result<LogIndex, Self::Error> {
+    fn sync_log(&mut self) -> Result<LogIndex, Self::Error> {
         self.durable_entries.append(&mut self.unstable_entries);
-        Ok(self.durable_index())
-    }
-}
-
-impl HardStateStorage for MemoryStorage {
-    type Error = Error;
-
-    fn state(&self) -> HardState {
-        self.hard_state
+        Ok(self.durable_entries.last().map_or(0, |entry| entry.index))
     }
 
-    fn generation(&self) -> u64 {
-        self.generation
+    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
+        let Some(offset) = index
+            .checked_sub(1)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .durable_entries
+            .iter()
+            .chain(&self.unstable_entries)
+            .nth(offset)
+            .cloned())
     }
 
-    fn persist(&mut self, next: HardState) -> Result<(), Self::Error> {
-        validate_transition(self.hard_state, next)?;
-        if self.hard_state != next {
-            self.generation = self
-                .generation
-                .checked_add(1)
-                .ok_or(Error::HardStateGenerationExhausted)?;
-            self.hard_state = next;
-        }
-        Ok(())
+    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error> {
+        let entries = self
+            .durable_entries
+            .iter()
+            .chain(&self.unstable_entries)
+            .cloned()
+            .collect::<Vec<_>>();
+        read_range(&entries, range)
     }
 }
 

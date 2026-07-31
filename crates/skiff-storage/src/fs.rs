@@ -56,7 +56,33 @@ pub(crate) fn preallocate(file: &File, capacity: u64) -> io::Result<()> {
             return Err(io::Error::from_raw_os_error(result));
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let length = libc::off_t::try_from(capacity)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "segment is too large"))?;
+        let mut store = libc::fstore_t {
+            fst_flags: libc::F_ALLOCATECONTIG,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: length,
+            fst_bytesalloc: 0,
+        };
+        // Physical allocation is an optimization: retry without the contiguous
+        // requirement, then fall back to set_len if the filesystem rejects both.
+        // SAFETY: store points to a valid fstore_t for the duration of each call.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &store) };
+        if result == -1 {
+            store.fst_flags = libc::F_ALLOCATEALL;
+            // SAFETY: store and the file descriptor remain valid.
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &store);
+            }
+        }
+        // F_PREALLOCATE reserves blocks but does not move the logical EOF.
+        // This error is fatal because the segment must have the configured size.
+        file.set_len(capacity)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     file.set_len(capacity)?;
     Ok(())
 }

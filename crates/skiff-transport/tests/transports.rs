@@ -1,11 +1,8 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_transport::{
-    Datagram, DatagramTransport, Error, SimulatedNetwork, StreamTransport, TcpTransport,
-    UdpTransport,
-};
+use skiff_transport::{Datagram, DatagramTransport, Error, SimulatedNetwork, UdpTransport};
 
 #[test]
 fn simulated_network_controls_delivery_order_and_truncation() {
@@ -109,24 +106,6 @@ fn portable_udp_sends_and_receives_datagrams() {
             result => panic!("unexpected receive result: {result:?}"),
         }
     }
-}
-
-#[test]
-fn tcp_transport_frames_stream_bytes() {
-    let listener = TcpListener::bind(localhost(0)).unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut transport = TcpTransport::from_stream(stream);
-        let request = transport.receive_frame(64).unwrap();
-        assert_eq!(request, b"request");
-        transport.send_frame(b"response").unwrap();
-    });
-
-    let mut client = TcpTransport::connect(address).unwrap();
-    client.send_frame(b"request").unwrap();
-    assert_eq!(client.receive_frame(64).unwrap(), b"response");
-    server.join().unwrap();
 }
 
 fn localhost(port: u16) -> SocketAddr {

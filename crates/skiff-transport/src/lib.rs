@@ -1,29 +1,16 @@
 //! Wire encoding and transport implementations used by Skiff nodes.
 //!
-//! The crate separates protocol framing from its datagram and stream transports.
-//! [`SimulatedNetwork`] provides deterministic datagram delivery for tests, while
-//! [`linux`] and [`portable`] expose the low-level runtime adapters used by the
-//! node binary.
+//! The crate exposes one datagram interface implemented by portable UDP and the
+//! deterministic [`SimulatedNetwork`] used in tests.
 
-#[cfg(unix)]
-pub mod portable;
 pub mod protocol;
-pub mod simulated;
-pub mod tcp;
-pub mod udp;
-
-#[cfg(target_os = "linux")]
-pub mod linux;
-
-#[cfg(unix)]
-mod platform;
+mod simulated;
+mod udp;
 
 use std::io;
 use std::net::SocketAddr;
 
-pub use protocol::{Error as ProtocolError, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, Packet};
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
-pub use tcp::TcpTransport;
 pub use udp::UdpTransport;
 
 #[derive(Debug, thiserror::Error)]
@@ -88,23 +75,6 @@ pub trait DatagramTransport {
         max_datagrams: usize,
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error>;
-}
-
-/// A blocking transport for length-delimited frames.
-pub trait StreamTransport {
-    /// Writes one length-delimited frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the frame is too large or the stream write fails.
-    fn send_frame(&mut self, frame: &[u8]) -> Result<(), Error>;
-
-    /// Reads one length-delimited frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the frame exceeds the limit or the stream read fails.
-    fn receive_frame(&mut self, max_frame_bytes: usize) -> Result<Vec<u8>, Error>;
 }
 
 fn validate_receive_limits(max_datagrams: usize, max_datagram_bytes: usize) -> Result<(), Error> {
