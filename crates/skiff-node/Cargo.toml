@@ -1,0 +1,21 @@
+[package]
+name = "skiff-node"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+skiff-core = { path = "../skiff-core" }
+skiff-storage = { path = "../skiff-storage" }
+skiff-transport = { path = "../skiff-transport" }
+socket2 = "0.6"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
