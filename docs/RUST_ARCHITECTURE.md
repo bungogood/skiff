@@ -164,3 +164,29 @@ Not yet implemented:
 - snapshots, compaction, and membership changes;
 - cryptographic peer authentication;
 - a defined command state machine.
+
+## Deterministic Verification
+
+The three-node correctness harness uses the production `Node`, runtime effect
+interpreter, codec, `SimulatedTransport`, and `MemoryStorage`. It does not use
+wall-clock timers or sleeps. Tests explicitly choose when each datagram is
+delivered, dropped, duplicated, reordered, or withheld by a partition.
+
+After each scheduling decision the harness checks:
+
+- `applied <= apply_requested <= commit <= durable <= log tail` on every node;
+- runtime application progress equals core application progress;
+- storage's durable tail equals the core durable index;
+- at most one leader exists in a term;
+- committed log prefixes agree across all nodes.
+
+Current scenarios cover clean election and commit, lost-append retransmission,
+duplicate and reordered datagrams, minority partition and healing, crash/restart,
+and hard-state or log-sync failure before dependent network sends.
+
+Run the complete deterministic gate with:
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```

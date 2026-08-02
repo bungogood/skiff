@@ -85,8 +85,10 @@ Platform optimizations remain private implementation details.
 
 - [x] Run deterministic tests through the same `Node`, `Transport`, and `Storage`
   interfaces used by the executable.
-- [ ] Cover partitions, delay, duplication, reordering, crashes, restart,
-  persistence failure, and application failure.
+- [x] Cover deterministic partitions, delay, duplication, reordering, crashes,
+  restart, and persistence failure through the unified runtime.
+- [ ] Add injectable application failure coverage when the contiguous-progress
+  boundary gains fallible application semantics.
 - [ ] Keep macOS as the portable correctness target and Linux as both portable
   and optimized targets.
 - [ ] Require formatting, strict Clippy, workspace tests, and Linux cross-checks.
