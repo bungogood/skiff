@@ -87,7 +87,7 @@ Platform optimizations remain private implementation details.
   interfaces used by the executable.
 - [x] Cover deterministic partitions, delay, duplication, reordering, crashes,
   restart, and persistence failure through the unified runtime.
-- [ ] Add injectable application failure coverage when the contiguous-progress
+- [x] Add injectable application failure coverage when the contiguous-progress
   boundary gains fallible application semantics.
 - [ ] Keep macOS as the portable correctness target and Linux as both portable
   and optimized targets.

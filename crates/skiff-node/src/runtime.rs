@@ -40,21 +40,37 @@ impl TransportProfile {
 }
 
 #[derive(Debug)]
-pub(crate) struct RuntimeError(String);
+pub(crate) enum RuntimeError {
+    Runtime(String),
+    Application(String),
+}
 
 impl RuntimeError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self::Runtime(message.into())
+    }
+
+    fn application(error: impl fmt::Display) -> Self {
+        Self::Application(error.to_string())
     }
 }
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        match self {
+            Self::Runtime(message) => formatter.write_str(message),
+            Self::Application(message) => write!(formatter, "application failed: {message}"),
+        }
     }
 }
 
 impl std::error::Error for RuntimeError {}
+
+pub(crate) trait Application {
+    type Error: fmt::Display;
+
+    fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error>;
+}
 
 /// Minimal state-machine boundary until commands acquire application semantics.
 #[derive(Debug, Default)]
@@ -62,8 +78,10 @@ pub(crate) struct ContiguousApplication {
     applied_index: LogIndex,
 }
 
-impl ContiguousApplication {
-    pub(crate) fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, RuntimeError> {
+impl Application for ContiguousApplication {
+    type Error = RuntimeError;
+
+    fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error> {
         let mut expected = self.applied_index.saturating_add(1);
         for entry in entries {
             if entry.index != expected {
@@ -82,7 +100,9 @@ impl ContiguousApplication {
         self.applied_index = completed;
         Ok(completed)
     }
+}
 
+impl ContiguousApplication {
     pub(crate) fn applied_index(&self) -> LogIndex {
         self.applied_index
     }
@@ -95,13 +115,14 @@ struct Outbound {
     logical_deliveries: usize,
 }
 
-pub(crate) struct Runtime<T: DatagramTransport, S: Storage> {
+pub(crate) struct Runtime<T: DatagramTransport, S: Storage, A: Application = ContiguousApplication>
+{
     node: Node,
     transport: T,
     storage: S,
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
-    application: ContiguousApplication,
+    application: A,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -123,6 +144,28 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         peers: BTreeMap<NodeId, SocketAddr>,
         config: RuntimeConfig,
         telemetry: Telemetry,
+    ) -> Result<Self, RuntimeError> {
+        Self::with_application(
+            node,
+            transport,
+            storage,
+            peers,
+            config,
+            telemetry,
+            ContiguousApplication::default(),
+        )
+    }
+}
+
+impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
+    pub(crate) fn with_application(
+        node: Node,
+        transport: T,
+        storage: S,
+        peers: BTreeMap<NodeId, SocketAddr>,
+        config: RuntimeConfig,
+        telemetry: Telemetry,
+        application: A,
     ) -> Result<Self, RuntimeError> {
         let (election_min, election_max) = config.election_timeout;
         let heartbeat_interval = config.heartbeat_interval;
@@ -157,7 +200,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
             storage,
             peers,
             sources,
-            application: ContiguousApplication::default(),
+            application,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -173,7 +216,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         runtime.reset_election_timer(now);
         runtime
             .telemetry
-            .node_state(&runtime.node, runtime.application.applied_index());
+            .node_state(&runtime.node, runtime.node.applied_index());
         runtime.telemetry.outbound_queue(0, 0, 0);
         Ok(runtime)
     }
@@ -238,7 +281,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         &self.node
     }
 
-    pub(crate) fn application(&self) -> &ContiguousApplication {
+    pub(crate) fn application(&self) -> &A {
         &self.application
     }
 
@@ -329,7 +372,10 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                     self.heartbeat_deadline = Instant::now() + self.heartbeat_interval;
                 }
                 Effect::Apply(entries) => {
-                    let completed = self.application.apply(&entries)?;
+                    let completed = self
+                        .application
+                        .apply(&entries)
+                        .map_err(RuntimeError::application)?;
                     effects.extend(self.node.step(Event::ApplicationCompleted(completed)));
                     self.observe_node_state();
                 }
@@ -493,7 +539,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
 
     fn observe_node_state(&self) {
         self.telemetry
-            .node_state(&self.node, self.application.applied_index());
+            .node_state(&self.node, self.node.applied_index());
     }
 
     fn observe_outbound_queue(&self) {

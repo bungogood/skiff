@@ -10,7 +10,7 @@ use skiff_storage::{MemoryStorage, Storage};
 use skiff_transport::protocol;
 use skiff_transport::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 
-use super::{Runtime, RuntimeConfig, RuntimeError, TransportProfile};
+use super::{Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile};
 use crate::telemetry::Telemetry;
 
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
@@ -568,4 +568,78 @@ fn log_sync_failure_prevents_dependent_append_messages() {
     assert!(network.pending().is_empty());
     assert_eq!(runtime.node.durable_index(), 0);
     assert_eq!(runtime.node.log().len(), 1);
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct InjectedApplicationError;
+
+impl fmt::Display for InjectedApplicationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("injected apply failure")
+    }
+}
+
+struct FailingApplication {
+    attempts: usize,
+}
+
+impl Application for FailingApplication {
+    type Error = InjectedApplicationError;
+
+    fn apply(&mut self, _entries: &[Entry]) -> Result<LogIndex, Self::Error> {
+        self.attempts += 1;
+        Err(InjectedApplicationError)
+    }
+}
+
+#[test]
+fn application_failure_does_not_complete_application() {
+    let network = SimulatedNetwork::default();
+    let follower_address: SocketAddr = "127.0.0.1:19302".parse().unwrap();
+    let leader_address: SocketAddr = "127.0.0.1:19301".parse().unwrap();
+    let storage = MemoryStorage::default();
+    let node = Node::recover(2, [1], storage.recovered_state()).unwrap();
+    let mut runtime = Runtime::with_application(
+        node,
+        network.bind(follower_address).unwrap(),
+        storage,
+        BTreeMap::from([(1, leader_address)]),
+        runtime_config(),
+        Telemetry::default(),
+        FailingApplication { attempts: 0 },
+    )
+    .unwrap();
+
+    let error = runtime
+        .deliver(Event::Received {
+            from: 1,
+            message: Message::AppendEntries {
+                term: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 1,
+                entry: Some(Entry {
+                    index: 1,
+                    term: 1,
+                    command: Bytes::from_static(b"fail-apply"),
+                }),
+            },
+        })
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        RuntimeError::Application(ref message) if message == "injected apply failure"
+    ));
+    assert_eq!(
+        error.to_string(),
+        "application failed: injected apply failure"
+    );
+    assert_eq!(runtime.application().attempts, 1);
+    assert_eq!(runtime.node().durable_index(), 1);
+    assert_eq!(runtime.node().commit_index(), 1);
+    assert_eq!(runtime.node().apply_requested_index(), 1);
+    assert_eq!(runtime.node().applied_index(), 0);
+    assert_eq!(runtime.storage.recovered_state().hard_state.current_term, 1);
+    assert_eq!(runtime.storage.recovered_state().log.len(), 1);
 }
