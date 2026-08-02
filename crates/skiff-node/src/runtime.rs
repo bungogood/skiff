@@ -521,6 +521,9 @@ fn encode(message: &Message) -> Result<Frame, RuntimeError> {
 }
 
 #[cfg(test)]
+mod correctness_harness;
+
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::net::SocketAddr;

@@ -1,0 +1,571 @@
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::ops::Range;
+use std::time::Duration;
+
+use bytes::Bytes;
+use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role};
+use skiff_storage::{MemoryStorage, Storage};
+use skiff_transport::protocol;
+use skiff_transport::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
+
+use super::{Runtime, RuntimeConfig, RuntimeError, TransportProfile};
+use crate::telemetry::Telemetry;
+
+const NODE_IDS: [NodeId; 3] = [1, 2, 3];
+
+#[derive(Clone, Debug)]
+struct PendingFrame {
+    id: u64,
+    from: NodeId,
+    to: NodeId,
+    message: Message,
+}
+
+struct Harness {
+    network: SimulatedNetwork,
+    addresses: BTreeMap<NodeId, SocketAddr>,
+    nodes: BTreeMap<NodeId, Runtime<SimulatedTransport, MemoryStorage>>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let network = SimulatedNetwork::default();
+        let addresses = BTreeMap::from([
+            (1, "127.0.0.1:19101".parse().unwrap()),
+            (2, "127.0.0.1:19102".parse().unwrap()),
+            (3, "127.0.0.1:19103".parse().unwrap()),
+        ]);
+        let nodes = NODE_IDS
+            .into_iter()
+            .map(|id| {
+                let storage = MemoryStorage::default();
+                let node = Node::recover(
+                    id,
+                    NODE_IDS.into_iter().filter(|peer| *peer != id),
+                    storage.recovered_state(),
+                )
+                .unwrap();
+                let transport = network.bind(addresses[&id]).unwrap();
+                let runtime = Runtime::new(
+                    node,
+                    transport,
+                    storage,
+                    peer_map(id, &addresses),
+                    runtime_config(),
+                    Telemetry::default(),
+                )
+                .unwrap();
+                (id, runtime)
+            })
+            .collect();
+        Self {
+            network,
+            addresses,
+            nodes,
+        }
+    }
+
+    fn campaign(&mut self, id: NodeId) -> Result<(), RuntimeError> {
+        self.nodes.get_mut(&id).unwrap().deliver(Event::Campaign)
+    }
+
+    fn heartbeat(&mut self, id: NodeId) -> Result<(), RuntimeError> {
+        self.nodes
+            .get_mut(&id)
+            .unwrap()
+            .deliver(Event::HeartbeatTimeout)
+    }
+
+    fn propose(&mut self, id: NodeId, command: &'static [u8]) -> Result<(), RuntimeError> {
+        self.nodes
+            .get_mut(&id)
+            .unwrap()
+            .deliver(Event::Propose(Bytes::from_static(command)))
+    }
+
+    fn poll(&mut self, id: NodeId) -> Result<(), RuntimeError> {
+        self.nodes.get_mut(&id).unwrap().receive()
+    }
+
+    fn pending(&self) -> Vec<PendingFrame> {
+        self.network
+            .pending()
+            .into_iter()
+            .map(|datagram| self.decode(datagram))
+            .collect()
+    }
+
+    fn frame(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        predicate: impl Fn(&Message) -> bool,
+    ) -> PendingFrame {
+        self.pending()
+            .into_iter()
+            .find(|frame| frame.from == from && frame.to == to && predicate(&frame.message))
+            .unwrap_or_else(|| panic!("no matching frame from {from} to {to}"))
+    }
+
+    fn deliver(&mut self, frame: &PendingFrame) -> Result<(), RuntimeError> {
+        self.network.deliver(frame.id).unwrap();
+        self.poll(frame.to)
+    }
+
+    fn drop(&self, frame: &PendingFrame) {
+        self.network.drop_datagram(frame.id).unwrap();
+    }
+
+    fn duplicate(&self, frame: &PendingFrame) -> PendingFrame {
+        let id = self.network.duplicate(frame.id).unwrap();
+        let datagram = self
+            .network
+            .pending()
+            .into_iter()
+            .find(|datagram| datagram.id == id)
+            .unwrap();
+        self.decode(datagram)
+    }
+
+    fn drain(&mut self) -> Result<(), RuntimeError> {
+        for _ in 0..100 {
+            let pending = self.pending();
+            if pending.is_empty() {
+                self.assert_invariants();
+                return Ok(());
+            }
+            for frame in pending {
+                self.network.deliver(frame.id).unwrap();
+            }
+            for id in NODE_IDS {
+                self.poll(id)?;
+            }
+            self.assert_invariants();
+        }
+        panic!("network did not drain after 100 deterministic rounds");
+    }
+
+    fn drain_partitioned(&mut self, isolated: NodeId) -> Result<(), RuntimeError> {
+        for _ in 0..100 {
+            let Some(frame) = self.pending().into_iter().next() else {
+                self.assert_invariants();
+                return Ok(());
+            };
+            if frame.from == isolated || frame.to == isolated {
+                self.drop(&frame);
+            } else {
+                self.deliver(&frame)?;
+            }
+            self.assert_invariants();
+        }
+        panic!("partitioned network did not settle after 100 deterministic decisions");
+    }
+
+    fn elect_one(&mut self) -> Result<(), RuntimeError> {
+        self.campaign(1)?;
+        let request = self.frame(1, 2, |message| {
+            matches!(message, Message::RequestVote { .. })
+        });
+        self.deliver(&request)?;
+        let vote = self.frame(2, 1, |message| {
+            matches!(message, Message::VoteResponse { granted: true, .. })
+        });
+        self.deliver(&vote)?;
+        assert_eq!(self.nodes[&1].node.role(), Role::Leader);
+        self.drain()
+    }
+
+    fn restart(&mut self, id: NodeId) {
+        let old = self.nodes.remove(&id).unwrap();
+        let recovered = old.storage.recovered_state();
+        let storage = old.storage.clone().restart();
+        drop(old);
+        let node = Node::recover(
+            id,
+            NODE_IDS.into_iter().filter(|peer| *peer != id),
+            recovered,
+        )
+        .unwrap();
+        let transport = self.network.bind(self.addresses[&id]).unwrap();
+        let runtime = Runtime::new(
+            node,
+            transport,
+            storage,
+            peer_map(id, &self.addresses),
+            runtime_config(),
+            Telemetry::default(),
+        )
+        .unwrap();
+        self.nodes.insert(id, runtime);
+    }
+
+    fn assert_invariants(&self) {
+        let mut leaders = BTreeMap::<u64, NodeId>::new();
+        for (&id, runtime) in &self.nodes {
+            let node = &runtime.node;
+            let applied = node.applied_index();
+            let apply_requested = node.apply_requested_index();
+            let commit = node.commit_index();
+            let durable = node.durable_index();
+            let tail = node.log().last().map_or(0, |entry| entry.index);
+            assert!(
+                applied <= apply_requested
+                    && apply_requested <= commit
+                    && commit <= durable
+                    && durable <= tail,
+                "node {id}: applied={applied} apply_requested={apply_requested} commit={commit} durable={durable} tail={tail}"
+            );
+            assert_eq!(runtime.application.applied_index(), applied);
+            assert_eq!(
+                runtime
+                    .storage
+                    .recovered_state()
+                    .log
+                    .last()
+                    .map_or(0, |entry| entry.index),
+                durable
+            );
+            if node.role() == Role::Leader {
+                assert!(
+                    leaders.insert(node.hard_state().current_term, id).is_none(),
+                    "multiple leaders in term {}",
+                    node.hard_state().current_term
+                );
+            }
+        }
+
+        for left in NODE_IDS {
+            for right in NODE_IDS.into_iter().filter(|right| *right > left) {
+                let left_node = &self.nodes[&left].node;
+                let right_node = &self.nodes[&right].node;
+                let agreed =
+                    usize::try_from(left_node.commit_index().min(right_node.commit_index()))
+                        .expect("committed index fits in the in-memory log");
+                assert_eq!(
+                    &left_node.log()[..agreed],
+                    &right_node.log()[..agreed],
+                    "committed prefixes differ for nodes {left} and {right}"
+                );
+            }
+        }
+    }
+
+    fn decode(&self, datagram: PendingDatagram) -> PendingFrame {
+        let from = node_for_address(&self.addresses, datagram.source);
+        let to = node_for_address(&self.addresses, datagram.destination);
+        PendingFrame {
+            id: datagram.id,
+            from,
+            to,
+            message: protocol::decode(datagram.bytes).unwrap(),
+        }
+    }
+}
+
+fn runtime_config() -> RuntimeConfig {
+    RuntimeConfig {
+        election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
+        heartbeat_interval: Duration::from_millis(25),
+        transport_profile: TransportProfile::UdpUnicast,
+    }
+}
+
+fn peer_map(id: NodeId, addresses: &BTreeMap<NodeId, SocketAddr>) -> BTreeMap<NodeId, SocketAddr> {
+    addresses
+        .iter()
+        .filter(|(peer, _)| **peer != id)
+        .map(|(&peer, &address)| (peer, address))
+        .collect()
+}
+
+fn node_for_address(addresses: &BTreeMap<NodeId, SocketAddr>, address: SocketAddr) -> NodeId {
+    addresses
+        .iter()
+        .find_map(|(&id, &candidate)| (candidate == address).then_some(id))
+        .unwrap_or_else(|| panic!("unknown node address {address}"))
+}
+
+#[test]
+fn clean_election_and_proposal_commit_and_apply() {
+    let mut harness = Harness::new();
+
+    harness.elect_one().unwrap();
+    harness.propose(1, b"set x=1").unwrap();
+    let append = harness.frame(1, 2, |message| {
+        matches!(message, Message::AppendEntries { entry: Some(_), .. })
+    });
+    assert_eq!(
+        append.message,
+        Message::AppendEntries {
+            term: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            leader_commit: 0,
+            entry: Some(Entry {
+                index: 1,
+                term: 1,
+                command: Bytes::from_static(b"set x=1"),
+            }),
+        }
+    );
+    harness.deliver(&append).unwrap();
+    let acknowledgement = harness.frame(2, 1, |message| {
+        matches!(
+            message,
+            Message::AppendResponse {
+                accepted: true,
+                match_index: 1,
+                ..
+            }
+        )
+    });
+    harness.deliver(&acknowledgement).unwrap();
+    harness.drain().unwrap();
+
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.commit_index(), 1);
+        assert_eq!(runtime.node.applied_index(), 1);
+    }
+}
+
+#[test]
+fn lost_append_is_retransmitted_on_heartbeat() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+    harness.propose(1, b"retry").unwrap();
+
+    let lost = harness.frame(1, 2, |message| {
+        matches!(message, Message::AppendEntries { entry: Some(_), .. })
+    });
+    harness.drop(&lost);
+    let other = harness.frame(1, 3, |message| {
+        matches!(message, Message::AppendEntries { entry: Some(_), .. })
+    });
+    harness.drop(&other);
+    assert!(harness.pending().is_empty());
+
+    harness.heartbeat(1).unwrap();
+    let retry = harness.frame(1, 2, |message| {
+        matches!(
+            message,
+            Message::AppendEntries {
+                entry: Some(Entry { index: 1, .. }),
+                ..
+            }
+        )
+    });
+    harness.deliver(&retry).unwrap();
+    harness.drain().unwrap();
+
+    assert_eq!(harness.nodes[&1].node.commit_index(), 1);
+    assert_eq!(harness.nodes[&2].node.log().len(), 1);
+}
+
+#[test]
+fn duplicate_and_reordered_datagrams_are_idempotent() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+    harness.propose(1, b"once").unwrap();
+
+    let to_two = harness.frame(1, 2, |message| {
+        matches!(message, Message::AppendEntries { entry: Some(_), .. })
+    });
+    let duplicate = harness.duplicate(&to_two);
+    let to_three = harness.frame(1, 3, |message| {
+        matches!(message, Message::AppendEntries { entry: Some(_), .. })
+    });
+    harness.deliver(&duplicate).unwrap();
+    harness.deliver(&to_three).unwrap();
+    harness.deliver(&to_two).unwrap();
+
+    let mut responses = harness.pending();
+    responses.sort_by_key(|frame| std::cmp::Reverse(frame.id));
+    for response in responses {
+        harness.deliver(&response).unwrap();
+    }
+    harness.drain().unwrap();
+
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.log().len(), 1);
+        assert_eq!(runtime.node.applied_index(), 1);
+    }
+}
+
+#[test]
+fn minority_partition_allows_majority_commit_and_healed_catch_up() {
+    let mut harness = Harness::new();
+    harness.campaign(1).unwrap();
+    harness.drain_partitioned(3).unwrap();
+    assert_eq!(harness.nodes[&1].node.role(), Role::Leader);
+
+    harness.propose(1, b"majority").unwrap();
+    harness.drain_partitioned(3).unwrap();
+    assert_eq!(harness.nodes[&1].node.commit_index(), 1);
+    assert_eq!(harness.nodes[&2].node.commit_index(), 1);
+    assert!(harness.nodes[&3].node.log().is_empty());
+
+    harness.heartbeat(1).unwrap();
+    harness.drain().unwrap();
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.commit_index(), 1);
+        assert_eq!(runtime.node.applied_index(), 1);
+    }
+}
+
+#[test]
+fn crash_restart_recovers_durable_term_and_log() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+    harness.propose(1, b"durable").unwrap();
+    harness.drain().unwrap();
+    let before = harness.nodes[&2].storage.recovered_state();
+
+    harness.restart(2);
+
+    let restarted = &harness.nodes[&2];
+    assert_eq!(restarted.node.hard_state(), before.hard_state);
+    assert_eq!(restarted.node.log(), before.log);
+    assert_eq!(restarted.node.durable_index(), 1);
+    assert_eq!(restarted.node.commit_index(), 0);
+    harness.heartbeat(1).unwrap();
+    harness.drain().unwrap();
+    assert_eq!(harness.nodes[&2].node.commit_index(), 1);
+    assert_eq!(harness.nodes[&2].node.applied_index(), 1);
+}
+
+#[derive(Debug)]
+enum InjectedStorageError {
+    Injected(&'static str),
+    Inner(skiff_storage::Error),
+}
+
+impl fmt::Display for InjectedStorageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Injected(operation) => write!(formatter, "injected {operation} failure"),
+            Self::Inner(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for InjectedStorageError {}
+
+struct FailingStorage {
+    inner: MemoryStorage,
+    fail_hard_state: bool,
+    fail_sync: bool,
+}
+
+impl Storage for FailingStorage {
+    type Error = InjectedStorageError;
+
+    fn recovered_state(&self) -> skiff_core::RecoveredState {
+        self.inner.recovered_state()
+    }
+
+    fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
+        if self.fail_hard_state {
+            return Err(InjectedStorageError::Injected("hard-state persistence"));
+        }
+        self.inner
+            .persist_hard_state(state)
+            .map_err(InjectedStorageError::Inner)
+    }
+
+    fn append_log(&mut self, entries: &[Entry]) -> Result<(), Self::Error> {
+        self.inner
+            .append_log(entries)
+            .map_err(InjectedStorageError::Inner)
+    }
+
+    fn sync_log(&mut self) -> Result<LogIndex, Self::Error> {
+        if self.fail_sync {
+            return Err(InjectedStorageError::Injected("log synchronization"));
+        }
+        self.inner.sync_log().map_err(InjectedStorageError::Inner)
+    }
+
+    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
+        self.inner.entry(index).map_err(InjectedStorageError::Inner)
+    }
+
+    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error> {
+        self.inner
+            .entries(range)
+            .map_err(InjectedStorageError::Inner)
+    }
+}
+
+fn failing_runtime(
+    network: &SimulatedNetwork,
+    fail_hard_state: bool,
+) -> Runtime<SimulatedTransport, FailingStorage> {
+    let address: SocketAddr = "127.0.0.1:19201".parse().unwrap();
+    let peer_two: SocketAddr = "127.0.0.1:19202".parse().unwrap();
+    let peer_three: SocketAddr = "127.0.0.1:19203".parse().unwrap();
+    let storage = FailingStorage {
+        inner: MemoryStorage::default(),
+        fail_hard_state,
+        fail_sync: false,
+    };
+    let node = Node::recover(1, [2, 3], storage.recovered_state()).unwrap();
+    Runtime::new(
+        node,
+        network.bind(address).unwrap(),
+        storage,
+        BTreeMap::from([(2, peer_two), (3, peer_three)]),
+        runtime_config(),
+        Telemetry::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn hard_state_failure_prevents_dependent_vote_requests() {
+    let network = SimulatedNetwork::default();
+    let mut runtime = failing_runtime(&network, true);
+
+    let error = runtime.deliver(Event::Campaign).unwrap_err();
+
+    assert!(error.to_string().contains("hard-state persistence failed"));
+    assert!(network.pending().is_empty());
+    assert_eq!(
+        runtime.storage.recovered_state().hard_state,
+        HardState::default()
+    );
+}
+
+#[test]
+fn log_sync_failure_prevents_dependent_append_messages() {
+    let network = SimulatedNetwork::default();
+    let mut runtime = failing_runtime(&network, false);
+    runtime.deliver(Event::Campaign).unwrap();
+    let state = HardState {
+        current_term: 1,
+        voted_for: Some(1),
+    };
+    runtime
+        .deliver(Event::Received {
+            from: 2,
+            message: Message::VoteResponse {
+                term: state.current_term,
+                granted: true,
+            },
+        })
+        .unwrap();
+    for datagram in network.pending() {
+        network.drop_datagram(datagram.id).unwrap();
+    }
+    runtime.storage.fail_sync = true;
+
+    let error = runtime
+        .deliver(Event::Propose(Bytes::from_static(b"must-sync")))
+        .unwrap_err();
+
+    assert!(error.to_string().contains("log synchronization failed"));
+    assert!(network.pending().is_empty());
+    assert_eq!(runtime.node.durable_index(), 0);
+    assert_eq!(runtime.node.log().len(), 1);
+}
