@@ -19,7 +19,8 @@ pub(crate) struct Telemetry {
 struct Instruments {
     provider: SdkMeterProvider,
     messages_received: Counter<u64>,
-    messages_sent: Counter<u64>,
+    datagrams_sent: Counter<u64>,
+    logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
     unauthenticated_datagrams: Counter<u64>,
     proposals: Counter<u64>,
@@ -33,13 +34,14 @@ struct Instruments {
     current_term: Gauge<u64>,
     role: Gauge<u64>,
     outbound_datagrams: Gauge<u64>,
+    outbound_logical_deliveries: Gauge<u64>,
     outbound_bytes: Gauge<u64>,
     run_complete: Gauge<u64>,
 }
 
 impl Telemetry {
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn from_env(node_id: u32) -> Result<Self, String> {
+    pub(crate) fn from_env(node_id: u32, transport_profile: &'static str) -> Result<Self, String> {
         if !export_configured() {
             return Ok(Self::default());
         }
@@ -56,6 +58,7 @@ impl Telemetry {
             .with_attributes([
                 KeyValue::new("service.instance.id", node_id.to_string()),
                 KeyValue::new("skiff.node.id", i64::from(node_id)),
+                KeyValue::new("skiff.transport.profile", transport_profile),
             ])
             .build();
         let provider = SdkMeterProvider::builder()
@@ -94,11 +97,17 @@ impl Telemetry {
                 "Authenticated, decoded consensus messages received",
                 "{message}",
             ),
-            messages_sent: counter(
+            datagrams_sent: counter(
                 &meter,
-                "skiff.network.messages.sent",
-                "Consensus messages sent by the transport",
-                "{message}",
+                "skiff.network.datagrams.sent",
+                "Physical datagrams sent by the transport",
+                "{datagram}",
+            ),
+            logical_deliveries_sent: counter(
+                &meter,
+                "skiff.network.logical_deliveries.sent",
+                "Logical peer deliveries represented by sent datagrams",
+                "{delivery}",
             ),
             malformed_datagrams: counter(
                 &meter,
@@ -170,6 +179,11 @@ impl Telemetry {
                 .with_description("Datagrams currently queued for transport")
                 .with_unit("{datagram}")
                 .build(),
+            outbound_logical_deliveries: meter
+                .u64_gauge("skiff.network.outbound.queued.logical_deliveries")
+                .with_description("Logical peer deliveries represented by queued datagrams")
+                .with_unit("{delivery}")
+                .build(),
             outbound_bytes: meter
                 .u64_gauge("skiff.network.outbound.queued.bytes")
                 .with_description("Encoded bytes currently queued for transport")
@@ -193,9 +207,12 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn messages_sent(&self, count: usize) {
+    pub(crate) fn datagrams_sent(&self, datagrams: usize, logical_deliveries: usize) {
         if let Some(inner) = &self.inner {
-            inner.messages_sent.add(as_u64(count), &[]);
+            inner.datagrams_sent.add(as_u64(datagrams), &[]);
+            inner
+                .logical_deliveries_sent
+                .add(as_u64(logical_deliveries), &[]);
         }
     }
 
@@ -248,9 +265,12 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn outbound_queue(&self, datagrams: usize, bytes: usize) {
+    pub(crate) fn outbound_queue(&self, datagrams: usize, logical_deliveries: usize, bytes: usize) {
         if let Some(inner) = &self.inner {
             inner.outbound_datagrams.record(as_u64(datagrams), &[]);
+            inner
+                .outbound_logical_deliveries
+                .record(as_u64(logical_deliveries), &[]);
             inner.outbound_bytes.record(as_u64(bytes), &[]);
         }
     }

@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use skiff_core::{Effect, Entry, Event, LogIndex, Node, NodeId, Role, Timer};
+use skiff_core::{Effect, Entry, Event, LogIndex, Message, Node, NodeId, Role, Timer};
 use skiff_storage::Storage;
 use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
 use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame};
@@ -16,6 +16,28 @@ const RECEIVE_BATCH: usize = 64;
 const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TransportProfile {
+    UdpUnicast,
+    UdpMulticast { group: SocketAddr },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RuntimeConfig {
+    pub(crate) election_timeout: (Duration, Duration),
+    pub(crate) heartbeat_interval: Duration,
+    pub(crate) transport_profile: TransportProfile,
+}
+
+impl TransportProfile {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::UdpUnicast => "udp-unicast",
+            Self::UdpMulticast { .. } => "udp-multicast",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct RuntimeError(String);
@@ -70,6 +92,7 @@ struct Outbound {
     destination: SocketAddr,
     frame: Frame,
     heartbeat: bool,
+    logical_deliveries: usize,
 }
 
 pub(crate) struct Runtime<T: DatagramTransport, S: Storage> {
@@ -81,6 +104,8 @@ pub(crate) struct Runtime<T: DatagramTransport, S: Storage> {
     application: ContiguousApplication,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
+    outbound_logical_deliveries: usize,
+    profile: TransportProfile,
     election_min: Duration,
     election_span_ms: u128,
     heartbeat_interval: Duration,
@@ -96,11 +121,11 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         transport: T,
         storage: S,
         peers: BTreeMap<NodeId, SocketAddr>,
-        election_timeout: (Duration, Duration),
-        heartbeat_interval: Duration,
+        config: RuntimeConfig,
         telemetry: Telemetry,
     ) -> Result<Self, RuntimeError> {
-        let (election_min, election_max) = election_timeout;
+        let (election_min, election_max) = config.election_timeout;
+        let heartbeat_interval = config.heartbeat_interval;
         if election_min.is_zero()
             || election_min > election_max
             || election_max > Duration::from_secs(60)
@@ -135,6 +160,8 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
             application: ContiguousApplication::default(),
             outbound: VecDeque::new(),
             outbound_bytes: 0,
+            outbound_logical_deliveries: 0,
+            profile: config.transport_profile,
             election_min,
             election_span_ms,
             heartbeat_interval,
@@ -147,7 +174,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         runtime
             .telemetry
             .node_state(&runtime.node, runtime.application.applied_index());
-        runtime.telemetry.outbound_queue(0, 0);
+        runtime.telemetry.outbound_queue(0, 0, 0);
         Ok(runtime)
     }
 
@@ -247,8 +274,12 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         if matches!(event, Event::Propose(_)) {
             self.telemetry.proposal();
         }
-        let mut effects = VecDeque::from(self.node.step(event));
+        let effects = VecDeque::from(self.node.step(event));
         self.observe_node_state();
+        self.execute_effects(effects)
+    }
+
+    fn execute_effects(&mut self, mut effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::PersistHardState(state) => {
@@ -275,17 +306,21 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                     self.observe_node_state();
                 }
                 Effect::Send { recipient, message } => {
-                    let destination = self.peers.get(&recipient).copied().ok_or_else(|| {
-                        RuntimeError::new(format!("effect targeted unknown peer {recipient}"))
-                    })?;
-                    let heartbeat = matches!(
-                        &message,
-                        skiff_core::Message::AppendEntries { entry, .. } if entry.is_none()
-                    );
-                    let frame = protocol::encode(&message).map_err(|error| {
-                        RuntimeError::new(format!("message encoding failed: {error}"))
-                    })?;
-                    self.enqueue_outbound(destination, frame, heartbeat)?;
+                    if matches!(message, Message::AppendEntries { .. }) {
+                        let mut recipients = vec![recipient];
+                        while matches!(
+                            effects.front(),
+                            Some(Effect::Send { message: next, .. }) if next == &message
+                        ) {
+                            let Some(Effect::Send { recipient, .. }) = effects.pop_front() else {
+                                unreachable!("matched send effect")
+                            };
+                            recipients.push(recipient);
+                        }
+                        self.route_append(&recipients, &message)?;
+                    } else {
+                        self.route_unicast(std::slice::from_ref(&recipient), &message, false)?;
+                    }
                 }
                 Effect::ResetTimer(Timer::Election) => {
                     self.reset_election_timer(Instant::now());
@@ -301,6 +336,43 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
             }
         }
         self.flush_outbound()
+    }
+
+    fn route_append(
+        &mut self,
+        recipients: &[NodeId],
+        message: &Message,
+    ) -> Result<(), RuntimeError> {
+        let heartbeat = matches!(message, Message::AppendEntries { entry: None, .. });
+        let exact_peer_set = recipients.len() == self.peers.len()
+            && recipients.iter().copied().collect::<BTreeSet<_>>()
+                == self.peers.keys().copied().collect();
+        if exact_peer_set && let TransportProfile::UdpMulticast { group } = self.profile {
+            let frame = encode(message)?;
+            return self.enqueue_outbound(group, frame, heartbeat, recipients.len());
+        }
+        self.route_unicast(recipients, message, heartbeat)
+    }
+
+    fn route_unicast(
+        &mut self,
+        recipients: &[NodeId],
+        message: &Message,
+        heartbeat: bool,
+    ) -> Result<(), RuntimeError> {
+        let destinations = recipients
+            .iter()
+            .map(|recipient| {
+                self.peers.get(recipient).copied().ok_or_else(|| {
+                    RuntimeError::new(format!("effect targeted unknown peer {recipient}"))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let frame = encode(message)?;
+        for destination in destinations {
+            self.enqueue_outbound(destination, frame.clone(), heartbeat, 1)?;
+        }
+        Ok(())
     }
 
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
@@ -329,12 +401,22 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                 .take(sent)
                 .map(|outbound| outbound.frame.len())
                 .sum::<usize>();
+            let logical_deliveries = self
+                .outbound
+                .iter()
+                .take(sent)
+                .map(|outbound| outbound.logical_deliveries)
+                .sum::<usize>();
             self.outbound.drain(..sent);
             self.outbound_bytes = self
                 .outbound_bytes
                 .checked_sub(sent_bytes)
                 .expect("outbound byte accounting remains consistent");
-            self.telemetry.messages_sent(sent);
+            self.outbound_logical_deliveries = self
+                .outbound_logical_deliveries
+                .checked_sub(logical_deliveries)
+                .expect("outbound logical delivery accounting remains consistent");
+            self.telemetry.datagrams_sent(sent, logical_deliveries);
             self.observe_outbound_queue();
         }
         Ok(())
@@ -345,6 +427,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         destination: SocketAddr,
         frame: Frame,
         heartbeat: bool,
+        logical_deliveries: usize,
     ) -> Result<(), RuntimeError> {
         if heartbeat
             && let Some(existing) = self
@@ -359,13 +442,20 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                 .checked_sub(existing.frame.len())
                 .and_then(|total| total.checked_add(frame.len()))
                 .ok_or_else(|| RuntimeError::new("outbound byte count overflow"))?;
+            let next_logical_deliveries = self
+                .outbound_logical_deliveries
+                .checked_sub(existing.logical_deliveries)
+                .and_then(|total| total.checked_add(logical_deliveries))
+                .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
             if next_bytes > MAX_OUTBOUND_BYTES {
                 return Err(RuntimeError::new(format!(
                     "outbound byte limit exceeded: {next_bytes} > {MAX_OUTBOUND_BYTES}"
                 )));
             }
             existing.frame = frame;
+            existing.logical_deliveries = logical_deliveries;
             self.outbound_bytes = next_bytes;
+            self.outbound_logical_deliveries = next_logical_deliveries;
             self.observe_outbound_queue();
             return Ok(());
         }
@@ -385,12 +475,18 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                 "outbound byte limit exceeded: {next_bytes} > {MAX_OUTBOUND_BYTES}"
             )));
         }
+        let next_logical_deliveries = self
+            .outbound_logical_deliveries
+            .checked_add(logical_deliveries)
+            .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
         self.outbound.push_back(Outbound {
             destination,
             frame,
             heartbeat,
+            logical_deliveries,
         });
         self.outbound_bytes = next_bytes;
+        self.outbound_logical_deliveries = next_logical_deliveries;
         self.observe_outbound_queue();
         Ok(())
     }
@@ -401,8 +497,11 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
     }
 
     fn observe_outbound_queue(&self) {
-        self.telemetry
-            .outbound_queue(self.outbound.len(), self.outbound_bytes);
+        self.telemetry.outbound_queue(
+            self.outbound.len(),
+            self.outbound_logical_deliveries,
+            self.outbound_bytes,
+        );
     }
 
     fn reset_election_timer(&mut self, now: Instant) {
@@ -416,20 +515,27 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
     }
 }
 
+fn encode(message: &Message) -> Result<Frame, RuntimeError> {
+    protocol::encode(message)
+        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use skiff_core::{Event, HardState, Message, Node};
+    use skiff_core::{Effect, Entry, Event, HardState, Message, Node};
     use skiff_storage::{MemoryStorage, Storage};
     use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
     use skiff_transport::{
         Datagram, DatagramTransport, Error as TransportError, ReceivedDatagram, SimulatedNetwork,
     };
 
-    use super::{MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, Runtime};
+    use super::{
+        MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, Runtime, RuntimeConfig, TransportProfile,
+    };
     use crate::telemetry::Telemetry;
 
     struct WouldBlockTransport;
@@ -479,8 +585,11 @@ mod tests {
             transport,
             storage,
             BTreeMap::from([(2, "127.0.0.1:9102".parse().unwrap())]),
-            (Duration::from_millis(100), Duration::from_millis(200)),
-            Duration::from_millis(25),
+            RuntimeConfig {
+                election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
+                heartbeat_interval: Duration::from_millis(25),
+                transport_profile: TransportProfile::UdpUnicast,
+            },
             Telemetry::default(),
         )
         .unwrap()
@@ -500,8 +609,11 @@ mod tests {
             local,
             storage,
             BTreeMap::from([(2, peer_address)]),
-            (Duration::from_millis(100), Duration::from_millis(200)),
-            Duration::from_millis(25),
+            RuntimeConfig {
+                election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
+                heartbeat_interval: Duration::from_millis(25),
+                transport_profile: TransportProfile::UdpUnicast,
+            },
             Telemetry::default(),
         )
         .unwrap();
@@ -558,7 +670,7 @@ mod tests {
         let mut count_runtime = runtime(WouldBlockTransport);
         for _ in 0..MAX_OUTBOUND_DATAGRAMS {
             count_runtime
-                .enqueue_outbound(destination, vec![0].into(), false)
+                .enqueue_outbound(destination, vec![0].into(), false, 1)
                 .unwrap();
         }
         count_runtime.flush_outbound().unwrap();
@@ -566,7 +678,7 @@ mod tests {
         assert_eq!(count_runtime.outbound_bytes, MAX_OUTBOUND_DATAGRAMS);
         assert!(
             count_runtime
-                .enqueue_outbound(destination, vec![0].into(), false)
+                .enqueue_outbound(destination, vec![0].into(), false, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("outbound datagram limit exceeded")
@@ -575,7 +687,7 @@ mod tests {
         let mut byte_runtime = runtime(WouldBlockTransport);
         for _ in 0..MAX_OUTBOUND_BYTES / MAX_DATAGRAM_BYTES {
             byte_runtime
-                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false)
+                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false, 1)
                 .unwrap();
         }
         byte_runtime.flush_outbound().unwrap();
@@ -583,7 +695,7 @@ mod tests {
         assert_eq!(byte_runtime.outbound_bytes, retained_bytes);
         assert!(
             byte_runtime
-                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false)
+                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("outbound byte limit exceeded")
@@ -596,7 +708,7 @@ mod tests {
         let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 2 });
         for size in [10, 20, 30] {
             runtime
-                .enqueue_outbound(destination, vec![0; size].into(), false)
+                .enqueue_outbound(destination, vec![0; size].into(), false, 1)
                 .unwrap();
         }
 
@@ -611,27 +723,188 @@ mod tests {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
         let mut runtime = runtime(WouldBlockTransport);
         runtime
-            .enqueue_outbound(destination, vec![1; 64].into(), true)
+            .enqueue_outbound(destination, vec![1; 64].into(), true, 1)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![2; 72].into(), true)
+            .enqueue_outbound(destination, vec![2; 72].into(), true, 1)
             .unwrap();
         assert_eq!(runtime.outbound.len(), 1);
         assert_eq!(runtime.outbound_bytes, 72);
         assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 2);
 
         runtime
-            .enqueue_outbound(destination, vec![3; 84].into(), false)
+            .enqueue_outbound(destination, vec![3; 84].into(), false, 1)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![4; 64].into(), true)
+            .enqueue_outbound(destination, vec![4; 64].into(), true, 1)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![5; 64].into(), false)
+            .enqueue_outbound(destination, vec![5; 64].into(), false, 1)
             .unwrap();
 
         assert_eq!(runtime.outbound.len(), 4);
         assert_eq!(runtime.outbound_bytes, 72 + 84 + 64 + 64);
+    }
+
+    fn comparison_runtime(
+        profile: TransportProfile,
+    ) -> Runtime<WouldBlockTransport, MemoryStorage> {
+        let storage = MemoryStorage::default();
+        let peers = BTreeMap::from([
+            (2, "192.0.2.2:9100".parse().unwrap()),
+            (3, "192.0.2.3:9100".parse().unwrap()),
+            (4, "192.0.2.4:9100".parse().unwrap()),
+        ]);
+        let node = Node::recover(1, peers.keys().copied(), storage.recovered_state()).unwrap();
+        Runtime::new(
+            node,
+            WouldBlockTransport,
+            storage,
+            peers,
+            RuntimeConfig {
+                election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
+                heartbeat_interval: Duration::from_millis(25),
+                transport_profile: profile,
+            },
+            Telemetry::default(),
+        )
+        .unwrap()
+    }
+
+    fn append(index: u64) -> Message {
+        Message::AppendEntries {
+            term: 2,
+            prev_log_index: index.saturating_sub(1),
+            prev_log_term: u64::from(index > 1),
+            leader_commit: 0,
+            entry: Some(Entry {
+                index,
+                term: 2,
+                command: bytes::Bytes::from_static(b"command"),
+            }),
+        }
+    }
+
+    fn sends(recipients: &[u32], messages: &[Message]) -> VecDeque<Effect> {
+        recipients
+            .iter()
+            .copied()
+            .zip(messages.iter().cloned())
+            .map(|(recipient, message)| Effect::Send { recipient, message })
+            .collect()
+    }
+
+    #[test]
+    fn udp_unicast_aligned_append_queues_one_datagram_per_peer() {
+        let message = append(1);
+        let mut runtime = comparison_runtime(TransportProfile::UdpUnicast);
+
+        runtime
+            .execute_effects(sends(
+                &[2, 3, 4],
+                &[message.clone(), message.clone(), message],
+            ))
+            .unwrap();
+
+        assert_eq!(runtime.outbound.len(), 3);
+        assert_eq!(runtime.outbound_logical_deliveries, 3);
+        assert!(
+            runtime
+                .outbound
+                .iter()
+                .all(|item| item.logical_deliveries == 1)
+        );
+        let frames = runtime
+            .outbound
+            .iter()
+            .map(|item| item.frame.as_ref().as_ptr())
+            .collect::<Vec<_>>();
+        assert!(frames.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn udp_multicast_aligned_append_queues_one_group_datagram_for_all_peers() {
+        let group = "239.192.0.1:9100".parse().unwrap();
+        let message = append(1);
+        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+
+        runtime
+            .execute_effects(sends(
+                &[2, 3, 4],
+                &[message.clone(), message.clone(), message],
+            ))
+            .unwrap();
+
+        assert_eq!(runtime.outbound.len(), 1);
+        let item = runtime.outbound.front().unwrap();
+        assert_eq!(item.destination, group);
+        assert_eq!(item.logical_deliveries, 3);
+        assert_eq!(runtime.outbound_logical_deliveries, 3);
+    }
+
+    #[test]
+    fn udp_multicast_keeps_divergent_and_subset_appends_on_shared_unicast_frames() {
+        let group = "239.192.0.1:9100".parse().unwrap();
+        let mut divergent = comparison_runtime(TransportProfile::UdpMulticast { group });
+        divergent
+            .execute_effects(sends(&[2, 3], &[append(1), append(2)]))
+            .unwrap();
+        assert_eq!(divergent.outbound.len(), 2);
+        assert!(
+            divergent
+                .outbound
+                .iter()
+                .all(|item| !item.destination.ip().is_multicast())
+        );
+
+        let message = append(1);
+        let mut subset = comparison_runtime(TransportProfile::UdpMulticast { group });
+        subset
+            .execute_effects(sends(&[2, 3], &[message.clone(), message]))
+            .unwrap();
+        assert_eq!(subset.outbound.len(), 2);
+        let mut items = subset.outbound.iter();
+        let first = items.next().unwrap();
+        let second = items.next().unwrap();
+        assert_eq!(
+            first.frame.as_ref().as_ptr(),
+            second.frame.as_ref().as_ptr()
+        );
+        assert!(
+            subset
+                .outbound
+                .iter()
+                .all(|item| !item.destination.ip().is_multicast())
+        );
+    }
+
+    #[test]
+    fn udp_multicast_keeps_election_messages_unicast() {
+        let group = "239.192.0.1:9100".parse().unwrap();
+        let vote = Message::RequestVote {
+            term: 2,
+            last_log_index: 0,
+            last_log_term: 0,
+        };
+        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+
+        runtime
+            .execute_effects(sends(&[2, 3, 4], &[vote.clone(), vote.clone(), vote]))
+            .unwrap();
+
+        assert_eq!(runtime.outbound.len(), 3);
+        assert!(
+            runtime
+                .outbound
+                .iter()
+                .all(|item| !item.destination.ip().is_multicast())
+        );
+        assert!(
+            runtime
+                .outbound
+                .iter()
+                .all(|item| item.logical_deliveries == 1)
+        );
     }
 
     #[test]

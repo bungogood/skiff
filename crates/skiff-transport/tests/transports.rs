@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -115,6 +115,54 @@ fn portable_udp_sends_and_receives_datagrams() {
             result => panic!("unexpected receive result: {result:?}"),
         }
     }
+}
+
+#[test]
+fn multicast_transport_rejects_nonportable_listeners_and_groups() {
+    let group = SocketAddrV4::new(Ipv4Addr::new(239, 192, 0, 1), 9_400);
+    let interface = Ipv4Addr::LOCALHOST;
+
+    assert!(UdpTransport::bind_multicast_v4(localhost(9_400), group, interface).is_err());
+    assert!(
+        UdpTransport::bind_multicast_v4("0.0.0.0:9401".parse().unwrap(), group, interface).is_err()
+    );
+    assert!(
+        UdpTransport::bind_multicast_v4(
+            "0.0.0.0:9400".parse().unwrap(),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9_400),
+            interface
+        )
+        .is_err()
+    );
+    assert!(
+        UdpTransport::bind_multicast_v4(
+            "0.0.0.0:9400".parse().unwrap(),
+            group,
+            Ipv4Addr::UNSPECIFIED
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn multicast_transport_configures_local_scope_without_loopback() {
+    let reservation = UdpSocket::bind(localhost(0)).unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    let group = SocketAddrV4::new(Ipv4Addr::new(239, 192, 0, 1), port);
+
+    let transport = UdpTransport::bind_multicast_v4(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        group,
+        Ipv4Addr::LOCALHOST,
+    )
+    .unwrap();
+
+    assert_eq!(transport.socket().multicast_ttl_v4().unwrap(), 1);
+    assert!(!transport.socket().multicast_loop_v4().unwrap());
+    transport
+        .leave_multicast_v4(*group.ip(), Ipv4Addr::LOCALHOST)
+        .unwrap();
 }
 
 fn localhost(port: u16) -> SocketAddr {

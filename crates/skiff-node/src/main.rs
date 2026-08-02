@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use clap::Parser;
-use cli::Cli;
-use runtime::Runtime;
+use cli::{Cli, TransportArg};
+use runtime::{Runtime, RuntimeConfig, TransportProfile};
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, Storage};
 use skiff_transport::UdpTransport;
@@ -25,16 +25,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage = FileStorage::open(&cli.data_dir, Config::default())?;
     let recovered = Storage::recovered_state(&storage);
     let node = Node::recover(cli.node_id, peers.keys().copied(), recovered)?;
-    let transport = UdpTransport::bind(cli.bind)?;
-    let telemetry = Telemetry::from_env(cli.node_id)?;
+    let profile = match cli.transport {
+        TransportArg::UdpUnicast => TransportProfile::UdpUnicast,
+        TransportArg::UdpMulticast => TransportProfile::UdpMulticast {
+            group: cli
+                .multicast_group
+                .expect("validated multicast group")
+                .into(),
+        },
+    };
+    let transport = match cli.transport {
+        TransportArg::UdpUnicast => UdpTransport::bind(cli.bind)?,
+        TransportArg::UdpMulticast => UdpTransport::bind_multicast_v4(
+            cli.bind,
+            cli.multicast_group.expect("validated multicast group"),
+            cli.multicast_interface
+                .expect("validated multicast interface"),
+        )?,
+    };
+    let telemetry = Telemetry::from_env(cli.node_id, profile.as_str())?;
     let (election_min, election_max) = cli.election_timeout_range();
     let mut runtime = Runtime::new(
         node,
         transport,
         storage,
         peers,
-        (election_min, election_max),
-        cli.heartbeat_interval(),
+        RuntimeConfig {
+            election_timeout: (election_min, election_max),
+            heartbeat_interval: cli.heartbeat_interval(),
+            transport_profile: profile,
+        },
         telemetry.clone(),
     )?;
     let proposals = cli

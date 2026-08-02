@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use skiff_core::NodeId;
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
@@ -15,6 +15,12 @@ pub(crate) struct Cli {
     pub(crate) node_id: NodeId,
     #[arg(long)]
     pub(crate) bind: SocketAddr,
+    #[arg(long, value_enum, default_value_t = TransportArg::UdpUnicast)]
+    pub(crate) transport: TransportArg,
+    #[arg(long, requires = "multicast_interface")]
+    pub(crate) multicast_group: Option<SocketAddrV4>,
+    #[arg(long, requires = "multicast_group")]
+    pub(crate) multicast_interface: Option<Ipv4Addr>,
     #[arg(long = "peer", required = true)]
     pub(crate) peers: Vec<PeerArg>,
     #[arg(long)]
@@ -50,6 +56,14 @@ impl Cli {
         if self.run_duration_ms == Some(0) {
             return Err("run duration must be positive".into());
         }
+        match self.transport {
+            TransportArg::UdpUnicast => {
+                if self.multicast_group.is_some() || self.multicast_interface.is_some() {
+                    return Err("multicast options require --transport udp-multicast".into());
+                }
+            }
+            TransportArg::UdpMulticast => self.validate_multicast()?,
+        }
         if let Some((index, proposal)) = self
             .proposals
             .iter()
@@ -79,6 +93,36 @@ impl Cli {
         Ok(())
     }
 
+    fn validate_multicast(&self) -> Result<(), String> {
+        let group = self
+            .multicast_group
+            .ok_or("udp-multicast requires --multicast-group")?;
+        let interface = self
+            .multicast_interface
+            .ok_or("udp-multicast requires --multicast-interface")?;
+        if !matches!(self.bind.ip(), IpAddr::V4(ip) if ip.is_unspecified()) {
+            return Err("udp-multicast requires an IPv4 wildcard bind such as 0.0.0.0:9000".into());
+        }
+        if self.bind.port() == 0 || self.bind.port() != group.port() {
+            return Err("multicast bind and group ports must be equal and nonzero".into());
+        }
+        if !group.ip().is_multicast() {
+            return Err("multicast group must be an IPv4 multicast address".into());
+        }
+        if interface.is_unspecified() || interface.is_multicast() || interface.is_broadcast() {
+            return Err("multicast interface must be an explicit unicast IPv4 address".into());
+        }
+        if self.peers.iter().any(|peer| {
+            !matches!(peer.address.ip(), IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast())
+                || peer.address.port() != group.port()
+        }) {
+            return Err(
+                "udp-multicast peers must use unicast IPv4 addresses on the group port".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn election_timeout_range(&self) -> (Duration, Duration) {
         (
             Duration::from_millis(self.election_timeout_min_ms),
@@ -93,6 +137,13 @@ impl Cli {
     pub(crate) fn run_duration(&self) -> Option<Duration> {
         self.run_duration_ms.map(Duration::from_millis)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(crate) enum TransportArg {
+    #[default]
+    UdpUnicast,
+    UdpMulticast,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,7 +176,7 @@ mod tests {
     use clap::Parser;
     use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
-    use super::{Cli, PeerArg};
+    use super::{Cli, PeerArg, TransportArg};
 
     #[test]
     fn parses_ipv4_and_ipv6_peers() {
@@ -170,6 +221,73 @@ mod tests {
             cli.validate().unwrap_err(),
             "peer IDs and addresses must be unique"
         );
+    }
+
+    #[test]
+    fn defaults_to_udp_unicast() {
+        let cli = Cli::try_parse_from([
+            "skiff-node",
+            "--node-id",
+            "1",
+            "--bind",
+            "127.0.0.1:9001",
+            "--peer",
+            "2@127.0.0.1:9002",
+            "--data-dir",
+            "/tmp/skiff-test",
+        ])
+        .unwrap();
+
+        assert_eq!(cli.transport, TransportArg::UdpUnicast);
+        cli.validate().unwrap();
+    }
+
+    #[test]
+    fn validates_udp_multicast_addresses() {
+        let cli = Cli::try_parse_from([
+            "skiff-node",
+            "--node-id",
+            "1",
+            "--bind",
+            "0.0.0.0:9000",
+            "--transport",
+            "udp-multicast",
+            "--multicast-group",
+            "239.192.0.1:9000",
+            "--multicast-interface",
+            "192.0.2.1",
+            "--peer",
+            "2@192.0.2.2:9000",
+            "--data-dir",
+            "/tmp/skiff-test",
+        ])
+        .unwrap();
+
+        cli.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_multicast_without_wildcard_matching_port() {
+        let cli = Cli::try_parse_from([
+            "skiff-node",
+            "--node-id",
+            "1",
+            "--bind",
+            "192.0.2.1:9001",
+            "--transport",
+            "udp-multicast",
+            "--multicast-group",
+            "239.192.0.1:9000",
+            "--multicast-interface",
+            "192.0.2.1",
+            "--peer",
+            "2@192.0.2.2:9000",
+            "--data-dir",
+            "/tmp/skiff-test",
+        ])
+        .unwrap();
+
+        assert!(cli.validate().is_err());
     }
 
     #[test]

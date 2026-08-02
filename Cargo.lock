@@ -901,6 +901,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "skiff-core",
+ "socket2",
  "thiserror",
  "zerocopy",
 ]

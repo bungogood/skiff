@@ -1,7 +1,9 @@
 //! Portable nonblocking UDP transport.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+
+use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::{Datagram, DatagramTransport, Error, ReceivedDatagram, validate_receive_limits};
 
@@ -19,6 +21,36 @@ impl UdpTransport {
     /// Returns an error when the address cannot be bound or configured.
     pub fn bind(address: SocketAddr) -> Result<Self, Error> {
         Self::from_socket(UdpSocket::bind(address)?)
+    }
+
+    /// Binds a wildcard IPv4 listener and configures one multicast profile.
+    ///
+    /// The socket uses address reuse for portable group reception, sends group
+    /// traffic only on `interface`, limits it to the local network, and disables
+    /// local multicast loopback. Unicast sends continue to use the same socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the addresses are invalid or the socket cannot be
+    /// bound, configured, or joined to the group.
+    pub fn bind_multicast_v4(
+        address: SocketAddr,
+        group: SocketAddrV4,
+        interface: Ipv4Addr,
+    ) -> Result<Self, Error> {
+        validate_multicast_config(address, group, interface)?;
+
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        socket.bind(&address.into())?;
+        socket.set_multicast_if_v4(&interface)?;
+        socket.set_multicast_ttl_v4(1)?;
+        socket.set_multicast_loop_v4(false)?;
+        socket.join_multicast_v4(group.ip(), &interface)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket: socket.into(),
+        })
     }
 
     /// Wraps an existing socket and configures it as nonblocking.
@@ -56,6 +88,34 @@ impl UdpTransport {
         self.socket.leave_multicast_v4(&group, &interface)?;
         Ok(())
     }
+}
+
+fn validate_multicast_config(
+    address: SocketAddr,
+    group: SocketAddrV4,
+    interface: Ipv4Addr,
+) -> Result<(), Error> {
+    if !matches!(address.ip(), IpAddr::V4(ip) if ip.is_unspecified()) {
+        return Err(Error::InvalidInput(
+            "IPv4 multicast reception requires a wildcard bind address",
+        ));
+    }
+    if address.port() == 0 || address.port() != group.port() {
+        return Err(Error::InvalidInput(
+            "multicast bind and group ports must be equal and nonzero",
+        ));
+    }
+    if !group.ip().is_multicast() {
+        return Err(Error::InvalidInput(
+            "group is not an IPv4 multicast address",
+        ));
+    }
+    if interface.is_unspecified() || interface.is_multicast() || interface.is_broadcast() {
+        return Err(Error::InvalidInput(
+            "multicast interface must be an explicit unicast IPv4 address",
+        ));
+    }
+    Ok(())
 }
 
 impl DatagramTransport for UdpTransport {
