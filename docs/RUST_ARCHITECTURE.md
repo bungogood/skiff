@@ -69,16 +69,45 @@ payload bounded to 1452 bytes, which avoids IPv6 fragmentation on a 1500-byte
 MTU. Sender identity is established by the runtime's exact configured source
 address mapping; cryptographic peer authentication is not implemented.
 
+Command payloads use immutable, reference-counted `Bytes`, and transport payloads
+use `Frame`. Core log/message clones and frame clones share their allocations.
+Portable receive allocates a buffer and copies from the kernel once; ownership of
+that allocation passes into `Frame`, and decode slices the command from it without
+another payload copy. Encoding allocates a contiguous datagram and copies an
+entry command into it once. WAL append copies a command into its encoded record;
+the current grouped write path then copies encoded records into a contiguous
+write buffer. Recovery transfers each owned record allocation into `Bytes` and
+slices the command without a second recovery copy. Receive-buffer reuse is not
+implemented.
+
+`UdpTransport` supports a unicast baseline and an IPv4 multicast comparison
+profile. Multicast listeners bind the wildcard address on the group port, join
+an explicit interface, select that interface for sends, use TTL 1, and disable
+local loopback. The same socket continues to carry unicast control and response
+traffic. TCP remains a separate future profile and is not composed with UDP.
+
 ## Runtime
 
-`skiff-node` has one mode. It recovers `Node` from `Storage`, receives and
+`skiff-node` selects exactly one UDP profile per run. It recovers `Node` from
+`Storage`, receives and
 authenticates datagrams, executes persistence/send/timer/application effects,
 and feeds completions back into core. Persistence is currently synchronous,
 which keeps completion ordering explicit and avoids an asynchronous operation-ID
 layer.
 
-Outbound traffic is bounded by datagram count and bytes. Empty heartbeats can be
-coalesced under backpressure; entry-bearing messages and responses cannot.
+Core send effects remain peer-specific. In `udp-unicast`, every effect is routed
+to its peer. In `udp-multicast`, only consecutive equal `AppendEntries` effects
+whose recipients are exactly the full peer set are encoded once and routed as
+one group datagram. Divergent appends, subsets, elections, vote responses,
+append responses, and peer-specific retry remain unicast; equal unicast fan-out
+shares one immutable encoded `Frame` allocation.
+
+Outbound traffic is bounded by physical datagram count and exact encoded bytes.
+Each queue item also records its logical recipient deliveries, so one multicast
+datagram can represent N peer deliveries without weakening physical queue
+limits. Empty heartbeats can be replaced under backpressure. Telemetry reports
+physical datagrams and logical deliveries separately and includes the bounded
+`skiff.transport.profile` resource attribute.
 
 The runtime records low-cardinality OpenTelemetry metrics at real event,
 effect, persistence, application, receive/send, and queue transitions. Node ID
@@ -86,6 +115,31 @@ is a resource attribute and role is a gauge. Export is enabled only when an OTLP
 metrics endpoint environment variable is present; otherwise telemetry is a
 zero-cost optional path with no exporter. Timed completion and runtime failures
 both publish shutdown status and synchronously flush the provider.
+
+## UDP Profiles
+
+Unicast is the default:
+
+```sh
+cargo run -p skiff-node -- \
+  --node-id 1 --bind 192.0.2.1:9000 \
+  --peer 2@192.0.2.2:9000 --peer 3@192.0.2.3:9000 \
+  --data-dir data/node-1
+```
+
+Multicast requires a wildcard IPv4 listener, a multicast group using the same
+nonzero port, and an explicit local unicast IPv4 interface. Every peer endpoint
+must also be an IPv4 unicast address on that port:
+
+```sh
+cargo run -p skiff-node -- \
+  --node-id 1 --bind 0.0.0.0:9000 \
+  --transport udp-multicast \
+  --multicast-group 239.192.0.1:9000 \
+  --multicast-interface 192.0.2.1 \
+  --peer 2@192.0.2.2:9000 --peer 3@192.0.2.3:9000 \
+  --data-dir data/node-1
+```
 
 Commands currently have no application semantics. The runtime uses an explicit
 contiguous application boundary so completion is honest, but a real state
