@@ -4,6 +4,7 @@ mod telemetry;
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use clap::Parser;
 use cli::Cli;
 use runtime::Runtime;
@@ -39,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proposals = cli
         .proposals
         .iter()
-        .map(|proposal| proposal.as_bytes().to_vec())
+        .map(|proposal| Bytes::copy_from_slice(proposal.as_bytes()))
         .collect();
     let run_result = runtime.run(cli.run_duration(), proposals);
     let telemetry_result = telemetry.finish(run_result.is_ok());

@@ -102,7 +102,7 @@ pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), E
         let mut record = vec![0_u8; total];
         record[..8].copy_from_slice(&prefix);
         file.read_exact(&mut record[8..])?;
-        let entry = decode_record(path, offset, &record)?;
+        let entry = decode_record(path, offset, record)?;
         let expected = entries
             .last()
             .map_or(header.first_index, |entry: &Entry| entry.index + 1);

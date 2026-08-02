@@ -2,6 +2,10 @@
 //!
 //! The crate exposes one datagram interface implemented by portable UDP and the
 //! deterministic [`SimulatedNetwork`] used in tests.
+//!
+//! Portable receive copies once from the kernel into its receive allocation,
+//! which is transferred into a [`Frame`] without another payload copy. Frame
+//! clones used for simulation and fan-out share that allocation.
 
 pub mod protocol;
 mod simulated;
@@ -9,9 +13,76 @@ mod udp;
 
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
+
+use bytes::Bytes;
 
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 pub use udp::UdpTransport;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// An immutable, cheaply cloned datagram frame.
+pub struct Frame(Bytes);
+
+impl Frame {
+    /// Copies a byte slice into a new frame.
+    #[must_use]
+    pub fn copy_from_slice(bytes: &[u8]) -> Self {
+        Self(Bytes::copy_from_slice(bytes))
+    }
+
+    /// Returns the frame length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns whether the frame is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns a shared view into this frame without copying payload bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the range is out of bounds or does not begin before its end.
+    #[must_use]
+    pub fn slice(&self, range: Range<usize>) -> Self {
+        Self(self.0.slice(range))
+    }
+
+    /// Returns the underlying shared bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &Bytes {
+        &self.0
+    }
+
+    /// Consumes the frame and returns its shared bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Bytes {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for Frame {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Bytes> for Frame {
+    fn from(bytes: Bytes) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<Vec<u8>> for Frame {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 /// An error produced by a transport implementation.
@@ -35,12 +106,12 @@ impl From<io::Error> for Error {
 }
 
 #[derive(Clone, Copy, Debug)]
-/// A borrowed datagram to send to a destination.
+/// A borrowed frame to send to a destination.
 pub struct Datagram<'a> {
     /// Destination socket address.
     pub destination: SocketAddr,
     /// Datagram payload.
-    pub bytes: &'a [u8],
+    pub bytes: &'a Frame,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,7 +120,7 @@ pub struct ReceivedDatagram {
     /// Source socket address.
     pub source: SocketAddr,
     /// Received payload, bounded by the requested maximum size.
-    pub bytes: Vec<u8>,
+    pub bytes: Frame,
     /// Whether bytes beyond the requested maximum size were discarded.
     pub truncated: bool,
 }

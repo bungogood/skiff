@@ -6,9 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 crc32c.workspace = true
 skiff-core = { path = "../skiff-core" }
 thiserror.workspace = true
+zerocopy.workspace = true
 
 [lints]
 workspace = true

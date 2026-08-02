@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use skiff_core::{Effect, Event, HardState, Message, Node, Role};
 
 fn leader() -> Node {
@@ -21,8 +22,8 @@ fn leader() -> Node {
 
 fn propose_durable(node: &mut Node) {
     assert!(matches!(
-        node.step(Event::Propose(b"command".to_vec())).as_slice(),
-        [Effect::PersistLog(entries)] if entries.len() == 1
+        node.step(Event::Propose(Bytes::from_static(b"command"))).as_slice(),
+        [Effect::PersistLog(entry)] if entry.index == 1
     ));
     let effects = node.step(Event::LogDurable(1));
     assert_eq!(node.commit_index(), 0);
@@ -30,8 +31,8 @@ fn propose_durable(node: &mut Node) {
         effects
             .iter()
             .filter(|effect| matches!(effect, Effect::Send {
-                message: Message::AppendEntries { entries, .. }, ..
-            } if entries.len() == 1))
+                message: Message::AppendEntries { entry, .. }, ..
+            } if entry.is_some()))
             .count(),
         2
     );
@@ -64,18 +65,18 @@ fn leader_commits_after_one_follower_acknowledges_durability() {
         Effect::Send {
             message: Message::AppendEntries {
                 leader_commit: 1,
-                entries,
+                entry,
                 ..
             },
             ..
-        } if entries.is_empty()
+        } if entry.is_none()
     )));
 }
 
 #[test]
 fn leader_does_not_commit_without_its_own_durability() {
     let mut node = leader();
-    node.step(Event::Propose(b"command".to_vec()));
+    node.step(Event::Propose(Bytes::from_static(b"command")));
     assert!(
         node.step(Event::Received {
             from: 2,
@@ -112,10 +113,10 @@ fn rejected_append_retries_from_the_follower_supplied_index() {
             recipient: 2,
             message: Message::AppendEntries {
                 prev_log_index: 0,
-                entries,
+                entry,
                 ..
             },
-        }] if entries.len() == 1
+        }] if entry.is_some()
     ));
 }
 
@@ -153,9 +154,9 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
             .filter(|effect| matches!(
                 effect,
                 Effect::Send {
-                    message: Message::AppendEntries { entries, .. },
+                    message: Message::AppendEntries { entry, .. },
                     ..
-                } if entries.len() == 1
+                } if entry.is_some()
             ))
             .count(),
         2
@@ -166,15 +167,15 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 fn catch_up_streams_one_entry_per_accepted_response() {
     let mut node = leader();
     for command in [&b"one"[..], &b"two"[..], &b"three"[..]] {
-        node.step(Event::Propose(command.to_vec()));
+        node.step(Event::Propose(Bytes::copy_from_slice(command)));
     }
     let initial = node.step(Event::LogDurable(3));
     assert!(initial.iter().all(|effect| !matches!(
         effect,
         Effect::Send {
-            message: Message::AppendEntries { entries, .. },
+            message: Message::AppendEntries { entry, .. },
             ..
-        } if entries.len() > 1
+        } if entry.is_none()
     )));
 
     for (matched, next) in [(1, 2), (2, 3)] {
@@ -191,15 +192,15 @@ fn catch_up_streams_one_entry_per_accepted_response() {
             effect,
             Effect::Send {
                 recipient: 2,
-                message: Message::AppendEntries { entries, .. },
-            } if entries.len() == 1 && entries[0].index == next
+                message: Message::AppendEntries { entry: Some(entry), .. },
+            } if entry.index == next
         )));
         assert!(effects.iter().all(|effect| !matches!(
             effect,
             Effect::Send {
-                message: Message::AppendEntries { entries, .. },
+                message: Message::AppendEntries { entry, .. },
                 ..
-            } if entries.len() > 1
+            } if entry.is_none()
         )));
     }
 }

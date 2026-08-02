@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 clap.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true

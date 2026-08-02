@@ -16,7 +16,7 @@ fn entry(index: u64, bytes: usize) -> Entry {
     Entry {
         index,
         term: 7,
-        command: vec![u8::try_from(index).unwrap(); bytes],
+        command: vec![u8::try_from(index).unwrap(); bytes].into(),
     }
 }
 

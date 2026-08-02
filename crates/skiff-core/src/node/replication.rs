@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 use crate::{Effect, Entry, HardState, LogIndex, Message, NodeId, Role, Term, Timer};
 
 use super::{Node, election::AfterHardStatePersisted};
@@ -52,14 +54,14 @@ impl Node {
             prev_log_index,
             prev_log_term,
             leader_commit,
-            entries,
+            entry,
         } = message
         else {
             return Vec::new();
         };
-        if entries
-            .iter()
-            .any(|entry| entry.term == 0 || entry.term > term)
+        if entry
+            .as_ref()
+            .is_some_and(|entry| entry.term == 0 || entry.term > term)
         {
             return vec![self.append_reply(leader, false, 0, self.last_log_index() + 1)];
         }
@@ -72,23 +74,23 @@ impl Node {
             };
             return self.reject_append(leader, retry_index);
         }
-        if !entries_are_contiguous(prev_log_index, &entries) {
+        if entry
+            .as_ref()
+            .is_some_and(|entry| entry.index != prev_log_index.saturating_add(1))
+        {
             return self.reject_append(leader, self.last_log_index() + 1);
         }
-        if let Some(conflict) = entries.iter().find(|incoming| {
+        if let Some(conflict) = entry.as_ref().filter(|incoming| {
             self.entry_at(incoming.index)
                 .is_some_and(|retained| retained != *incoming)
         }) {
             return self.reject_append(leader, conflict.index);
         }
-        let first_new = entries
-            .iter()
-            .position(|entry| entry.index > self.last_log_index())
-            .unwrap_or(entries.len());
-        let new_entries = entries[first_new..].to_vec();
-        self.log.extend(new_entries.iter().cloned());
-
-        let through = entries.last().map_or(prev_log_index, |entry| entry.index);
+        let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
+        let new_entry = entry.filter(|entry| entry.index > self.last_log_index());
+        if let Some(entry) = &new_entry {
+            self.log.push(entry.clone());
+        }
         let identity = (leader, term);
         if self.matched_leader == Some(identity) {
             self.matched_index = self.matched_index.max(through);
@@ -112,8 +114,8 @@ impl Node {
         if !self.pending_acks.contains(&pending) {
             self.pending_acks.push(pending);
         }
-        if !new_entries.is_empty() {
-            effects.push(Effect::PersistLog(new_entries));
+        if let Some(entry) = new_entry {
+            effects.push(Effect::PersistLog(entry));
         }
         effects
     }
@@ -166,7 +168,7 @@ impl Node {
         self.replication_to(follower)
     }
 
-    pub(super) fn propose(&mut self, command: Vec<u8>) -> Vec<Effect> {
+    pub(super) fn propose(&mut self, command: Bytes) -> Vec<Effect> {
         if self.role != Role::Leader {
             return Vec::new();
         }
@@ -179,7 +181,7 @@ impl Node {
             command,
         };
         self.log.push(entry.clone());
-        vec![Effect::PersistLog(vec![entry])]
+        vec![Effect::PersistLog(entry)]
     }
 
     pub(super) fn become_leader(&mut self) -> Vec<Effect> {
@@ -229,11 +231,9 @@ impl Node {
                 progress.next_index
             });
         let prev_log_index = next_index.saturating_sub(1);
-        let entries = (next_index <= self.durable_index)
+        let entry = (next_index <= self.durable_index)
             .then(|| self.entry_at(next_index).cloned())
-            .flatten()
-            .into_iter()
-            .collect();
+            .flatten();
         Effect::Send {
             recipient: peer,
             message: Message::AppendEntries {
@@ -241,7 +241,7 @@ impl Node {
                 prev_log_index,
                 prev_log_term: self.term_at(prev_log_index).unwrap_or(0),
                 leader_commit: self.commit_index,
-                entries,
+                entry,
             },
         }
     }
@@ -270,13 +270,4 @@ impl Node {
             Effect::ResetTimer(Timer::Election),
         ]
     }
-}
-
-fn entries_are_contiguous(prev_log_index: LogIndex, entries: &[Entry]) -> bool {
-    entries.iter().enumerate().all(|(offset, entry)| {
-        entry.index
-            == prev_log_index
-                .saturating_add(offset as u64)
-                .saturating_add(1)
-    })
 }

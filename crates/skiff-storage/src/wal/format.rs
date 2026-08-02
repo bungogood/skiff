@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use bytes::Bytes;
 use crc32c::crc32c;
 use skiff_core::{Entry, LogIndex};
 
@@ -108,7 +109,7 @@ pub(crate) fn encode_record(entry: &Entry) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-pub(crate) fn decode_record(path: &Path, offset: u64, record: &[u8]) -> Result<Entry, Error> {
+pub(crate) fn decode_record(path: &Path, offset: u64, record: Vec<u8>) -> Result<Entry, Error> {
     let index = read_u64(&record[8..16]);
     let term = read_u64(&record[16..24]);
     let command_len = read_u32(&record[24..28]) as usize;
@@ -133,7 +134,7 @@ pub(crate) fn decode_record(path: &Path, offset: u64, record: &[u8]) -> Result<E
     Ok(Entry {
         index,
         term,
-        command: record[RECORD_HEADER_BYTES..crc_offset].to_vec(),
+        command: Bytes::from(record).slice(RECORD_HEADER_BYTES..crc_offset),
     })
 }
 
@@ -151,4 +152,30 @@ pub(crate) fn read_u32(bytes: &[u8]) -> u32 {
 
 pub(crate) fn read_u64(bytes: &[u8]) -> u64 {
     u64::from_be_bytes(bytes.try_into().expect("fixed u64 slice"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use bytes::Bytes;
+    use skiff_core::Entry;
+
+    use super::{RECORD_HEADER_BYTES, decode_record, encode_record};
+
+    #[test]
+    fn decoded_command_shares_the_owned_record_allocation() {
+        let entry = Entry {
+            index: 1,
+            term: 2,
+            command: Bytes::from_static(b"command"),
+        };
+        let record = encode_record(&entry).unwrap();
+        let expected_pointer = record[RECORD_HEADER_BYTES..].as_ptr();
+
+        let decoded = decode_record(Path::new("segment.wal"), 4096, record).unwrap();
+
+        assert_eq!(decoded, entry);
+        assert_eq!(decoded.command.as_ptr(), expected_pointer);
+    }
 }

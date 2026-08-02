@@ -63,7 +63,10 @@ impl DatagramTransport for UdpTransport {
         let mut sent = 0;
         for datagram in datagrams {
             loop {
-                match self.socket.send_to(datagram.bytes, datagram.destination) {
+                match self
+                    .socket
+                    .send_to(datagram.bytes.as_ref(), datagram.destination)
+                {
                     Ok(length) if length == datagram.bytes.len() => {
                         sent += 1;
                         break;
@@ -101,7 +104,7 @@ impl DatagramTransport for UdpTransport {
                     bytes.truncate(length.min(max_datagram_bytes));
                     received.push(ReceivedDatagram {
                         source,
-                        bytes,
+                        bytes: bytes.into(),
                         truncated,
                     });
                 }

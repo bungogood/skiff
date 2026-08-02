@@ -4,10 +4,11 @@ use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use skiff_core::{Effect, Entry, Event, LogIndex, Node, NodeId, Role, Timer};
 use skiff_storage::Storage;
 use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
-use skiff_transport::{Datagram, DatagramTransport, Error as TransportError};
+use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame};
 
 use crate::telemetry::Telemetry;
 
@@ -67,7 +68,7 @@ impl ContiguousApplication {
 
 struct Outbound {
     destination: SocketAddr,
-    bytes: Vec<u8>,
+    frame: Frame,
     heartbeat: bool,
 }
 
@@ -153,7 +154,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
     pub(crate) fn run(
         &mut self,
         duration: Option<Duration>,
-        mut proposals: Vec<Vec<u8>>,
+        mut proposals: Vec<Bytes>,
     ) -> Result<(), RuntimeError> {
         if let Some((index, proposal)) = proposals
             .iter()
@@ -232,7 +233,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                 self.telemetry.unauthenticated_datagram();
                 continue;
             };
-            let Ok(message) = protocol::decode(&datagram.bytes) else {
+            let Ok(message) = protocol::decode(datagram.bytes) else {
                 self.telemetry.malformed_datagram();
                 continue;
             };
@@ -259,17 +260,17 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                     effects.extend(self.node.step(Event::HardStatePersisted(state)));
                     self.observe_node_state();
                 }
-                Effect::PersistLog(entries) => {
+                Effect::PersistLog(entry) => {
                     let started = Instant::now();
-                    let entry_count = entries.len();
-                    self.storage.append_log(&entries).map_err(|error| {
-                        RuntimeError::new(format!("log append failed: {error}"))
-                    })?;
+                    self.storage
+                        .append_log(std::slice::from_ref(&entry))
+                        .map_err(|error| {
+                            RuntimeError::new(format!("log append failed: {error}"))
+                        })?;
                     let durable = self.storage.sync_log().map_err(|error| {
                         RuntimeError::new(format!("log synchronization failed: {error}"))
                     })?;
-                    self.telemetry
-                        .log_persisted(entry_count, started.elapsed(), durable);
+                    self.telemetry.log_persisted(started.elapsed(), durable);
                     effects.extend(self.node.step(Event::LogDurable(durable)));
                     self.observe_node_state();
                 }
@@ -279,12 +280,12 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                     })?;
                     let heartbeat = matches!(
                         &message,
-                        skiff_core::Message::AppendEntries { entries, .. } if entries.is_empty()
+                        skiff_core::Message::AppendEntries { entry, .. } if entry.is_none()
                     );
-                    let bytes = protocol::encode(&message).map_err(|error| {
+                    let frame = protocol::encode(&message).map_err(|error| {
                         RuntimeError::new(format!("message encoding failed: {error}"))
                     })?;
-                    self.enqueue_outbound(destination, bytes, heartbeat)?;
+                    self.enqueue_outbound(destination, frame, heartbeat)?;
                 }
                 Effect::ResetTimer(Timer::Election) => {
                     self.reset_election_timer(Instant::now());
@@ -309,7 +310,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                 .iter()
                 .map(|outbound| Datagram {
                     destination: outbound.destination,
-                    bytes: &outbound.bytes,
+                    bytes: &outbound.frame,
                 })
                 .collect::<Vec<_>>();
             let sent = match self.transport.try_send(&datagrams) {
@@ -326,7 +327,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
                 .outbound
                 .iter()
                 .take(sent)
-                .map(|outbound| outbound.bytes.len())
+                .map(|outbound| outbound.frame.len())
                 .sum::<usize>();
             self.outbound.drain(..sent);
             self.outbound_bytes = self
@@ -342,7 +343,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
     fn enqueue_outbound(
         &mut self,
         destination: SocketAddr,
-        bytes: Vec<u8>,
+        frame: Frame,
         heartbeat: bool,
     ) -> Result<(), RuntimeError> {
         if heartbeat
@@ -355,15 +356,15 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         {
             let next_bytes = self
                 .outbound_bytes
-                .checked_sub(existing.bytes.len())
-                .and_then(|total| total.checked_add(bytes.len()))
+                .checked_sub(existing.frame.len())
+                .and_then(|total| total.checked_add(frame.len()))
                 .ok_or_else(|| RuntimeError::new("outbound byte count overflow"))?;
             if next_bytes > MAX_OUTBOUND_BYTES {
                 return Err(RuntimeError::new(format!(
                     "outbound byte limit exceeded: {next_bytes} > {MAX_OUTBOUND_BYTES}"
                 )));
             }
-            existing.bytes = bytes;
+            existing.frame = frame;
             self.outbound_bytes = next_bytes;
             self.observe_outbound_queue();
             return Ok(());
@@ -377,7 +378,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         }
         let next_bytes = self
             .outbound_bytes
-            .checked_add(bytes.len())
+            .checked_add(frame.len())
             .ok_or_else(|| RuntimeError::new("outbound byte count overflow"))?;
         if next_bytes > MAX_OUTBOUND_BYTES {
             return Err(RuntimeError::new(format!(
@@ -386,7 +387,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
         }
         self.outbound.push_back(Outbound {
             destination,
-            bytes,
+            frame,
             heartbeat,
         });
         self.outbound_bytes = next_bytes;
@@ -518,7 +519,7 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].destination, peer_address);
         assert_eq!(
-            protocol::decode(&pending[0].bytes).unwrap(),
+            protocol::decode(pending[0].bytes.clone()).unwrap(),
             Message::RequestVote {
                 term: 1,
                 last_log_index: 0,
@@ -538,7 +539,7 @@ mod tests {
         let mut runtime = runtime(WouldBlockTransport);
 
         let error = runtime
-            .run(None, vec![vec![0; MAX_COMMAND_BYTES + 1]])
+            .run(None, vec![vec![0; MAX_COMMAND_BYTES + 1].into()])
             .unwrap_err();
 
         assert_eq!(runtime.node().hard_state().current_term, 0);
@@ -557,7 +558,7 @@ mod tests {
         let mut count_runtime = runtime(WouldBlockTransport);
         for _ in 0..MAX_OUTBOUND_DATAGRAMS {
             count_runtime
-                .enqueue_outbound(destination, vec![0], false)
+                .enqueue_outbound(destination, vec![0].into(), false)
                 .unwrap();
         }
         count_runtime.flush_outbound().unwrap();
@@ -565,7 +566,7 @@ mod tests {
         assert_eq!(count_runtime.outbound_bytes, MAX_OUTBOUND_DATAGRAMS);
         assert!(
             count_runtime
-                .enqueue_outbound(destination, vec![0], false)
+                .enqueue_outbound(destination, vec![0].into(), false)
                 .unwrap_err()
                 .to_string()
                 .contains("outbound datagram limit exceeded")
@@ -574,7 +575,7 @@ mod tests {
         let mut byte_runtime = runtime(WouldBlockTransport);
         for _ in 0..MAX_OUTBOUND_BYTES / MAX_DATAGRAM_BYTES {
             byte_runtime
-                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES], false)
+                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false)
                 .unwrap();
         }
         byte_runtime.flush_outbound().unwrap();
@@ -582,7 +583,7 @@ mod tests {
         assert_eq!(byte_runtime.outbound_bytes, retained_bytes);
         assert!(
             byte_runtime
-                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES], false)
+                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false)
                 .unwrap_err()
                 .to_string()
                 .contains("outbound byte limit exceeded")
@@ -595,7 +596,7 @@ mod tests {
         let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 2 });
         for size in [10, 20, 30] {
             runtime
-                .enqueue_outbound(destination, vec![0; size], false)
+                .enqueue_outbound(destination, vec![0; size].into(), false)
                 .unwrap();
         }
 
@@ -610,26 +611,27 @@ mod tests {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
         let mut runtime = runtime(WouldBlockTransport);
         runtime
-            .enqueue_outbound(destination, vec![1; 64], true)
+            .enqueue_outbound(destination, vec![1; 64].into(), true)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![2; 64], true)
+            .enqueue_outbound(destination, vec![2; 72].into(), true)
             .unwrap();
         assert_eq!(runtime.outbound.len(), 1);
-        assert_eq!(runtime.outbound.front().unwrap().bytes[0], 2);
+        assert_eq!(runtime.outbound_bytes, 72);
+        assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 2);
 
         runtime
-            .enqueue_outbound(destination, vec![3; 84], false)
+            .enqueue_outbound(destination, vec![3; 84].into(), false)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![4; 64], true)
+            .enqueue_outbound(destination, vec![4; 64].into(), true)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![5; 64], false)
+            .enqueue_outbound(destination, vec![5; 64].into(), false)
             .unwrap();
 
         assert_eq!(runtime.outbound.len(), 4);
-        assert_eq!(runtime.outbound_bytes, 64 + 84 + 64 + 64);
+        assert_eq!(runtime.outbound_bytes, 72 + 84 + 64 + 64);
     }
 
     #[test]
@@ -637,7 +639,10 @@ mod tests {
         let mut runtime = runtime(WouldBlockTransport);
 
         let error = runtime
-            .run(Some(Duration::from_millis(2)), vec![b"pending".to_vec()])
+            .run(
+                Some(Duration::from_millis(2)),
+                vec![bytes::Bytes::from_static(b"pending")],
+            )
             .unwrap_err();
 
         assert_eq!(

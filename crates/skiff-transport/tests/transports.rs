@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_transport::{Datagram, DatagramTransport, Error, SimulatedNetwork, UdpTransport};
+use skiff_transport::{Datagram, DatagramTransport, Error, Frame, SimulatedNetwork, UdpTransport};
 
 #[test]
 fn simulated_network_controls_delivery_order_and_truncation() {
@@ -11,16 +11,18 @@ fn simulated_network_controls_delivery_order_and_truncation() {
     let receiver_address = localhost(10_002);
     let mut sender = network.bind(sender_address).unwrap();
     let mut receiver = network.bind(receiver_address).unwrap();
+    let first = Frame::copy_from_slice(b"first");
+    let second = Frame::copy_from_slice(b"second");
 
     sender
         .try_send(&[
             Datagram {
                 destination: receiver_address,
-                bytes: b"first",
+                bytes: &first,
             },
             Datagram {
                 destination: receiver_address,
-                bytes: b"second",
+                bytes: &second,
             },
         ])
         .unwrap();
@@ -29,9 +31,9 @@ fn simulated_network_controls_delivery_order_and_truncation() {
     network.deliver(pending[0].id).unwrap();
 
     let datagrams = receiver.try_receive(2, 5).unwrap();
-    assert_eq!(datagrams[0].bytes, b"secon");
+    assert_eq!(datagrams[0].bytes.as_ref(), b"secon");
     assert!(datagrams[0].truncated);
-    assert_eq!(datagrams[1].bytes, b"first");
+    assert_eq!(datagrams[1].bytes.as_ref(), b"first");
     assert!(!datagrams[1].truncated);
     assert_eq!(datagrams[0].source, sender_address);
 }
@@ -46,19 +48,24 @@ fn simulated_multicast_fans_out_to_members() {
     let mut sender = network.bind(sender_address).unwrap();
     let mut first = network.bind(first_address).unwrap();
     let mut second = network.bind(second_address).unwrap();
+    let append = Frame::copy_from_slice(b"append");
     first.join_multicast(group).unwrap();
     second.join_multicast(group).unwrap();
 
     sender
         .try_send(&[Datagram {
             destination: group,
-            bytes: b"append",
+            bytes: &append,
         }])
         .unwrap();
     network.deliver(network.pending()[0].id).unwrap();
 
-    assert_eq!(first.try_receive(1, 64).unwrap()[0].bytes, b"append");
-    assert_eq!(second.try_receive(1, 64).unwrap()[0].bytes, b"append");
+    let first_frame = first.try_receive(1, 64).unwrap().remove(0).bytes;
+    let second_frame = second.try_receive(1, 64).unwrap().remove(0).bytes;
+    assert_eq!(first_frame.as_ref(), b"append");
+    assert_eq!(second_frame.as_ref(), b"append");
+    assert_eq!(first_frame.as_ref().as_ptr(), append.as_ref().as_ptr());
+    assert_eq!(second_frame.as_ref().as_ptr(), append.as_ref().as_ptr());
 }
 
 #[test]
@@ -68,15 +75,16 @@ fn duplicate_bind_preserves_the_original_endpoint() {
     let mut original = network.bind(address).unwrap();
     assert!(network.bind(address).is_err());
     let mut sender = network.bind(localhost(10_007)).unwrap();
+    let still_bound = Frame::copy_from_slice(b"still-bound");
     sender
         .try_send(&[Datagram {
             destination: address,
-            bytes: b"still-bound",
+            bytes: &still_bound,
         }])
         .unwrap();
     network.deliver(network.pending()[0].id).unwrap();
     assert_eq!(
-        original.try_receive(1, 64).unwrap()[0].bytes,
+        original.try_receive(1, 64).unwrap()[0].bytes.as_ref(),
         b"still-bound"
     );
 }
@@ -86,10 +94,11 @@ fn portable_udp_sends_and_receives_datagrams() {
     let mut receiver = UdpTransport::bind(localhost(0)).unwrap();
     let receiver_address = receiver.socket().local_addr().unwrap();
     let mut sender = UdpTransport::bind(localhost(0)).unwrap();
+    let portable = Frame::copy_from_slice(b"portable");
     sender
         .try_send(&[Datagram {
             destination: receiver_address,
-            bytes: b"portable",
+            bytes: &portable,
         }])
         .unwrap();
 
@@ -97,7 +106,7 @@ fn portable_udp_sends_and_receives_datagrams() {
     loop {
         match receiver.try_receive(1, 64) {
             Ok(datagrams) => {
-                assert_eq!(datagrams[0].bytes, b"portable");
+                assert_eq!(datagrams[0].bytes.as_ref(), b"portable");
                 break;
             }
             Err(Error::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {

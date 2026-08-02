@@ -864,11 +864,15 @@ dependencies = [
 [[package]]
 name = "skiff-core"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+]
 
 [[package]]
 name = "skiff-node"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -882,6 +886,7 @@ dependencies = [
 name = "skiff-storage"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "crc32c",
  "libc",
  "skiff-core",
@@ -893,9 +898,11 @@ dependencies = [
 name = "skiff-transport"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "crc32c",
  "skiff-core",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]

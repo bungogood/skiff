@@ -5,7 +5,7 @@ fn entry(index: u64) -> Entry {
     Entry {
         index,
         term: 1,
-        command: vec![u8::try_from(index).unwrap()],
+        command: vec![u8::try_from(index).unwrap()].into(),
     }
 }
 

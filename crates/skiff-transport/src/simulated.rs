@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 
-use crate::{Datagram, DatagramTransport, Error, ReceivedDatagram, validate_receive_limits};
+use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// A datagram waiting for an explicit delivery decision.
@@ -17,7 +17,7 @@ pub struct PendingDatagram {
     /// Intended endpoint or multicast group.
     pub destination: SocketAddr,
     /// Datagram payload.
-    pub bytes: Vec<u8>,
+    pub bytes: Frame,
 }
 
 #[derive(Default)]
@@ -179,7 +179,7 @@ impl DatagramTransport for SimulatedTransport {
                 id: state.next_id,
                 source: self.address,
                 destination: datagram.destination,
-                bytes: datagram.bytes.to_vec(),
+                bytes: datagram.bytes.clone(),
             };
             state.pending.insert(pending.id, pending);
         }
@@ -206,7 +206,7 @@ impl DatagramTransport for SimulatedTransport {
                 break;
             };
             if datagram.bytes.len() > max_datagram_bytes {
-                datagram.bytes.truncate(max_datagram_bytes);
+                datagram.bytes = datagram.bytes.slice(0..max_datagram_bytes);
                 datagram.truncated = true;
             }
             received.push(datagram);

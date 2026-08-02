@@ -225,15 +225,10 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn log_persisted(
-        &self,
-        entries: usize,
-        duration: Duration,
-        durable_index: LogIndex,
-    ) {
+    pub(crate) fn log_persisted(&self, duration: Duration, durable_index: LogIndex) {
         if let Some(inner) = &self.inner {
             inner.wal_groups.add(1, &[]);
-            inner.wal_entries.add(as_u64(entries), &[]);
+            inner.wal_entries.add(1, &[]);
             inner
                 .wal_group_duration_ns
                 .record(duration_ns(duration), &[]);

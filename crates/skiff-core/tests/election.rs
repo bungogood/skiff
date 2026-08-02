@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use skiff_core::{Effect, Entry, Event, HardState, Message, Node, Role, Timer};
 
 fn node(id: u32) -> Node {
@@ -30,7 +31,7 @@ fn campaign_persists_term_and_self_vote_before_requesting_votes() {
                 prev_log_index: 0,
                 prev_log_term: 0,
                 leader_commit: 0,
-                entries: Vec::new(),
+                entry: None,
             },
         })
         .is_empty()
@@ -80,9 +81,9 @@ fn candidate_becomes_leader_after_a_majority_and_heartbeats_are_empty_appends() 
             .filter(|effect| matches!(
                 effect,
                 Effect::Send {
-                    message: Message::AppendEntries { entries, .. },
+                    message: Message::AppendEntries { entry, .. },
                     ..
-                } if entries.is_empty()
+                } if entry.is_none()
             ))
             .count(),
         2
@@ -130,7 +131,7 @@ fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
     let entry = Entry {
         index: 1,
         term: 1,
-        command: b"one".to_vec(),
+        command: Bytes::from_static(b"one"),
     };
     let term_one = HardState {
         current_term: 1,
@@ -143,7 +144,7 @@ fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
             prev_log_index: 0,
             prev_log_term: 0,
             leader_commit: 0,
-            entries: vec![entry],
+            entry: Some(entry),
         },
     });
     node.step(Event::HardStatePersisted(term_one));
@@ -201,7 +202,7 @@ fn higher_term_append_is_persisted_before_leader_is_accepted() {
         prev_log_index: 0,
         prev_log_term: 0,
         leader_commit: 0,
-        entries: Vec::new(),
+        entry: None,
     };
     let higher = HardState {
         current_term: 2,
@@ -239,7 +240,7 @@ fn log_durability_completion_is_recorded_while_a_hard_state_write_is_pending() {
     let entry = Entry {
         index: 1,
         term: 1,
-        command: b"one".to_vec(),
+        command: Bytes::from_static(b"one"),
     };
     node.step(Event::Received {
         from: 2,
@@ -248,7 +249,7 @@ fn log_durability_completion_is_recorded_while_a_hard_state_write_is_pending() {
             prev_log_index: 0,
             prev_log_term: 0,
             leader_commit: 0,
-            entries: vec![entry],
+            entry: Some(entry),
         },
     });
     node.step(Event::HardStatePersisted(term_one));

@@ -1,10 +1,11 @@
+use bytes::Bytes;
 use skiff_core::{Entry, HardState, Node, RecoveredState, RecoveryError, Role};
 
 fn entry(index: u64, term: u64) -> Entry {
     Entry {
         index,
         term,
-        command: vec![u8::try_from(index).unwrap()],
+        command: Bytes::from(vec![u8::try_from(index).unwrap()]),
     }
 }
 

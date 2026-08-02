@@ -1,21 +1,22 @@
+use bytes::Bytes;
 use skiff_core::{Effect, Entry, Event, HardState, Message, Node, RecoveredState, Timer};
 
 fn entry(index: u64) -> Entry {
     Entry {
         index,
         term: 1,
-        command: vec![u8::try_from(index).unwrap(); 32],
+        command: Bytes::from(vec![u8::try_from(index).unwrap(); 32]),
     }
 }
 
-fn append(entries: Vec<Entry>, leader_commit: u64) -> Message {
-    let prev_log_index = entries.first().map_or(0, |entry| entry.index - 1);
+fn append(entry: Option<Entry>, leader_commit: u64) -> Message {
+    let prev_log_index = entry.as_ref().map_or(0, |entry| entry.index - 1);
     Message::AppendEntries {
         term: 1,
         prev_log_index,
         prev_log_term: u64::from(prev_log_index != 0),
         leader_commit,
-        entries,
+        entry,
     }
 }
 
@@ -43,8 +44,8 @@ fn receive(node: &mut Node, message: Message) -> Vec<Effect> {
 #[test]
 fn follower_never_acknowledges_before_durability() {
     let mut node = follower();
-    let effects = receive(&mut node, append(vec![entry(1)], 0));
-    assert!(effects.contains(&Effect::PersistLog(vec![entry(1)])));
+    let effects = receive(&mut node, append(Some(entry(1)), 0));
+    assert!(effects.contains(&Effect::PersistLog(entry(1))));
     assert!(
         !effects
             .iter()
@@ -68,7 +69,9 @@ fn follower_never_acknowledges_before_durability() {
 #[test]
 fn durable_commit_requests_apply_without_advancing_applied_index() {
     let mut node = follower();
-    receive(&mut node, append(vec![entry(1), entry(2), entry(3)], 3));
+    receive(&mut node, append(Some(entry(1)), 3));
+    receive(&mut node, append(Some(entry(2)), 3));
+    receive(&mut node, append(Some(entry(3)), 3));
 
     let effects = node.step(Event::LogDurable(3));
     assert!(matches!(
@@ -95,7 +98,7 @@ fn predecessor_gap_is_rejected_with_explicit_retry_index() {
         prev_log_index: 4,
         prev_log_term: 1,
         leader_commit: 0,
-        entries: vec![entry(5)],
+        entry: Some(entry(5)),
     };
     let effects = receive(&mut node, message);
     assert!(effects.iter().any(|effect| matches!(
@@ -133,7 +136,7 @@ fn predecessor_mismatch_supplies_a_backward_retry_index() {
             prev_log_index: 2,
             prev_log_term: 2,
             leader_commit: 0,
-            entries: Vec::new(),
+            entry: None,
         },
     });
     assert!(effects.contains(&Effect::Send {
@@ -168,7 +171,7 @@ fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
 
         let effects = node.step(Event::Received {
             from: 1,
-            message: append(vec![invalid], 0),
+            message: append(Some(invalid), 0),
         });
 
         assert!(node.log().is_empty());
@@ -194,10 +197,10 @@ fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
 #[test]
 fn retransmission_of_durable_entry_is_idempotent() {
     let mut node = follower();
-    receive(&mut node, append(vec![entry(1)], 0));
+    receive(&mut node, append(Some(entry(1)), 0));
     node.step(Event::LogDurable(1));
 
-    let effects = receive(&mut node, append(vec![entry(1)], 1));
+    let effects = receive(&mut node, append(Some(entry(1)), 1));
     assert_eq!(
         effects
             .iter()
@@ -219,7 +222,7 @@ fn retransmission_of_durable_entry_is_idempotent() {
 #[test]
 fn duplicate_before_durability_does_not_duplicate_pending_ack() {
     let mut node = follower();
-    let request = append(vec![entry(1)], 0);
+    let request = append(Some(entry(1)), 0);
     assert!(
         receive(&mut node, request.clone())
             .iter()
@@ -251,7 +254,7 @@ fn application_cannot_complete_beyond_the_requested_index() {
 #[should_panic(expected = "applied index cannot move backwards")]
 fn application_completion_cannot_move_backwards() {
     let mut node = follower();
-    receive(&mut node, append(vec![entry(1)], 1));
+    receive(&mut node, append(Some(entry(1)), 1));
     node.step(Event::LogDurable(1));
     node.step(Event::ApplicationCompleted(1));
     node.step(Event::ApplicationCompleted(0));

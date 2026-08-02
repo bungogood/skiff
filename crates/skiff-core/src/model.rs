@@ -1,3 +1,5 @@
+use bytes::Bytes;
+
 pub type NodeId = u32;
 pub type Term = u64;
 pub type LogIndex = u64;
@@ -12,7 +14,7 @@ pub struct HardState {
 pub struct Entry {
     pub index: LogIndex,
     pub term: Term,
-    pub command: Vec<u8>,
+    pub command: Bytes,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -50,7 +52,7 @@ pub enum Message {
         prev_log_index: LogIndex,
         prev_log_term: Term,
         leader_commit: LogIndex,
-        entries: Vec<Entry>,
+        entry: Option<Entry>,
     },
     AppendResponse {
         term: Term,
@@ -69,13 +71,13 @@ pub enum Event {
     HardStatePersisted(HardState),
     LogDurable(LogIndex),
     ApplicationCompleted(LogIndex),
-    Propose(Vec<u8>),
+    Propose(Bytes),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     PersistHardState(HardState),
-    PersistLog(Vec<Entry>),
+    PersistLog(Entry),
     Send { recipient: NodeId, message: Message },
     ResetTimer(Timer),
     Apply(Vec<Entry>),
