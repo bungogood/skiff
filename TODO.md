@@ -15,13 +15,17 @@ under the same quorum and durability rules.
   part of wire v3 after comparing replication traffic and latency on loopback.
 - [ ] Measure receipt traffic and repair on the RK1s under sustained load and
   with a slow follower.
+- [x] Send the live tip once over multicast with a fixed commit-based window
+  and keep peer repair on unicast.
 - [ ] Replace whole-window retries with paced gap repair. Distinguish a missing
   entry from a follower that has retained it and is still syncing. Carry
   explicit receiver incarnation if hints need to survive beyond one retry
   tick. Coalesce replies without losing recovery from a dropped ACK.
-- [ ] Fall back to explicit unicast when multicast makes no progress. Test
-  group-only loss while unicast stays healthy, including election stability
-  and catch-up.
+- [ ] Measure repair bytes and queue time separately from live sends. Test a
+  bounded repair budget under both isolated loss and loss shared by the quorum;
+  verify repair cannot crowd out live data or starve a follower needed to commit.
+- [x] Keep retry on explicit unicast when group traffic is lost. Test that
+  group-only loss still allows commit.
 - [ ] Keep higher-term traffic, votes, and ACKs moving under WAL and send
   backpressure. Bound work per turn, reserve control capacity, and make a
   full outbound queue nonfatal. Make deferred replication retryable and

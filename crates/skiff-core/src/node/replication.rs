@@ -22,6 +22,24 @@ pub(super) struct PeerProgress {
     probe_previous: Option<LogIndex>,
 }
 
+impl PeerProgress {
+    fn eligible(&self, available: LogIndex, window: LogIndex) -> LogIndex {
+        if self.probe_previous.is_some() {
+            available
+        } else {
+            available.min(self.match_index.saturating_add(window))
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct LiveStream {
+    // Inherited entries are repaired by unicast. A leader must be able to send
+    // a current-term entry even if its inherited suffix exceeds a window.
+    start: LogIndex,
+    sent: LogIndex,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Replicate {
     New,
@@ -252,14 +270,15 @@ impl Node {
         term: Term,
         through: LogIndex,
     ) -> Vec<Effect> {
+        let multicast_sent = self.multicast.as_ref().map_or(0, |live| live.sent);
         if term == self.hard_state.current_term
             && let RoleState::Leader(peers) = &mut self.role
             && let Some(progress) = peers.get_mut(&follower)
             && progress.probe_previous.is_none()
             && through > progress.match_index
         {
-            let received =
-                advance_received(progress.received_through, progress.sent_through, through);
+            let sent = progress.sent_through.max(multicast_sent);
+            let received = advance_received(progress.received_through, sent, through);
             if received > progress.received_through {
                 progress.received_through = received;
                 progress.receipt_fresh = true;
@@ -292,6 +311,7 @@ impl Node {
         {
             return Vec::new();
         }
+        let multicast_sent = self.multicast.as_ref().map_or(0, |live| live.sent);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -299,7 +319,7 @@ impl Node {
             return Vec::new();
         };
         if accepted {
-            if match_index > progress.sent_through
+            if match_index > progress.sent_through.max(multicast_sent)
                 || (match_index <= progress.match_index && progress.probe_previous.is_none())
             {
                 return Vec::new();
@@ -365,6 +385,12 @@ impl Node {
 
     pub(super) fn become_leader(&mut self) -> Vec<Effect> {
         let durable = self.log.durable_index;
+        if let Some(live) = &mut self.multicast {
+            *live = LiveStream {
+                start: durable,
+                sent: 0,
+            };
+        }
         let peers = self
             .other_voters()
             .map(|peer| {
@@ -420,19 +446,48 @@ impl Node {
         let RoleState::Leader(peers) = &mut self.role else {
             return;
         };
+        let window = self.replication_window.get().into();
+        let term = self.hard_state.current_term;
+        let mut available = self.log.replication_index;
+        if let Some(live) = &mut self.multicast {
+            if mode == Replicate::Retry {
+                available = available.min(live.start.max(live.sent));
+            } else {
+                let through =
+                    available.min(self.log.commit_index.max(live.start).saturating_add(window));
+                let after = live.sent.max(live.start);
+                if after < through {
+                    for index in (after + 1)..=through {
+                        effects.push(Effect::MulticastAppend(Self::append_message(
+                            &self.log,
+                            term,
+                            index - 1,
+                            Some(index),
+                        )));
+                    }
+                    live.sent = through;
+                    return;
+                }
+                if mode == Replicate::New {
+                    return;
+                }
+                // With no new live data, send the commit watermark by unicast.
+                available = 0;
+            }
+        }
         let start = effects.len();
         for (&peer, progress) in peers {
             Self::emit_appends(
                 &self.log,
-                self.hard_state.current_term,
-                self.replication_window.get().into(),
+                term,
+                progress.eligible(available, window),
                 peer,
                 progress,
                 mode,
                 effects,
             );
         }
-        // Keep equal appends to different peers adjacent for multicast routing.
+        // Keep equal appends adjacent so unicast sends can share one encoding.
         effects[start..].sort_unstable_by_key(|effect| {
             let Effect::Send {
                 recipient,
@@ -454,11 +509,18 @@ impl Node {
         let RoleState::Leader(peers) = &mut self.role else {
             return;
         };
+        let mut available = self.log.replication_index;
+        if let Some(live) = &self.multicast {
+            if mode == Replicate::New {
+                return;
+            }
+            available = available.min(live.start.max(live.sent));
+        }
         if let Some(progress) = peers.get_mut(&peer) {
             Self::emit_appends(
                 &self.log,
                 self.hard_state.current_term,
-                self.replication_window.get().into(),
+                progress.eligible(available, self.replication_window.get().into()),
                 peer,
                 progress,
                 mode,
@@ -470,7 +532,7 @@ impl Node {
     fn emit_appends(
         log: &LogState,
         term: Term,
-        window: LogIndex,
+        through: LogIndex,
         peer: NodeId,
         progress: &mut PeerProgress,
         mode: Replicate,
@@ -478,9 +540,7 @@ impl Node {
     ) {
         if let Some(previous) = progress.probe_previous {
             if mode == Replicate::Retry {
-                let entry = previous
-                    .checked_add(1)
-                    .filter(|&index| index <= log.replication_index);
+                let entry = previous.checked_add(1).filter(|&index| index <= through);
                 progress.sent_through = progress.sent_through.max(entry.unwrap_or(previous));
                 effects.push(Self::append_effect(log, term, peer, previous, entry));
             }
@@ -498,9 +558,6 @@ impl Node {
         } else {
             progress.sent_through
         };
-        let through = log
-            .replication_index
-            .min(progress.match_index.saturating_add(window));
         if after < through {
             for index in (after + 1)..=through {
                 effects.push(Self::append_effect(log, term, peer, index - 1, Some(index)));
@@ -527,13 +584,22 @@ impl Node {
     ) -> Effect {
         Effect::Send {
             recipient: peer,
-            message: Message::AppendEntries {
-                term,
-                prev_log_index: previous,
-                prev_log_term: log.term_at(previous).unwrap_or(0),
-                leader_commit: log.commit_index,
-                entry: index.and_then(|index| log.entry_at(index)).cloned(),
-            },
+            message: Self::append_message(log, term, previous, index),
+        }
+    }
+
+    fn append_message(
+        log: &LogState,
+        term: Term,
+        previous: LogIndex,
+        index: Option<LogIndex>,
+    ) -> Message {
+        Message::AppendEntries {
+            term,
+            prev_log_index: previous,
+            prev_log_term: log.term_at(previous).unwrap_or(0),
+            leader_commit: log.commit_index,
+            entry: index.and_then(|index| log.entry_at(index)).cloned(),
         }
     }
 

@@ -13,7 +13,7 @@ use core::num::NonZeroU16;
 
 use crate::{Effect, Entry, Event, HardState, LogIndex, LogRevision, Message, NodeId, Role, Term};
 use election::PendingHardState;
-use replication::{FollowerProgress, PeerProgress, PendingReplacement};
+use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
 
 pub use recovery::RecoveryError;
 
@@ -64,15 +64,24 @@ pub struct Node {
     log: LogState,
     pending_write: Option<PendingWrite>,
     replication_window: NonZeroU16,
+    multicast: Option<LiveStream>,
 }
 
 impl Node {
     pub const DEFAULT_REPLICATION_WINDOW: NonZeroU16 = NonZeroU16::new(8).unwrap();
 
-    /// Sets the number of unacknowledged entries streamed to each peer.
+    /// Sets the per-peer window and, in multicast mode, the live send window.
     #[must_use]
     pub fn with_replication_window(mut self, window: NonZeroU16) -> Self {
         self.replication_window = window;
+        self
+    }
+
+    /// Emits new entries as group sends; peer-specific sends carry control
+    /// messages and repair data.
+    #[must_use]
+    pub fn with_multicast_stream(mut self) -> Self {
+        self.multicast = Some(LiveStream::default());
         self
     }
 

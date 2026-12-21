@@ -143,21 +143,28 @@ Recovery starts a new node instance; the runtime must not deliver completions
 from the previous instance.
 
 The leader probes for a common prefix on election when it has a retained log.
-Once it knows a peer's prefix, it sends up to the configured window (eight
-entries by default) ahead of that peer's durable match index. A cumulative ACK
-frees slots only for that peer and only up to a position already sent.
-Heartbeat ticks retransmit the
-unacknowledged range. Rejections can move a probe back, but do not rewind an
-active window: a delayed rejection can refer to an already repaired gap.
-Each entry still occupies one bounded datagram, and aligned sends are grouped
-by index for multicast.
 
-Core send effects remain peer-specific. In `udp-unicast`, every effect is routed
-to its peer. In `udp-multicast`, only consecutive equal `AppendEntries` effects
-whose recipients are exactly the full peer set are encoded once and routed as
-one group datagram. Divergent appends, subsets, elections, vote responses,
-append responses, and peer-specific retry remain unicast; equal unicast fan-out
-shares one immutable encoded `Frame` allocation.
+- In `udp-unicast`, each peer gets a window (eight entries by default) ahead
+  of its durable match. A cumulative ACK frees slots for that peer. Equal
+  unicast appends can share an encoded `Frame`.
+- In `udp-multicast`, the leader sends each new eligible entry to the group once
+  as the live stream advances. The send limit is the higher of the commit
+  index and the inherited log boundary at election, plus the configured
+  window. The inherited boundary leaves room for a current-term entry even
+  when an older uncommitted suffix is longer than a window. A slow follower
+  cannot hold back the live stream while another durable majority advances
+  commit. A receipt does not release window space.
+- Probes, votes, responses, standalone commit updates, and retries are unicast.
+  Heartbeat ticks still retry the unacknowledged per-peer range, subject to
+  fresh receipts. Rejections can move a probe back, but do not rewind an active
+  window. The retry path can recover even when no follower receives group
+  packets. Exact-gap repair remains future work.
+
+[HovercRaft (EuroSys 2020)](https://marioskogias.github.io/docs/hovercraft.pdf)
+is a precedent for this split: HovercRaft++ uses a programmable switch to
+multicast append metadata and repairs lagging followers point to point before
+they rejoin the live stream. Skiff multicasts complete entries and requires
+disk-durable ACKs at the Raft boundary.
 
 Outbound traffic is bounded by physical datagram count and exact encoded bytes.
 Each queue item also records its logical recipient deliveries, so one multicast
@@ -236,7 +243,7 @@ election_max_ms = 600
 heartbeat_ms = 100
 ```
 
-For throughput comparisons, use `[performance]` to set the leader's per-peer
+For throughput comparisons, use `[performance]` to set the leader's
 replication window (1–8,192 entries), each node's outstanding write limit
 (1–16,384), and its maximum entries per WAL group (up to the outstanding
 write limit). Defaults:

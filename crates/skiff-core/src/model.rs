@@ -134,6 +134,8 @@ pub enum Effect {
         recipient: NodeId,
         message: Message,
     },
+    /// Publish one new append to the multicast group.
+    MulticastAppend(Message),
     ResetTimer(Timer),
     Apply(Vec<Entry>),
 }

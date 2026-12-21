@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -230,6 +230,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Err(RuntimeError::new("peer source addresses must be unique"));
         }
 
+        let node = match config.transport_profile {
+            TransportProfile::UdpMulticast { .. } => node.with_multicast_stream(),
+            TransportProfile::UdpUnicast => node,
+        };
         let now = Instant::now();
         let election_span_ms = (election_max - election_min).as_millis().saturating_add(1);
         let mut runtime = Self {
@@ -447,7 +451,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     Write::ReplaceSuffix(revision, entry)
                 }
                 Effect::Send { recipient, message } => {
-                    if let Message::AppendEntries { .. } = message {
+                    if let Message::AppendEntries { entry, .. } = &message {
                         let mut recipients = vec![recipient];
                         while let Some(Effect::Send { message: next, .. }) = effects.front() {
                             if next != &message {
@@ -458,10 +462,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                             };
                             recipients.push(recipient);
                         }
-                        self.route_append(&recipients, &message)?;
+                        self.route_unicast(&recipients, &message, entry.is_none())?;
                     } else {
                         self.route_unicast(std::slice::from_ref(&recipient), &message, false)?;
                     }
+                    continue;
+                }
+                Effect::MulticastAppend(message) => {
+                    let TransportProfile::UdpMulticast { group } = self.profile else {
+                        return Err(RuntimeError::new(
+                            "multicast append requires a multicast group",
+                        ));
+                    };
+                    self.enqueue_outbound(group, encode(&message)?, false, self.peers.len())?;
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -488,25 +501,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
         }
         self.flush_outbound()
-    }
-
-    fn route_append(
-        &mut self,
-        recipients: &[NodeId],
-        message: &Message,
-    ) -> Result<(), RuntimeError> {
-        let Message::AppendEntries { entry, .. } = message else {
-            unreachable!("append routing only handles AppendEntries");
-        };
-        let heartbeat = entry.is_none();
-        let exact_peer_set = recipients.len() == self.peers.len()
-            && recipients.iter().copied().collect::<BTreeSet<_>>()
-                == self.peers.keys().copied().collect();
-        if exact_peer_set && let TransportProfile::UdpMulticast { group } = self.profile {
-            let frame = encode(message)?;
-            return self.enqueue_outbound(group, frame, heartbeat, recipients.len());
-        }
-        self.route_unicast(recipients, message, heartbeat)
     }
 
     fn route_unicast(
@@ -992,16 +986,13 @@ mod tests {
     }
 
     #[test]
-    fn udp_multicast_aligned_append_queues_one_group_datagram_for_all_peers() {
+    fn udp_multicast_live_append_queues_one_group_datagram_for_all_peers() {
         let group = "239.192.0.1:9100".parse().unwrap();
         let message = append(1);
         let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
 
         runtime
-            .execute_effects(sends(
-                &[2, 3, 4],
-                &[message.clone(), message.clone(), message],
-            ))
+            .execute_effects(VecDeque::from([Effect::MulticastAppend(message)]))
             .unwrap();
 
         assert_eq!(runtime.outbound.len(), 1);
@@ -1012,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn udp_multicast_keeps_divergent_and_subset_appends_on_shared_unicast_frames() {
+    fn udp_multicast_keeps_repairs_unicast_even_when_all_peers_need_the_same_entry() {
         let group = "239.192.0.1:9100".parse().unwrap();
         let mut divergent = comparison_runtime(TransportProfile::UdpMulticast { group });
         divergent
@@ -1027,12 +1018,15 @@ mod tests {
         );
 
         let message = append(1);
-        let mut subset = comparison_runtime(TransportProfile::UdpMulticast { group });
-        subset
-            .execute_effects(sends(&[2, 3], &[message.clone(), message]))
+        let mut aligned = comparison_runtime(TransportProfile::UdpMulticast { group });
+        aligned
+            .execute_effects(sends(
+                &[2, 3, 4],
+                &[message.clone(), message.clone(), message],
+            ))
             .unwrap();
-        assert_eq!(subset.outbound.len(), 2);
-        let mut items = subset.outbound.iter();
+        assert_eq!(aligned.outbound.len(), 3);
+        let mut items = aligned.outbound.iter();
         let first = items.next().unwrap();
         let second = items.next().unwrap();
         assert_eq!(
@@ -1040,7 +1034,7 @@ mod tests {
             second.frame.as_ref().as_ptr()
         );
         assert!(
-            subset
+            aligned
                 .outbound
                 .iter()
                 .all(|item| !item.destination.ip().is_multicast())

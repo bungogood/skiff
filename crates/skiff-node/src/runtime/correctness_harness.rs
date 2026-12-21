@@ -36,6 +36,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_profile(TransportProfile::UdpUnicast)
+    }
+
+    fn with_profile(profile: TransportProfile) -> Self {
         let network = SimulatedNetwork::default();
         let addresses = BTreeMap::from([
             (1, "127.0.0.1:19101".parse().unwrap()),
@@ -52,13 +56,19 @@ impl Harness {
                     storage.recovered_state(),
                 )
                 .unwrap();
-                let transport = network.bind(addresses[&id]).unwrap();
+                let mut transport = network.bind(addresses[&id]).unwrap();
+                if let TransportProfile::UdpMulticast { group } = profile {
+                    transport.join_multicast(group).unwrap();
+                }
                 let runtime = Runtime::new(
                     node,
                     transport,
                     storage,
                     peer_map(id, &addresses),
-                    runtime_config(),
+                    RuntimeConfig {
+                        transport_profile: profile,
+                        ..runtime_config()
+                    },
                     Telemetry::default(),
                 )
                 .unwrap();
@@ -369,6 +379,30 @@ fn restarted_leader_commits_a_prior_term_entry_only_after_a_current_term_entry()
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.commit_index(), 2);
         assert_eq!(runtime.node.applied_index(), 2);
+    }
+}
+
+#[test]
+fn complete_multicast_loss_still_allows_unicast_repair_and_commit() {
+    let group = "239.192.0.1:19100".parse().unwrap();
+    let mut harness = Harness::with_profile(TransportProfile::UdpMulticast { group });
+    harness.elect_one().unwrap();
+    harness.propose(1, b"lost on the live stream").unwrap();
+
+    let live = harness.network.pending();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].destination, group);
+    harness.network.drop_datagram(live[0].id).unwrap();
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
+
+    harness.heartbeat(1).unwrap();
+    let repair = harness.network.pending();
+    assert_eq!(repair.len(), 2);
+    assert!(repair.iter().all(|packet| packet.destination != group));
+    assert!(repair.iter().all(|packet| packet.bytes == live[0].bytes));
+    harness.drain().unwrap();
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.applied_index(), 1);
     }
 }
 

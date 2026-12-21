@@ -71,6 +71,7 @@ impl Node {
             },
             pending_write: None,
             replication_window: Self::DEFAULT_REPLICATION_WINDOW,
+            multicast: None,
         })
     }
 }

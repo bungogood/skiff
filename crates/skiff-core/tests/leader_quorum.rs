@@ -22,6 +22,18 @@ fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Ent
     })
 }
 
+fn live_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
+    effects.iter().filter_map(|effect| {
+        let Effect::MulticastAppend(Message::AppendEntries {
+            entry: Some(entry), ..
+        }) = effect
+        else {
+            return None;
+        };
+        Some(entry.index)
+    })
+}
+
 fn leader() -> Node {
     elect(Node::new(1, [2, 3]).unwrap())
 }
@@ -281,6 +293,106 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
             .count(),
         2
     );
+}
+
+#[test]
+fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
+    let window = 2u16.try_into().unwrap();
+    let mut node = elect(
+        Node::new(1, [2, 3])
+            .unwrap()
+            .with_multicast_stream()
+            .with_replication_window(window),
+    );
+    let reply = |from, through| Event::Received {
+        from,
+        message: Message::AppendResponse {
+            term: 1,
+            accepted: true,
+            match_index: through,
+            retry_index: through + 1,
+        },
+    };
+    for _ in 0..8 {
+        node.propose(Bytes::from_static(b"command")).unwrap();
+    }
+    let first = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 8,
+    });
+    assert!(live_indexes(&first).eq([1, 2]));
+    assert_eq!(node.commit_index(), 0);
+    assert!(
+        node.step(reply(2, 3)).is_empty(),
+        "unsent entries cannot count"
+    );
+
+    // The fast follower supplies one full window per round; the other
+    // follower has yet to finish even one write.
+    assert!(live_indexes(&node.step(reply(2, 2))).eq([3, 4]));
+    assert!(live_indexes(&node.step(reply(2, 4))).eq([5, 6]));
+    assert_eq!(node.commit_index(), 4);
+    assert_eq!(node.peer_match_index(3), Some(0));
+
+    // The fast follower goes silent. A receipt and a durable ACK below
+    // commit cannot free any space, and repair cannot send beyond the tip.
+    assert!(
+        node.step(Event::Received {
+            from: 3,
+            message: Message::AppendReceipt {
+                term: 1,
+                through: 6
+            },
+        })
+        .is_empty()
+    );
+    assert!(node.step(reply(3, 4)).is_empty());
+    let retry = node.step(Event::HeartbeatTimeout);
+    assert!(live_indexes(&retry).next().is_none());
+    assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|entry| entry.index <= 6)));
+    assert_eq!(node.commit_index(), 4);
+
+    // Now the slower follower finishes one entry at a time. The leader
+    // publishes one new entry per advancing durable ACK.
+    assert!(live_indexes(&node.step(reply(3, 5))).eq([7]));
+    assert!(live_indexes(&node.step(reply(3, 6))).eq([8]));
+    assert_eq!(node.commit_index(), 6);
+    assert_eq!(node.peer_match_index(2), Some(4));
+}
+
+#[test]
+fn inherited_suffix_does_not_block_a_new_terms_live_window() {
+    let mut node = elect(
+        Node::recover(
+            1,
+            [2, 3],
+            RecoveredState {
+                hard_state: HardState {
+                    current_term: 1,
+                    voted_for: None,
+                },
+                log: (1..=4)
+                    .map(|index| Entry {
+                        index,
+                        term: 1,
+                        command: Bytes::new(),
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap()
+        .with_multicast_stream()
+        .with_replication_window(2u16.try_into().unwrap()),
+    );
+    for _ in 0..3 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    let first = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 7,
+    });
+    assert!(live_indexes(&first).eq([5, 6]));
+    assert_eq!(node.commit_index(), 0);
 }
 
 #[test]
