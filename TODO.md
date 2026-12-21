@@ -6,10 +6,13 @@ under the same quorum and durability rules.
 
 ## Next: repair and backpressure
 
+- [x] Model MoldUDP-style receipt hints, durable ACKs, and repair deadlines
+  separately from consensus in [`ReceiptRepair.lean`](verification/ReceiptRepair.lean).
 - [ ] Replace whole-window retries with paced gap repair. Distinguish a missing
-  entry from a follower that has received it and is still syncing. Keep
-  durable ACKs as the only evidence of follower durability; coalesce replies
-  to duplicates without losing recovery from a dropped ACK.
+  entry from a follower that has retained it and is still syncing. Carry
+  volatile receipt hints scoped to the receiver incarnation, with bounded
+  expiry. Keep durable ACKs as the only evidence of follower durability;
+  coalesce replies without losing recovery from a dropped ACK.
 - [ ] Fall back to explicit unicast when multicast makes no progress. Test
   group-only loss while unicast stays healthy, including election stability
   and catch-up.

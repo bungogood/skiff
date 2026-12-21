@@ -451,6 +451,17 @@ or mismatched bytes. In particular, later media damage to the newest batch can
 be indistinguishable from an interrupted sync. The model does not prove the
 Rust parser, filesystem behavior, segment rotation, or term/vote persistence.
 
+[`ReceiptRepair.lean`](../verification/ReceiptRepair.lean) is a separate executable
+model for a proposed UDP repair policy. A receipt names a validated prefix
+retained in memory and temporarily suppresses retries; only a matched durable
+Raft ACK advances the durable position. Lean checks the watermark ordering,
+rejects stale or unsent feedback, and proves that duplicate receipts cannot
+extend the retry deadline. When receipts expire or the receiver restarts,
+repair can begin immediately after the durable position. The model assumes
+that the runtime identifies the active log stream and receiver incarnation,
+and uses a local monotonic clock. It is not yet connected to the Rust
+transport or a proof of delivery under packet loss.
+
 `Node::step` and `Node::recover` remain the public boundary. Aeneas translates
 private functions, and Lean's history stays outside runtime state. The
 append-response gate uses scalar fields, and the deferred path filters its
