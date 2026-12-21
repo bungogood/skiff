@@ -470,9 +470,11 @@ UDP wire version 3 adds a 64-byte `AppendReceipt` frame. A follower can send
 one cumulative receipt after a receive batch when its matched prefix advances
 ahead of disk. An in-term receipt within the leader's sent window can suppress
 retransmission of that prefix for one retry tick. A duplicate cannot rearm
-that hint. A delayed pre-restart receipt can still suppress a tick; without
-fresh progress, the retry after that starts at the durable match. Only a
-successful durable Raft ACK advances that match or frees replication credits.
+that hint. When the receipt covers the whole window, the retry tick probes
+the received position with an empty append so a follower can resend a lost
+durable ACK. A delayed pre-restart receipt can still suppress one tick; without
+fresh progress the next retry starts at the durable match. Only a successful
+durable Raft ACK advances that match or frees replication credits.
 Wire versions 2 and 3 cannot be mixed.
 
 [`ReceiptRepair.lean`](../verification/ReceiptRepair.lean) checks the extracted

@@ -284,6 +284,78 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 }
 
 #[test]
+fn a_fully_received_window_is_probed_for_a_durable_ack() {
+    let mut node = leader();
+    propose_durable(&mut node);
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendReceipt {
+            term: 1,
+            through: 1,
+        },
+    });
+
+    let probe = Message::AppendEntries {
+        term: 1,
+        prev_log_index: 1,
+        prev_log_term: 1,
+        leader_commit: 0,
+        entry: None,
+    };
+    assert!(node.step(Event::HeartbeatTimeout).contains(&Effect::Send {
+        recipient: 2,
+        message: probe.clone(),
+    }));
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
+
+    let mut follower = Node::recover(
+        2,
+        [1, 3],
+        RecoveredState {
+            hard_state: HardState {
+                current_term: 1,
+                voted_for: Some(1),
+            },
+            log: node.log().to_vec(),
+        },
+    )
+    .unwrap();
+    let ack = Message::AppendResponse {
+        term: 1,
+        accepted: true,
+        match_index: 1,
+        retry_index: 2,
+    };
+    assert!(
+        follower
+            .step(Event::Received {
+                from: 1,
+                message: probe
+            })
+            .contains(&Effect::Send {
+                recipient: 1,
+                message: ack.clone()
+            })
+    );
+
+    // Delay the ACK past the next retry: the absence of a new receipt
+    // should make the leader send the entry again.
+    let fallback = node.step(Event::HeartbeatTimeout);
+    assert!(
+        appends(&fallback)
+            .filter(|(peer, _, _)| *peer == 2)
+            .map(|(_, _, entry)| entry.unwrap().index)
+            .eq([1])
+    );
+    node.step(Event::Received {
+        from: 2,
+        message: ack,
+    });
+    assert_eq!(node.commit_index(), 1);
+}
+
+#[test]
 fn a_receipt_only_skips_a_prefix_for_one_retry() {
     let mut node = leader();
     for _ in 0..3 {

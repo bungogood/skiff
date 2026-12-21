@@ -507,13 +507,14 @@ impl Node {
             }
             progress.sent_through = progress.sent_through.max(through);
         } else if mode != Replicate::New {
-            effects.push(Self::append_effect(
-                log,
-                term,
-                peer,
-                progress.match_index,
-                None,
-            ));
+            // Probe a fully received window for a durable ACK. If the follower
+            // lost that prefix, the next retry starts at the durable match.
+            let previous = if mode == Replicate::Retry {
+                after
+            } else {
+                progress.match_index
+            };
+            effects.push(Self::append_effect(log, term, peer, previous, None));
         }
     }
 
