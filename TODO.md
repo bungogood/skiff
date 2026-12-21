@@ -56,6 +56,8 @@ under the same quorum and durability rules.
 
 - [ ] Reuse receive buffers and reduce WAL/codec copies. Keep platform-specific
   batching and CPU affinity private to the runtime and adapters.
+- [ ] Evaluate Mio readiness polling for sockets, timers, and storage wakeups
+  against the current 1 ms polling loop. Measure idle CPU and ACK tail latency.
 - [ ] Compare TCP with the same core and durability rules.
 - [ ] Evaluate MoldUDP64-style packet batching, sequence numbers, and gap
   repair for UDP transport while preserving Raft's durable acknowledgments.
