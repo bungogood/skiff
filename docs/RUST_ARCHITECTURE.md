@@ -244,7 +244,7 @@ write limit). Defaults:
 ```toml
 [performance]
 replicate_before_sync = false
-append_receipts = false
+append_receipts = true
 replication_window = 8
 wal_queue_entries = 64
 wal_group_entries = 64
@@ -264,8 +264,8 @@ udp_socket_buffer_bytes = 4194304
 
 Set `replicate_before_sync = true` to test overlapping network replication with
 the leader's local sync, using the same window, WAL groups, and commit contract.
-Set `append_receipts = true` on followers (or all voters) to test sending
-volatile receive watermarks alongside durable acknowledgements.
+Set `append_receipts = false` on all voters to benchmark without volatile
+receive watermarks. The setting only controls whether a follower sends receipts.
 
 `wal_group_delay_us` bounds how long the writer waits for another entry after
 starting a group, up to 10 ms. The optional socket buffer setting requests
@@ -307,7 +307,17 @@ from **57,448 to 42,625**. No append was rejected and all nodes applied the
 full log in all six runs. Median committed goodput was **0.612 vs 0.678 Gbps**,
 and admission-to-apply p99 was **761 vs 580 ms**. One enabled run fell to
 **0.259 Gbps** and **1,812 ms p99** with more retries than any disabled run.
-This short loopback result leaves receipts opt-in pending a sustained test.
+
+After adding receipt-based probes for lost durable ACKs, a second Mac loopback
+comparison used 196,608 entries per burst and 256 MiB WAL segments so the runs
+crossed a rotation. Across three runs per setting, the median number of extra
+data sends fell from **196,608 to 136,195** and combined follower durable
+responses fell from **171,289 to 120,803**, with **6,714** receipts sent.
+Median committed goodput rose from **0.571 to 0.624 Gbps**; admission-to-apply
+p99 fell from **2,646 to 2,240 ms**. All nodes applied the full log in all
+runs. These are saturated loopback bursts; all three enabled runs sent fewer
+extra data packets and had a lower p99 than all three disabled runs. Receipts
+are enabled by default.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:
