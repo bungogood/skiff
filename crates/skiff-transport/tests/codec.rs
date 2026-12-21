@@ -1,13 +1,13 @@
 use bytes::Bytes;
-use crc32c::{crc32c, crc32c_append};
+use crc32c::crc32c;
 use skiff_core::{Entry, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
-    Error, HEADER_BYTES, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, MAX_ENTRIES, decode, encode,
+    APPEND_OVERHEAD_BYTES, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, MAX_ENTRIES, decode,
+    encode,
 };
 
-const ENTRY_HEADER_BYTES: usize = 20;
-const CHECKSUM_OFFSET: usize = 56;
+const CHECKSUM_BYTES: usize = 4;
 
 fn round_trip(message: &Message) {
     assert_eq!(decode(encode(message).unwrap()).unwrap(), *message);
@@ -22,11 +22,8 @@ fn entry(index: u64, term: u64, command: &[u8]) -> Entry {
 }
 
 fn rewrite_checksum(bytes: &mut [u8]) {
-    let checksum = crc32c_append(
-        crc32c(&bytes[..CHECKSUM_OFFSET]),
-        &bytes[CHECKSUM_OFFSET + 4..],
-    );
-    bytes[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 4].copy_from_slice(&checksum.to_be_bytes());
+    let (payload, checksum) = bytes.split_at_mut(bytes.len() - CHECKSUM_BYTES);
+    checksum.copy_from_slice(&crc32c(payload).to_be_bytes());
 }
 
 fn edit(frame: Frame, update: impl FnOnce(&mut Vec<u8>)) -> Frame {
@@ -52,14 +49,25 @@ fn vote_responses_round_trip() {
 }
 
 #[test]
-fn heartbeat_is_an_empty_append_entries_message() {
-    round_trip(&Message::AppendEntries {
+fn heartbeat_and_zero_byte_command_are_distinct() {
+    let heartbeat = Message::AppendEntries {
         term: 12,
         prev_log_index: 91,
         prev_log_term: 7,
         leader_commit: 88,
         entry: None,
-    });
+    };
+    let append = Message::AppendEntries {
+        term: 12,
+        prev_log_index: 91,
+        prev_log_term: 7,
+        leader_commit: 88,
+        entry: Some(entry(92, 12, b"")),
+    };
+    assert_eq!(encode(&heartbeat).unwrap().len(), 42);
+    assert_eq!(encode(&append).unwrap().len(), 50);
+    round_trip(&heartbeat);
+    round_trip(&append);
 }
 
 #[test]
@@ -87,7 +95,7 @@ fn decoded_command_shares_the_frame_allocation() {
         entry: Some(entry(41, 12, b"shared command")),
     })
     .unwrap();
-    let command_start = HEADER_BYTES + ENTRY_HEADER_BYTES;
+    let command_start = APPEND_OVERHEAD_BYTES - CHECKSUM_BYTES;
     let expected_pointer = encoded.as_ref()[command_start..].as_ptr();
 
     let Message::AppendEntries {
@@ -114,19 +122,19 @@ fn append_responses_round_trip_all_progress_fields() {
 }
 
 #[test]
-fn append_receipt_is_a_distinct_header_only_frame() {
+fn append_receipt_is_a_distinct_compact_frame() {
     let message = Message::AppendReceipt {
         term: 12,
         through: 87,
     };
     let encoded = encode(&message).unwrap();
-    assert_eq!(encoded.len(), HEADER_BYTES);
+    assert_eq!(encoded.len(), 26);
     assert_eq!(decode(encoded.clone()), Ok(message));
     let malformed = edit(encoded, |bytes| {
-        bytes[12] = 1;
+        bytes.insert(bytes.len() - CHECKSUM_BYTES, 1);
         rewrite_checksum(bytes);
     });
-    assert_eq!(decode(malformed), Err(Error::InvalidFields));
+    assert_eq!(decode(malformed), Err(Error::InvalidLength));
 }
 
 #[test]
@@ -152,7 +160,7 @@ fn append_gap_round_trips_only_valid_nonempty_ranges() {
     })
     .unwrap();
     let inverted = edit(valid, |bytes| {
-        bytes[32..40].copy_from_slice(&16u64.to_be_bytes());
+        bytes[22..30].copy_from_slice(&16u64.to_be_bytes());
         rewrite_checksum(bytes);
     });
     assert_eq!(decode(inverted), Err(Error::InvalidFields));
@@ -176,7 +184,7 @@ fn largest_single_entry_command_fills_the_datagram() {
 #[test]
 fn datagram_and_single_command_limits_fit_ipv6_mtu() {
     assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
-    assert_eq!(MAX_COMMAND_BYTES, 1_368);
+    assert_eq!(MAX_COMMAND_BYTES, 1_402);
     assert_eq!(MAX_ENTRIES, 1);
 }
 
@@ -193,29 +201,6 @@ fn corruption_is_rejected() {
     let encoded = edit(encoded, |bytes| *bytes.last_mut().unwrap() ^= 1);
 
     assert_eq!(decode(encoded), Err(Error::Checksum));
-}
-
-#[test]
-fn fixed_and_entry_reserved_fields_are_rejected() {
-    let message = Message::AppendEntries {
-        term: 2,
-        prev_log_index: 4,
-        prev_log_term: 1,
-        leader_commit: 3,
-        entry: Some(entry(5, 2, b"x")),
-    };
-
-    let fixed_reserved = edit(encode(&message).unwrap(), |bytes| {
-        bytes[48] = 1;
-        rewrite_checksum(bytes);
-    });
-    assert_eq!(decode(fixed_reserved), Err(Error::ReservedFields));
-
-    let entry_reserved = edit(encode(&message).unwrap(), |bytes| {
-        bytes[HEADER_BYTES + 18] = 1;
-        rewrite_checksum(bytes);
-    });
-    assert_eq!(decode(entry_reserved), Err(Error::ReservedFields));
 }
 
 #[test]
@@ -238,7 +223,7 @@ fn every_truncation_is_rejected() {
 }
 
 #[test]
-fn exact_declared_length_is_required() {
+fn control_frames_require_the_exact_size_for_their_kind() {
     let encoded = edit(
         encode(&Message::VoteResponse {
             term: 2,
@@ -246,7 +231,7 @@ fn exact_declared_length_is_required() {
         })
         .unwrap(),
         |bytes| {
-            bytes[8..10].copy_from_slice(&(u16::try_from(HEADER_BYTES + 1).unwrap()).to_be_bytes());
+            bytes.insert(bytes.len() - CHECKSUM_BYTES, 1);
             rewrite_checksum(bytes);
         },
     );
@@ -255,25 +240,23 @@ fn exact_declared_length_is_required() {
 }
 
 #[test]
-fn append_entry_count_must_consume_the_exact_payload() {
+fn append_requires_the_full_entry_term() {
     let encoded = edit(
         encode(&Message::AppendEntries {
             term: 2,
             prev_log_index: 0,
             prev_log_term: 0,
             leader_commit: 0,
-            entry: Some(entry(1, 2, b"payload")),
+            entry: Some(entry(1, 2, b"")),
         })
         .unwrap(),
         |bytes| {
-            bytes.push(0);
-            let length = u16::try_from(bytes.len()).unwrap();
-            bytes[8..10].copy_from_slice(&length.to_be_bytes());
+            bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
             rewrite_checksum(bytes);
         },
     );
 
-    assert_eq!(decode(encoded), Err(Error::InvalidEntries));
+    assert_eq!(decode(encoded), Err(Error::InvalidLength));
 }
 
 #[test]
@@ -291,7 +274,7 @@ fn unsupported_version_is_rejected() {
 }
 
 #[test]
-fn invalid_boolean_representation_is_rejected() {
+fn unknown_kind_is_rejected() {
     let encoded = edit(
         encode(&Message::VoteResponse {
             term: 2,
@@ -299,12 +282,12 @@ fn invalid_boolean_representation_is_rejected() {
         })
         .unwrap(),
         |bytes| {
-            bytes[12] = 2;
+            bytes[5] = u8::MAX;
             rewrite_checksum(bytes);
         },
     );
 
-    assert_eq!(decode(encoded), Err(Error::InvalidFields));
+    assert_eq!(decode(encoded), Err(Error::UnknownKind));
 }
 
 #[test]

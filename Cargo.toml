@@ -17,7 +17,6 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = ["
 opentelemetry_sdk = { version = "0.32", features = ["metrics"] }
 socket2 = "0.6"
 thiserror = "2"
-zerocopy = { version = "0.8", features = ["derive"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

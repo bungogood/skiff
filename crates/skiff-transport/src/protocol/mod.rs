@@ -1,70 +1,41 @@
-//! Skiff's bounded, checksummed consensus wire protocol.
+//! Skiff's bounded, checksummed wire protocol.
 //!
-//! Every message starts with a typed, fixed 64-byte header. An optional append
-//! entry follows as a typed 20-byte record and its complete command payload.
+//! The common prefix is magic, version, kind, and term. The kind determines
+//! the fixed fields that follow. Only a data append can have a variable tail:
+//! its command extends to the checksum at the end of the frame.
 
-use crc32c::{crc32c, crc32c_append};
+use bytes::{Buf, BufMut};
+use crc32c::crc32c;
 use skiff_core::{Entry, Message};
 use thiserror::Error;
-use zerocopy::byteorder::big_endian::{U16, U32, U64};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::Frame;
 
-/// Maximum UDP payload, leaving room for IPv6 and UDP headers in a 1500-byte MTU.
+/// Maximum UDP payload for IPv6 with a 1,500-byte MTU and no extension headers.
 pub const MAX_DATAGRAM_BYTES: usize = 1452;
-/// Size of the fixed protocol header.
-pub const HEADER_BYTES: usize = size_of::<Header>();
-/// Size of an entry record before its command bytes.
-pub const ENTRY_HEADER_BYTES: usize = size_of::<EntryHeader>();
+/// Framing bytes for an append containing a command, including its CRC.
+pub const APPEND_OVERHEAD_BYTES: usize = COMMON_BYTES + 4 * INDEX_BYTES;
 /// Maximum command size when one entry occupies a complete datagram.
-pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - HEADER_BYTES - ENTRY_HEADER_BYTES;
+pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
 /// Maximum number of entries represented by the core append message.
 pub const MAX_ENTRIES: usize = 1;
 
-const HEADER_BYTES_U16: u16 = 64;
-const MAGIC: [u8; 4] = *b"SKIF";
-const VERSION: u8 = 4;
+const MAGIC: &[u8; 4] = b"SKIF";
+const VERSION: u8 = 5;
+const TAG_BYTES: usize = 6;
+const INDEX_BYTES: usize = size_of::<u64>();
+const CRC_BYTES: usize = size_of::<u32>();
+const COMMON_BYTES: usize = TAG_BYTES + INDEX_BYTES + CRC_BYTES;
 
-const REQUEST_VOTE_KIND: u8 = 1;
-const VOTE_RESPONSE_KIND: u8 = 2;
-const APPEND_ENTRIES_KIND: u8 = 3;
-const APPEND_RESPONSE_KIND: u8 = 4;
-const APPEND_RECEIPT_KIND: u8 = 5;
-const APPEND_GAP_KIND: u8 = 6;
-const CHECKSUM_OFFSET: usize = 56;
-
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct Header {
-    magic: [u8; 4],
-    version: u8,
-    kind: u8,
-    fixed_length: U16,
-    total_length: U16,
-    entry_count: U16,
-    flags: u8,
-    reserved_0: [u8; 3],
-    term: U64,
-    field_0: U64,
-    field_1: U64,
-    field_2: U64,
-    reserved_1: [u8; 8],
-    checksum: U32,
-    reserved_2: [u8; 4],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct EntryHeader {
-    index: U64,
-    term: U64,
-    command_length: U16,
-    reserved: [u8; 2],
-}
-
-const _: () = assert!(size_of::<Header>() == 64);
-const _: () = assert!(size_of::<EntryHeader>() == 20);
+const REQUEST_VOTE: u8 = 1;
+const VOTE_GRANTED: u8 = 2;
+const VOTE_DENIED: u8 = 3;
+const HEARTBEAT: u8 = 4;
+const DATA_APPEND: u8 = 5;
+const APPEND_ACCEPTED: u8 = 6;
+const APPEND_REJECTED: u8 = 7;
+const APPEND_RECEIPT: u8 = 8;
+const APPEND_GAP: u8 = 9;
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 /// A protocol encoding or validation error.
@@ -75,108 +46,65 @@ pub enum Error {
     InvalidIdentity,
     #[error("message has an unknown kind")]
     UnknownKind,
-    #[error("message has nonzero reserved fields")]
-    ReservedFields,
     #[error("message checksum is invalid")]
     Checksum,
-    #[error("message kind has invalid fixed fields")]
+    #[error("message kind has invalid fields")]
     InvalidFields,
-    #[error("append entry record is malformed or non-contiguous")]
+    #[error("append entry is not contiguous with its predecessor")]
     InvalidEntries,
 }
 
-/// Encodes a core consensus message into one bounded, checksummed frame.
-///
-/// Portable UDP needs one contiguous slice, so encoding allocates one frame and
-/// copies an append command into it once. Cloning the resulting frame is cheap.
+fn fixed_body_bytes(kind: u8) -> Result<usize, Error> {
+    let fields = match kind {
+        VOTE_GRANTED | VOTE_DENIED => 0,
+        APPEND_RECEIPT => 1,
+        REQUEST_VOTE | APPEND_ACCEPTED | APPEND_REJECTED | APPEND_GAP => 2,
+        HEARTBEAT => 3,
+        DATA_APPEND => 4,
+        _ => return Err(Error::UnknownKind),
+    };
+    Ok(fields * INDEX_BYTES)
+}
+
+/// Encodes one bounded, checksummed frame with a single command copy.
 ///
 /// # Errors
 ///
-/// Returns an error when an append entry is non-contiguous or the complete
-/// message cannot fit in one MTU-sized datagram.
+/// Returns an error for an oversized command, non-contiguous append, or
+/// malformed repair range.
 pub fn encode(message: &Message) -> Result<Frame, Error> {
-    let encoded_len = encoded_len(message)?;
-    let mut header = Header {
-        magic: MAGIC,
-        version: VERSION,
-        kind: 0,
-        fixed_length: U16::new(HEADER_BYTES_U16),
-        total_length: U16::new(u16::try_from(encoded_len).map_err(|_| Error::InvalidLength)?),
-        entry_count: U16::new(0),
-        flags: 0,
-        reserved_0: [0; 3],
-        term: U64::new(0),
-        field_0: U64::new(0),
-        field_1: U64::new(0),
-        field_2: U64::new(0),
-        reserved_1: [0; 8],
-        checksum: U32::new(0),
-        reserved_2: [0; 4],
-    };
-    let mut bytes = vec![0; encoded_len];
-
-    match message {
-        Message::RequestVote {
-            term,
-            last_log_index,
-            last_log_term,
-        } => {
-            header.kind = REQUEST_VOTE_KIND;
-            header.term = U64::new(*term);
-            header.field_0 = U64::new(*last_log_index);
-            header.field_1 = U64::new(*last_log_term);
-        }
+    let (kind, term, command_len) = match message {
+        Message::RequestVote { term, .. } => (REQUEST_VOTE, *term, 0),
         Message::VoteResponse { term, granted } => {
-            header.kind = VOTE_RESPONSE_KIND;
-            header.flags = u8::from(*granted);
-            header.term = U64::new(*term);
+            (if *granted { VOTE_GRANTED } else { VOTE_DENIED }, *term, 0)
         }
         Message::AppendEntries {
             term,
             prev_log_index,
-            prev_log_term,
-            leader_commit,
             entry,
-        } => {
-            validate_entry(*prev_log_index, entry.as_ref())?;
-            header.kind = APPEND_ENTRIES_KIND;
-            header.entry_count = U16::new(u16::from(entry.is_some()));
-            header.term = U64::new(*term);
-            header.field_0 = U64::new(*prev_log_index);
-            header.field_1 = U64::new(*prev_log_term);
-            header.field_2 = U64::new(*leader_commit);
-
-            if let Some(entry) = entry {
-                let entry_header = EntryHeader {
-                    index: U64::new(entry.index),
-                    term: U64::new(entry.term),
-                    command_length: U16::new(
-                        u16::try_from(entry.command.len()).map_err(|_| Error::InvalidLength)?,
-                    ),
-                    reserved: [0; 2],
-                };
-                bytes[HEADER_BYTES..HEADER_BYTES + ENTRY_HEADER_BYTES]
-                    .copy_from_slice(entry_header.as_bytes());
-                bytes[HEADER_BYTES + ENTRY_HEADER_BYTES..].copy_from_slice(&entry.command);
+            ..
+        } => match entry {
+            Some(entry) => {
+                if prev_log_index.checked_add(1) != Some(entry.index) {
+                    return Err(Error::InvalidEntries);
+                }
+                if entry.command.len() > MAX_COMMAND_BYTES {
+                    return Err(Error::InvalidLength);
+                }
+                (DATA_APPEND, *term, entry.command.len())
             }
-        }
-        Message::AppendResponse {
-            term,
-            accepted,
-            match_index,
-            retry_index,
-        } => {
-            header.kind = APPEND_RESPONSE_KIND;
-            header.flags = u8::from(*accepted);
-            header.term = U64::new(*term);
-            header.field_0 = U64::new(*match_index);
-            header.field_1 = U64::new(*retry_index);
-        }
-        Message::AppendReceipt { term, through } => {
-            header.kind = APPEND_RECEIPT_KIND;
-            header.term = U64::new(*term);
-            header.field_0 = U64::new(*through);
-        }
+            None => (HEARTBEAT, *term, 0),
+        },
+        Message::AppendResponse { term, accepted, .. } => (
+            if *accepted {
+                APPEND_ACCEPTED
+            } else {
+                APPEND_REJECTED
+            },
+            *term,
+            0,
+        ),
+        Message::AppendReceipt { term, .. } => (APPEND_RECEIPT, *term, 0),
         Message::AppendGap {
             term,
             first,
@@ -185,177 +113,148 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
             if *first == 0 || first > through {
                 return Err(Error::InvalidFields);
             }
-            header.kind = APPEND_GAP_KIND;
-            header.term = U64::new(*term);
-            header.field_0 = U64::new(*first);
-            header.field_1 = U64::new(*through);
+            (APPEND_GAP, *term, 0)
         }
-    }
-
-    bytes[..HEADER_BYTES].copy_from_slice(header.as_bytes());
-    header.checksum = U32::new(message_checksum(&bytes));
-    bytes[..HEADER_BYTES].copy_from_slice(header.as_bytes());
+    };
+    let mut bytes = Vec::with_capacity(COMMON_BYTES + fixed_body_bytes(kind)? + command_len);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&[VERSION, kind]);
+    bytes.put_u64(term);
+    encode_body(message, &mut bytes);
+    let checksum = crc32c(&bytes);
+    bytes.put_u32(checksum);
     Ok(bytes.into())
 }
 
-/// Consumes and strictly validates one complete consensus frame.
-///
-/// Consuming the frame lets an append command become a [`bytes::Bytes`] slice
-/// of the same allocation; decoding does not copy command payload bytes.
+fn encode_body(message: &Message, bytes: &mut Vec<u8>) {
+    match message {
+        Message::RequestVote {
+            last_log_index,
+            last_log_term,
+            ..
+        } => {
+            bytes.put_u64(*last_log_index);
+            bytes.put_u64(*last_log_term);
+        }
+        Message::VoteResponse { .. } => {}
+        Message::AppendEntries {
+            prev_log_index,
+            prev_log_term,
+            leader_commit,
+            entry,
+            ..
+        } => {
+            bytes.put_u64(*prev_log_index);
+            bytes.put_u64(*prev_log_term);
+            bytes.put_u64(*leader_commit);
+            if let Some(entry) = entry {
+                bytes.put_u64(entry.term);
+                bytes.extend_from_slice(&entry.command);
+            }
+        }
+        Message::AppendResponse {
+            match_index,
+            retry_index,
+            ..
+        } => {
+            bytes.put_u64(*match_index);
+            bytes.put_u64(*retry_index);
+        }
+        Message::AppendReceipt { through, .. } => bytes.put_u64(*through),
+        Message::AppendGap { first, through, .. } => {
+            bytes.put_u64(*first);
+            bytes.put_u64(*through);
+        }
+    }
+}
+
+/// Checks one complete frame. An append command shares the receive allocation.
 ///
 /// # Errors
 ///
-/// Returns an error for invalid identity, version, lengths, reserved fields,
-/// checksum, kind-specific fields, or the append entry record.
+/// Returns an error for an invalid version, kind, size, checksum, or message body.
 pub fn decode(frame: Frame) -> Result<Message, Error> {
     let bytes = frame.as_ref();
-    if !(HEADER_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
+    if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
     }
-    let header =
-        Header::ref_from_bytes(&bytes[..HEADER_BYTES]).map_err(|_| Error::InvalidLength)?;
-    if header.magic != MAGIC
-        || header.version != VERSION
-        || header.fixed_length.get() != HEADER_BYTES_U16
-    {
+    if &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()] != VERSION {
         return Err(Error::InvalidIdentity);
     }
-    if usize::from(header.total_length.get()) != bytes.len() {
-        return Err(Error::InvalidLength);
-    }
-    if header.reserved_0 != [0; 3] || header.reserved_1 != [0; 8] || header.reserved_2 != [0; 4] {
-        return Err(Error::ReservedFields);
-    }
-    if header.checksum.get() != message_checksum(bytes) {
+    let payload_end = bytes.len() - CRC_BYTES;
+    if crc32c(&bytes[..payload_end]) != (&bytes[payload_end..]).get_u32() {
         return Err(Error::Checksum);
     }
-
-    let kind = header.kind;
-    let flags = header.flags;
-    let entry_count = header.entry_count.get();
-    let term = header.term.get();
-    let field_0 = header.field_0.get();
-    let field_1 = header.field_1.get();
-    let field_2 = header.field_2.get();
-    let is_control = entry_count == 0 && field_2 == 0 && bytes.len() == HEADER_BYTES;
-
+    let kind = bytes[TAG_BYTES - 1];
+    let fixed = fixed_body_bytes(kind)?;
+    let mut payload = &bytes[TAG_BYTES..payload_end];
+    let term = payload.get_u64();
+    if payload.len() < fixed || (kind != DATA_APPEND && payload.len() != fixed) {
+        return Err(Error::InvalidLength);
+    }
     match kind {
-        REQUEST_VOTE_KIND if flags == 0 && is_control => Ok(Message::RequestVote {
+        REQUEST_VOTE => Ok(Message::RequestVote {
             term,
-            last_log_index: field_0,
-            last_log_term: field_1,
+            last_log_index: payload.get_u64(),
+            last_log_term: payload.get_u64(),
         }),
-        VOTE_RESPONSE_KIND if flags <= 1 && is_control && field_0 == 0 && field_1 == 0 => {
-            Ok(Message::VoteResponse {
-                term,
-                granted: flags == 1,
-            })
-        }
-        APPEND_ENTRIES_KIND if flags == 0 && entry_count <= 1 => {
-            let entry = decode_entry(frame, entry_count, field_0)?;
+        VOTE_GRANTED | VOTE_DENIED => Ok(Message::VoteResponse {
+            term,
+            granted: kind == VOTE_GRANTED,
+        }),
+        HEARTBEAT | DATA_APPEND => {
+            let prev_log_index = payload.get_u64();
+            let prev_log_term = payload.get_u64();
+            let leader_commit = payload.get_u64();
+            let entry = if kind == DATA_APPEND {
+                let index = prev_log_index.checked_add(1).ok_or(Error::InvalidEntries)?;
+                let entry_term = payload.get_u64();
+                let command = if payload.is_empty() {
+                    bytes::Bytes::new()
+                } else {
+                    let mut command = frame.into_bytes();
+                    command.truncate(payload_end);
+                    command.advance(APPEND_OVERHEAD_BYTES - CRC_BYTES);
+                    command
+                };
+                Some(Entry {
+                    index,
+                    term: entry_term,
+                    command,
+                })
+            } else {
+                None
+            };
             Ok(Message::AppendEntries {
                 term,
-                prev_log_index: field_0,
-                prev_log_term: field_1,
-                leader_commit: field_2,
+                prev_log_index,
+                prev_log_term,
+                leader_commit,
                 entry,
             })
         }
-        APPEND_RESPONSE_KIND if flags <= 1 && is_control => Ok(Message::AppendResponse {
+        APPEND_ACCEPTED | APPEND_REJECTED => Ok(Message::AppendResponse {
             term,
-            accepted: flags == 1,
-            match_index: field_0,
-            retry_index: field_1,
+            accepted: kind == APPEND_ACCEPTED,
+            match_index: payload.get_u64(),
+            retry_index: payload.get_u64(),
         }),
-        APPEND_RECEIPT_KIND if flags == 0 && is_control && field_1 == 0 => {
-            Ok(Message::AppendReceipt {
-                term,
-                through: field_0,
-            })
-        }
-        APPEND_GAP_KIND if flags == 0 && is_control && field_0 != 0 && field_0 <= field_1 => {
+        APPEND_RECEIPT => Ok(Message::AppendReceipt {
+            term,
+            through: payload.get_u64(),
+        }),
+        APPEND_GAP => {
+            let first = payload.get_u64();
+            let through = payload.get_u64();
+            if first == 0 || first > through {
+                return Err(Error::InvalidFields);
+            }
             Ok(Message::AppendGap {
                 term,
-                first: field_0,
-                through: field_1,
+                first,
+                through,
             })
         }
-        REQUEST_VOTE_KIND | VOTE_RESPONSE_KIND | APPEND_ENTRIES_KIND | APPEND_RESPONSE_KIND
-        | APPEND_RECEIPT_KIND | APPEND_GAP_KIND => Err(Error::InvalidFields),
         _ => Err(Error::UnknownKind),
     }
-}
-
-fn encoded_len(message: &Message) -> Result<usize, Error> {
-    let Message::AppendEntries { entry, .. } = message else {
-        return Ok(HEADER_BYTES);
-    };
-    let Some(entry) = entry else {
-        return Ok(HEADER_BYTES);
-    };
-    if entry.command.len() > u16::MAX.into() {
-        return Err(Error::InvalidLength);
-    }
-    HEADER_BYTES
-        .checked_add(ENTRY_HEADER_BYTES)
-        .and_then(|length| length.checked_add(entry.command.len()))
-        .filter(|length| *length <= MAX_DATAGRAM_BYTES)
-        .ok_or(Error::InvalidLength)
-}
-
-fn decode_entry(
-    frame: Frame,
-    entry_count: u16,
-    prev_log_index: u64,
-) -> Result<Option<Entry>, Error> {
-    if entry_count == 0 {
-        return (frame.len() == HEADER_BYTES)
-            .then_some(None)
-            .ok_or(Error::InvalidEntries);
-    }
-
-    let bytes = frame.as_ref();
-    let record_end = HEADER_BYTES + ENTRY_HEADER_BYTES;
-    if bytes.len() < record_end {
-        return Err(Error::InvalidEntries);
-    }
-    let entry_header = EntryHeader::ref_from_bytes(&bytes[HEADER_BYTES..record_end])
-        .map_err(|_| Error::InvalidEntries)?;
-    if entry_header.reserved != [0; 2] {
-        return Err(Error::ReservedFields);
-    }
-    let index = entry_header.index.get();
-    let term = entry_header.term.get();
-    let command_length = usize::from(entry_header.command_length.get());
-    if record_end.checked_add(command_length) != Some(bytes.len()) {
-        return Err(Error::InvalidEntries);
-    }
-    validate_entry_index(prev_log_index, index)?;
-
-    Ok(Some(Entry {
-        index,
-        term,
-        command: frame.into_bytes().slice(record_end..),
-    }))
-}
-
-fn validate_entry(prev_log_index: u64, entry: Option<&Entry>) -> Result<(), Error> {
-    if let Some(entry) = entry {
-        validate_entry_index(prev_log_index, entry.index)?;
-    }
-    Ok(())
-}
-
-fn validate_entry_index(prev_log_index: u64, index: u64) -> Result<(), Error> {
-    if prev_log_index.checked_add(1) != Some(index) {
-        return Err(Error::InvalidEntries);
-    }
-    Ok(())
-}
-
-fn message_checksum(bytes: &[u8]) -> u32 {
-    crc32c_append(
-        crc32c(&bytes[..CHECKSUM_OFFSET]),
-        &bytes[CHECKSUM_OFFSET + size_of::<U32>()..],
-    )
 }

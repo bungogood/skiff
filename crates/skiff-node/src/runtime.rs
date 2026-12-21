@@ -557,19 +557,22 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         message: &Message,
         heartbeat: bool,
     ) -> Result<(), RuntimeError> {
-        let destinations = recipients
-            .iter()
-            .map(|recipient| {
-                self.peers.get(recipient).copied().ok_or_else(|| {
-                    RuntimeError::new(format!("effect targeted unknown peer {recipient}"))
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let Some((&last, others)) = recipients.split_last() else {
+            return Ok(());
+        };
         let frame = encode(message)?;
-        for destination in destinations {
+        for &recipient in others {
+            let destination = self.peer_address(recipient)?;
             self.enqueue_outbound(destination, frame.clone(), heartbeat, 1)?;
         }
-        Ok(())
+        self.enqueue_outbound(self.peer_address(last)?, frame, heartbeat, 1)
+    }
+
+    fn peer_address(&self, recipient: NodeId) -> Result<SocketAddr, RuntimeError> {
+        self.peers
+            .get(&recipient)
+            .copied()
+            .ok_or_else(|| RuntimeError::new(format!("effect targeted unknown peer {recipient}")))
     }
 
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {

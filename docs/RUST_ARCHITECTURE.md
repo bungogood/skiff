@@ -8,8 +8,8 @@ in one place, and the executable only delivers events and executes effects.
 ```text
 skiff-core       deterministic Node, messages, events, and effects
 skiff-storage    memory and file-backed durable state
-skiff-transport  bounded wire codec, UDP, and deterministic simulation
-skiff-node       CLI, UDP runtime, ordered storage worker, and OTLP telemetry
+skiff-transport  bounded wire codec, UDP, TCP, and deterministic simulation
+skiff-node       CLI, runtime, ordered storage worker, and OTLP telemetry
 ```
 
 The dependency direction is one way:
@@ -82,14 +82,29 @@ successful reply for the replacement until storage confirms that entry.
 
 ## Transport
 
-`DatagramTransport` is implemented by portable `UdpTransport` and
-`SimulatedTransport`. Both are used through the same interface by the runtime and
-tests. Platform syscall details are not public API.
+`DatagramTransport` is the runtime's message-oriented interface. UDP,
+length-prefixed TCP, and the simulator deliver the same complete frames.
 
-The versioned codec maps `skiff_core::Message` losslessly into a checksummed UDP
-payload bounded to 1452 bytes, which avoids IPv6 fragmentation on a 1500-byte
-MTU. Sender identity is established by the runtime's exact configured source
-address mapping; cryptographic peer authentication is not implemented.
+The v5 codec uses a 14-byte common prefix (magic, version, kind, and term), the
+fields specific to the message kind, then a 4-byte CRC32C. The kind also
+distinguishes heartbeats from entries with empty commands, and carries vote and
+append response outcomes. An entry's index is its checked predecessor index
+plus one; its term must still be sent because it can differ from the leader's
+term. UDP supplies the frame size, and TCP supplies a two-byte outer length;
+the command is everything after the append fields up to the checksum.
+
+| UDP payload | Wire v4 | Wire v5 |
+| --- | ---: | ---: |
+| Vote response | 64 B | 18 B |
+| Receipt | 64 B | 26 B |
+| Vote request, durable append response, or gap request | 64 B | 34 B |
+| Heartbeat | 64 B | 42 B |
+| Append with a command | 84 B + command | 50 B + command |
+
+Frames are capped at 1,452 bytes across transports for the shared IPv6 MTU
+budget; the v5 command limit is 1,402 bytes. Voters must use the same wire
+version. Sender identity is established by the runtime's exact configured
+source address mapping; cryptographic peer authentication is not implemented.
 
 Command payloads use immutable, reference-counted `Bytes`, and transport payloads
 use `Frame`. Core log/message clones and frame clones share their allocations.
@@ -273,7 +288,7 @@ leader would add packets without removing its payload sends.
 
 ### What would justify the mode?
 
-For a 1,368-byte command, full-entry multicast uses 1,452 bytes of UDP payload.
+For a 1,368-byte command, v5 full-entry multicast uses 1,418 bytes of UDP payload.
 An illustrative ordering packet with a 64-byte header and 16 references of
 32 bytes uses 576 bytes, or 36 bytes per command **on the leader's outbound
 stream**. That is a byte budget, not a committed throughput estimate. The
@@ -616,7 +631,7 @@ or mismatched bytes. In particular, later media damage to the newest batch can
 be indistinguishable from an interrupted sync. The model does not prove the
 Rust parser, filesystem behavior, segment rotation, or term/vote persistence.
 
-The 64-byte `AppendReceipt` frame first appeared in wire version 3. A follower can send
+`AppendReceipt` first appeared in wire version 3. A follower can send
 one cumulative receipt after a receive batch when its matched prefix advances
 ahead of disk. An in-term receipt within the leader's sent window can suppress
 retransmission of that prefix for one retry tick. A duplicate cannot rearm
@@ -625,8 +640,8 @@ the received position with an empty append so a follower can resend a lost
 durable ACK. A delayed pre-restart receipt can still suppress one tick; without
 fresh progress the next retry starts at the durable match. Only a successful
 durable Raft ACK advances that match or frees replication credits.
-Wire version 4 adds the 64-byte `AppendGap` request. Upgrade all voters together;
-v4 does not accept older wire versions.
+`AppendGap` first appeared in version 4. In v5, it is 34 bytes and receipts
+are 26 bytes. Upgrade all voters together; v5 does not accept older wire versions.
 
 [`ReceiptRepair.lean`](../verification/ReceiptRepair.lean) checks the extracted
 Rust watermark update and retry cutoff. It also models a broader policy with

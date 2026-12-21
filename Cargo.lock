@@ -938,7 +938,6 @@ dependencies = [
  "skiff-core",
  "socket2",
  "thiserror",
- "zerocopy",
 ]
 
 [[package]]
