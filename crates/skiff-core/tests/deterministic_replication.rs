@@ -51,6 +51,39 @@ fn receive(node: &mut Node, message: Message) -> Vec<Effect> {
 }
 
 #[test]
+fn buffered_appends_do_not_cross_a_term_change() {
+    let mut node = follower();
+    receive(&mut node, append(Some(entry(2)), 0));
+    assert!(node.log().is_empty());
+    assert!(node.resume_append().is_none());
+
+    let state = HardState {
+        current_term: 2,
+        voted_for: None,
+    };
+    let replacement = Entry {
+        term: 2,
+        ..entry(1)
+    };
+    assert_eq!(
+        node.step(Event::Received {
+            from: 3,
+            message: Message::AppendEntries {
+                term: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entry: Some(replacement.clone()),
+            },
+        }),
+        [Effect::PersistHardState(state)]
+    );
+    node.step(Event::HardStatePersisted(state));
+    assert!(node.resume_append().is_none());
+    assert_eq!(node.log(), &[replacement]);
+}
+
+#[test]
 fn follower_never_acknowledges_before_durability() {
     let mut node = follower();
     let effects = receive(&mut node, append(Some(entry(1)), 0));

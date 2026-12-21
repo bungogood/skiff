@@ -430,7 +430,7 @@ fn lost_append_is_retransmitted_on_heartbeat() {
 }
 
 #[test]
-fn pipeline_repairs_a_lost_middle_entry_after_out_of_order_delivery() {
+fn pipeline_recovers_the_buffered_tail_when_only_the_gap_is_repaired() {
     let mut harness = Harness::new();
     harness.elect_one().unwrap();
     for command in [b"one", b"two", b"end"] {
@@ -454,6 +454,15 @@ fn pipeline_repairs_a_lost_middle_entry_after_out_of_order_delivery() {
     assert_eq!(harness.nodes[&3].node.durable_index(), 0);
 
     harness.heartbeat(1).unwrap();
+    let repair = harness.frame(1, 2, |message| {
+        appended_entry(message).is_some_and(|entry| entry.index == 2)
+    });
+    let redundant = harness.frame(1, 2, |message| {
+        appended_entry(message).is_some_and(|entry| entry.index == 3)
+    });
+    harness.drop(&redundant);
+    harness.deliver(&repair).unwrap();
+    assert_eq!(harness.nodes[&2].node.durable_index(), 3);
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.durable_index(), 3);

@@ -363,15 +363,25 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
             {
                 Ok(received) => received.into(),
-                Err(TransportError::WouldBlock) => return Ok(false),
+                Err(TransportError::WouldBlock) => VecDeque::new(),
                 Err(error) => return Err(RuntimeError::new(format!("receive failed: {error}"))),
             };
         }
         let full = self.inbound.len() == RECEIVE_BATCH;
         let mut saw_append = false;
-        while self.storage.ready()
-            && let Some(datagram) = self.inbound.pop_front()
-        {
+        let mut processed = 0;
+        while self.storage.ready() && processed < RECEIVE_BATCH {
+            if let Some(effects) = self.node.resume_append() {
+                processed += 1;
+                saw_append = true;
+                self.observe_node_state();
+                self.execute_effects(effects.into())?;
+                continue;
+            }
+            let Some(datagram) = self.inbound.pop_front() else {
+                break;
+            };
+            processed += 1;
             if datagram.truncated {
                 self.telemetry.malformed_datagram();
                 continue;
@@ -393,7 +403,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if saw_append {
             self.deliver(Event::ReportReceipts)?;
         }
-        Ok(full)
+        Ok(full || processed == RECEIVE_BATCH)
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {

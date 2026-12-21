@@ -17,6 +17,8 @@ under the same quorum and durability rules.
   with a slow follower.
 - [x] Send the live tip once over multicast with a fixed commit-based window
   and keep peer repair on unicast.
+- [x] Retain a bounded out-of-order tail and resume it through the normal
+  append path once a repair fills the gap.
 - [ ] Replace whole-window retries with paced gap repair. Distinguish a missing
   entry from a follower that has retained it and is still syncing. Carry
   explicit receiver incarnation if hints need to survive beyond one retry

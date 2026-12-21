@@ -158,7 +158,10 @@ The leader probes for a common prefix on election when it has a retained log.
   Heartbeat ticks still retry the unacknowledged per-peer range, subject to
   fresh receipts. Rejections can move a probe back, but do not rewind an active
   window. The retry path can recover even when no follower receives group
-  packets. Exact-gap repair remains future work.
+  packets. Followers retain out-of-order entries within a bounded distance
+  (the window or 256 entries, whichever is smaller) and at most 256 KiB of
+  command bytes. They resume these appends through the normal predecessor and
+  persistence checks once the gap closes. Exact-gap requests remain future work.
 
 [HovercRaft (EuroSys 2020)](https://marioskogias.github.io/docs/hovercraft.pdf)
 is a precedent for this split: HovercRaft++ uses a programmable switch to
@@ -204,6 +207,16 @@ leader would add packets without removing its payload sends.
   retransmission reuses that ID. A reference binds the ID to the expected
   body length and digest. Treat gateway traffic separately from the
   configured-voter traffic checked by the Raft socket.
+- **Gateway replies.** A gateway multicasts a proposal and tracks the pending
+  client request by ID. Start with a unicast notification from the leader
+  carrying that ID and its committed log position, or an applied result when
+  the response depends on execution. The multicast send itself confers no
+  success. A timeout leaves the outcome unknown; application-level
+  deduplication is needed before automatic retries of non-idempotent commands.
+  A replayable stream of committed or applied records can serve gateways that
+  need to recover notifications after reconnecting. To recover a result by
+  request ID across leadership changes, retain that identity in replicated
+  application data or state; the disposable body cache cannot provide it.
 - **Leader.** [`submit_proposal`](../crates/skiff-node/src/runtime.rs#L405)
   receives bytes and gets an assigned log index in the persistence effect.
   Record an index-to-reference association for the current leader term
@@ -239,8 +252,8 @@ Body lookup, short batches, cache eviction, and the tail of missing-body
 repair can erase the gain. Test batched full-entry appends as the small-command
 baseline, where removing payload fan-out saves less.
 
-First add exact-range repair and bounded reordering to the current stream so
-both modes can share a recovery path. Then A/B with the same gateway, arrivals,
+The current stream can already retain bounded out-of-order entries. Add
+exact-range repair so both modes can share a recovery path. Then A/B with the same gateway, arrivals,
 three voters, WAL policy, and commit window. Count leader, gateway, and follower
 wire bytes and packets separately. Measure sustained committed goodput,
 arrival-to-commit p99, and time spent waiting on missing bodies or orders.

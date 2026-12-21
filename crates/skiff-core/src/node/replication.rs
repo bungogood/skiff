@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use bytes::Bytes;
 
 use crate::{
@@ -11,6 +11,9 @@ use super::{
     election::AfterHardStatePersisted,
     receipt::{advance_received, retry_after},
 };
+
+const MAX_REORDER_ENTRIES: u16 = 256;
+const MAX_REORDER_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
@@ -54,6 +57,15 @@ pub(super) struct FollowerProgress {
     pub(super) requested_commit: LogIndex,
     pub(super) pending_ack_indexes: Vec<LogIndex>,
     reported_receipt: LogIndex,
+    reordered: BTreeMap<LogIndex, DeferredAppend>,
+    reordered_bytes: usize,
+}
+
+#[derive(Debug)]
+struct DeferredAppend {
+    prev_log_term: Term,
+    leader_commit: LogIndex,
+    entry: Entry,
 }
 
 impl FollowerProgress {
@@ -64,6 +76,20 @@ impl FollowerProgress {
             requested_commit: 0,
             pending_ack_indexes: Vec::new(),
             reported_receipt: 0,
+            reordered: BTreeMap::new(),
+            reordered_bytes: 0,
+        }
+    }
+
+    fn defer_append(&mut self, append: DeferredAppend) {
+        let bytes = append.entry.command.len();
+        if self.reordered.len() < usize::from(MAX_REORDER_ENTRIES)
+            && bytes <= MAX_REORDER_BYTES - self.reordered_bytes
+            && let alloc::collections::btree_map::Entry::Vacant(slot) =
+                self.reordered.entry(append.entry.index)
+        {
+            self.reordered_bytes += bytes;
+            slot.insert(append);
         }
     }
 }
@@ -129,13 +155,24 @@ impl Node {
             RoleState::Follower(Some(progress)) if progress.leader == leader => {}
             _ => self.role = RoleState::Follower(Some(FollowerProgress::new(leader))),
         }
+        let last = self.last_log_index();
+        if prev_log_index > last {
+            let distance = LogIndex::from(self.replication_window.get().min(MAX_REORDER_ENTRIES));
+            if let Some(entry) = entry
+                && prev_log_index.checked_add(1) == Some(entry.index)
+                && entry.index - last <= distance
+                && let RoleState::Follower(Some(progress)) = &mut self.role
+            {
+                progress.defer_append(DeferredAppend {
+                    prev_log_term,
+                    leader_commit,
+                    entry,
+                });
+            }
+            return self.reject_append(leader, last + 1);
+        }
         if self.log.term_at(prev_log_index) != Some(prev_log_term) {
-            let retry_index = if prev_log_index > self.last_log_index() {
-                self.last_log_index() + 1
-            } else {
-                prev_log_index.max(1)
-            };
-            return self.reject_append(leader, retry_index);
+            return self.reject_append(leader, prev_log_index.max(1));
         }
         if entry
             .as_ref()
@@ -177,6 +214,36 @@ impl Node {
         self.finish_append(through, leader_commit, new_entry)
     }
 
+    /// Processes one buffered append whose predecessor is now present.
+    /// Call only when the runtime can accept another persistence effect.
+    #[must_use]
+    pub fn resume_append(&mut self) -> Option<Vec<Effect>> {
+        if self.pending_write.is_some() {
+            return None;
+        }
+        let next = self.last_log_index().saturating_add(1);
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            return None;
+        };
+        let (&index, _) = progress.reordered.first_key_value()?;
+        if index > next {
+            return None;
+        }
+        let (index, append) = progress.reordered.pop_first()?;
+        progress.reordered_bytes -= append.entry.command.len();
+        let leader = progress.leader;
+        Some(self.accept_append(
+            leader,
+            Message::AppendEntries {
+                term: self.hard_state.current_term,
+                prev_log_index: index - 1,
+                prev_log_term: append.prev_log_term,
+                leader_commit: append.leader_commit,
+                entry: Some(append.entry),
+            },
+        ))
+    }
+
     pub(super) fn log_suffix_replaced(&mut self, revision: LogRevision) -> Vec<Effect> {
         let Some(PendingWrite::ReplaceSuffix(pending)) = &self.pending_write else {
             return Vec::new();
@@ -201,6 +268,8 @@ impl Node {
         progress.requested_commit = 0;
         progress.pending_ack_indexes.clear();
         progress.reported_receipt = 0;
+        progress.reordered.clear();
+        progress.reordered_bytes = 0;
         self.finish_append(index, pending.leader_commit, None)
     }
 
