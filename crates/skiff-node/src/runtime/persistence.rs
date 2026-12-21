@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use skiff_core::{Entry, Event, HardState, LogIndex, LogRevision};
-use skiff_storage::Storage;
+use skiff_storage::{CheckpointTiming, Storage};
 
 use super::RuntimeError;
 use crate::telemetry::Telemetry;
@@ -12,7 +12,7 @@ use crate::telemetry::Telemetry;
 // Bounds all submitted writes, including the batch being synced and
 // completions the runtime has not processed yet.
 pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 64;
-pub(crate) const MAX_QUEUE_ENTRIES: usize = 4096;
+pub(crate) const MAX_QUEUE_ENTRIES: usize = 16_384;
 
 pub(crate) enum Write {
     HardState(HardState),
@@ -34,12 +34,16 @@ pub(crate) struct Completion {
     elapsed: Duration,
     durable: Option<LogIndex>,
     writes: usize,
+    checkpoint: Option<CheckpointTiming>,
 }
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
         if let Some(index) = self.durable {
             telemetry.log_persisted(self.elapsed, index, self.writes as u64);
+            if let Some(checkpoint) = self.checkpoint {
+                telemetry.wal_checkpoint(checkpoint);
+            }
         } else {
             telemetry.hard_state_persisted(self.elapsed);
         }
@@ -218,6 +222,7 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
         elapsed: started.elapsed(),
         durable,
         writes: 1,
+        checkpoint: None,
     })
 }
 
@@ -238,6 +243,7 @@ fn persist_appends(
         elapsed: started.elapsed(),
         durable: Some(through),
         writes: batch.len(),
+        checkpoint: storage.last_checkpoint_timing(),
     })
 }
 

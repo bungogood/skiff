@@ -231,8 +231,8 @@ heartbeat_ms = 100
 ```
 
 For throughput comparisons, use `[performance]` to set the leader's per-peer
-replication window (1–1,024 entries), each node's outstanding write limit
-(1–4,096), and its maximum entries per WAL group (up to the outstanding
+replication window (1–8,192 entries), each node's outstanding write limit
+(1–16,384), and its maximum entries per WAL group (up to the outstanding
 write limit). Defaults:
 
 ```toml
@@ -244,13 +244,13 @@ wal_group_entries = 64
 wal_group_delay_us = 0
 ```
 
-A larger-group test profile can use:
+A bulk-throughput test profile can use:
 
 ```toml
 [performance]
-replication_window = 1024
-wal_queue_entries = 4096
-wal_group_entries = 512
+replication_window = 4096
+wal_queue_entries = 8192
+wal_group_entries = 2048
 wal_group_delay_us = 1000
 udp_socket_buffer_bytes = 4194304
 ```
@@ -263,6 +263,27 @@ starting a group, up to 10 ms. The optional socket buffer setting requests
 that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
+
+For WAL tuning, `skiff.wal.sync.duration` reports the data and publication-header
+syncs separately (`phase=data` or `phase=header`). It measures the final
+checkpoint of each append group; the group-duration metric also includes
+encoding, writing, and any segment rotation.
+
+A local three-node UDP loopback sweep with 65,536 queued 1,368-byte proposals
+and a fixed 8,192-write queue measured these medians over three runs per profile:
+
+| WAL group cap | Per-peer window | Committed Gbps | Admission-to-commit p99 |
+| ---: | ---: | ---: | ---: |
+| 512 | 1,024 | 0.229 | 1,811 ms |
+| 1,024 | 2,048 | 0.404 | 954 ms |
+| 2,048 | 4,096 | 0.552 | 783 ms |
+| 4,096 | 8,192 | 0.546 | 610 ms |
+
+The timer started at leader admission, so it excludes proposals still waiting
+in the startup input queue. This is a saturated burst on a single filesystem,
+not interactive latency or a prediction for separate RK1 disks. The 2,048
+profile averaged about 6.4 ms in the leader's data sync and 6.5 ms in its header
+sync.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

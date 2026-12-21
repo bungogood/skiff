@@ -8,6 +8,7 @@ use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{Aggregation, PeriodicReader, SdkMeterProvider, Stream};
 use skiff_core::{LogIndex, Node, Role};
+use skiff_storage::CheckpointTiming;
 
 const EXPORT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -28,6 +29,7 @@ struct Instruments {
     wal_groups: Counter<u64>,
     wal_entries: Counter<u64>,
     wal_group_duration_ns: Histogram<u64>,
+    wal_sync_duration_ns: Histogram<u64>,
     local_durable_index: Gauge<u64>,
     commit_index: Gauge<u64>,
     apply_index: Gauge<u64>,
@@ -66,7 +68,9 @@ impl Telemetry {
             .with_resource(resource)
             .with_view(|instrument| {
                 let boundaries = match instrument.name() {
-                    "skiff.hard_state.persistence.duration" | "skiff.wal.group.duration" => vec![
+                    "skiff.hard_state.persistence.duration"
+                    | "skiff.wal.group.duration"
+                    | "skiff.wal.sync.duration" => vec![
                         100_000.0,
                         250_000.0,
                         500_000.0,
@@ -148,6 +152,11 @@ impl Telemetry {
                 &meter,
                 "skiff.wal.group.duration",
                 "Log append and synchronization duration per persistence group",
+            ),
+            wal_sync_duration_ns: duration_histogram(
+                &meter,
+                "skiff.wal.sync.duration",
+                "Time spent synchronizing WAL data or its published header",
             ),
             local_durable_index: index_gauge(
                 &meter,
@@ -250,6 +259,17 @@ impl Telemetry {
                 .wal_group_duration_ns
                 .record(duration_ns(duration), &[]);
             inner.local_durable_index.record(durable_index, &[]);
+        }
+    }
+
+    pub(crate) fn wal_checkpoint(&self, timing: CheckpointTiming) {
+        if let Some(inner) = &self.inner {
+            inner
+                .wal_sync_duration_ns
+                .record(timing.data_sync_ns, &[KeyValue::new("phase", "data")]);
+            inner
+                .wal_sync_duration_ns
+                .record(timing.header_sync_ns, &[KeyValue::new("phase", "header")]);
         }
     }
 

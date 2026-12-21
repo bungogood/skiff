@@ -11,7 +11,7 @@ use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES};
 
-const MAX_REPLICATION_WINDOW: u16 = 1024;
+const MAX_REPLICATION_WINDOW: u16 = 8192;
 const MAX_WAL_GROUP_DELAY_US: u64 = 10_000;
 
 #[derive(Debug, Deserialize)]
@@ -312,8 +312,8 @@ mod tests {
         assert_eq!(config.performance.wal_group_delay_us, 1000);
 
         for (key, invalid) in [
-            ("replication_window", 1025),
-            ("wal_queue_entries", 4097),
+            ("replication_window", 8193),
+            ("wal_queue_entries", 16_385),
             ("wal_group_entries", 65),
         ] {
             assert!(

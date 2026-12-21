@@ -6,7 +6,7 @@ use std::path::Path;
 use skiff_core::{Entry, HardState, LogIndex, RecoveredState};
 
 use crate::fs::sync_directory;
-use crate::{Config, Error, HardStateStore, SegmentedWal, Storage, read_range};
+use crate::{CheckpointTiming, Config, Error, HardStateStore, SegmentedWal, Storage, read_range};
 
 const MANIFEST_FILE_NAME: &str = "storage.manifest";
 const MANIFEST_PREP_FILE_NAME: &str = "storage.manifest.prep";
@@ -106,6 +106,10 @@ impl Storage for FileStorage {
             last_index: durable_index,
         })?;
         Ok(durable_index)
+    }
+
+    fn last_checkpoint_timing(&self) -> Option<CheckpointTiming> {
+        self.wal.last_checkpoint_timing()
     }
 
     fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {

@@ -11,7 +11,7 @@ use std::time::Instant;
 use skiff_core::{Entry, LogIndex};
 
 use crate::fs::{acquire_lock, duration_ns, sync_directory, sync_with_timing};
-use crate::{Config, Error, Stats};
+use crate::{CheckpointTiming, Config, Error, Stats};
 
 use format::{HEADER_SLOT_BYTES, SegmentHeader, encode_header_slot, encode_record, record_len};
 use segment::{ActiveSegment, PreparedSegment};
@@ -29,6 +29,7 @@ pub struct SegmentedWal {
     durable_index: LogIndex,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
     write_buffer: Vec<u8>,
+    last_checkpoint_timing: Option<CheckpointTiming>,
     poisoned: bool,
     stats: Stats,
 }
@@ -107,6 +108,7 @@ impl SegmentedWal {
             durable_index: last_index,
             preparation: None,
             write_buffer: Vec::new(),
+            last_checkpoint_timing: None,
             poisoned: false,
             stats: Stats::default(),
         };
@@ -127,6 +129,10 @@ impl SegmentedWal {
     #[must_use]
     pub fn stats(&self) -> Stats {
         self.stats
+    }
+
+    pub(crate) fn last_checkpoint_timing(&self) -> Option<CheckpointTiming> {
+        self.last_checkpoint_timing
     }
 
     /// Appends a contiguous batch without making it durable.
@@ -322,6 +328,10 @@ impl SegmentedWal {
         self.active.generation = generation;
         self.durable_index = self.last_index;
         self.stats.syncs += 1;
+        self.last_checkpoint_timing = Some(CheckpointTiming {
+            data_sync_ns,
+            header_sync_ns,
+        });
         Ok(())
     }
 

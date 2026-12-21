@@ -25,8 +25,10 @@ fn facade_persists_and_recovers_both_stores() {
         storage.persist_hard_state(state).unwrap();
         storage.append_log(&[entry(1), entry(2)]).unwrap();
         assert!(storage.recovered_state().log.is_empty());
+        assert!(storage.last_checkpoint_timing().is_none());
         assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
         assert_eq!(storage.sync_log().unwrap(), 2);
+        assert!(storage.last_checkpoint_timing().is_some());
     }
     assert_eq!(
         fs::read(directory.path().join("storage.manifest")).unwrap(),
