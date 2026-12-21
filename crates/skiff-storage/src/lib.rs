@@ -23,8 +23,7 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 /// Durable state used to execute [`skiff_core::Node`] persistence effects.
 ///
 /// Log appends are contiguous and become part of recovery only after
-/// [`Storage::sync_log`]. Suffix truncation is intentionally unsupported: the
-/// current segmented WAL is append-only and cannot implement it safely.
+/// [`Storage::sync_log`]. Suffix replacement is a separate durable operation.
 pub trait Storage {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -47,6 +46,16 @@ pub trait Storage {
     ///
     /// Returns an implementation-specific storage error.
     fn sync_log(&mut self) -> Result<LogIndex, Self::Error>;
+    /// Discards the suffix starting at `entry.index` and durably appends `entry`.
+    /// The caller must ensure the suffix contains no committed entries and
+    /// finish all prior writes first. An interrupted replacement can recover
+    /// the old log, the retained prefix alone, or the prefix with the new entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid cut, outstanding writes, or I/O failure.
+    /// After an I/O failure, reopen storage before continuing.
+    fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error>;
     /// Reads one appended entry by index.
     ///
     /// # Errors
@@ -119,6 +128,8 @@ pub enum Error {
         expected: LogIndex,
         actual: LogIndex,
     },
+    #[error("cannot replace the log suffix at index {0}")]
+    InvalidSuffixReplacement(LogIndex),
     #[error("log range {start}..{end} is outside the available log ending at {last_index}")]
     InvalidRange {
         start: LogIndex,
@@ -162,6 +173,14 @@ pub struct Stats {
     pub rotations: u64,
     pub rotation_total_ns: u64,
     pub rotation_max_ns: u64,
+}
+
+fn suffix_start(index: LogIndex, len: usize) -> Result<usize, Error> {
+    index
+        .checked_sub(1)
+        .and_then(|keep| usize::try_from(keep).ok())
+        .filter(|&keep| keep < len)
+        .ok_or(Error::InvalidSuffixReplacement(index))
 }
 
 fn read_range(entries: &[Entry], range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {

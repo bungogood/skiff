@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::rc::Rc;
 
 use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
@@ -144,7 +144,7 @@ impl SimulatedTransport {
     ///
     /// Returns an error when `group` is not an IPv4 multicast address.
     pub fn join_multicast(&mut self, group: SocketAddr) -> Result<(), Error> {
-        if !matches!(group.ip(), IpAddr::V4(address) if address.is_multicast()) {
+        if !group.is_ipv4() || !group.ip().is_multicast() {
             return Err(Error::InvalidInput(
                 "group is not an IPv4 multicast address",
             ));

@@ -1,16 +1,15 @@
 use alloc::{vec, vec::Vec};
 use bytes::Bytes;
 
-use crate::{Effect, Entry, HardState, LogIndex, Message, NodeId, Role, Term, Timer};
+use crate::{
+    Effect, Entry, HardState, LogIndex, LogRevision, Message, NodeId, ProposalError, Term, Timer,
+};
 
-use super::{Node, election::AfterHardStatePersisted};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct PendingAck {
-    pub(super) leader: NodeId,
-    pub(super) term: Term,
-    pub(super) through: LogIndex,
-}
+use super::{
+    Node, PendingWrite, RoleState,
+    append_ack::{AppendAck, MatchedAppend, append_ack},
+    election::AfterHardStatePersisted,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
@@ -18,11 +17,37 @@ pub(super) struct PeerProgress {
     pub(super) next_index: LogIndex,
 }
 
+#[derive(Debug)]
+pub(super) struct FollowerProgress {
+    pub(super) leader: NodeId,
+    pub(super) matched_index: LogIndex,
+    pub(super) requested_commit: LogIndex,
+    pub(super) pending_ack_indexes: Vec<LogIndex>,
+}
+
+impl FollowerProgress {
+    const fn new(leader: NodeId) -> Self {
+        Self {
+            leader,
+            matched_index: 0,
+            requested_commit: 0,
+            pending_ack_indexes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PendingReplacement {
+    entry: Entry,
+    leader_commit: LogIndex,
+    revision: LogRevision,
+}
+
 impl Node {
     pub(super) fn heartbeat_timeout(&self) -> Vec<Effect> {
-        if self.role != Role::Leader {
+        let RoleState::Leader(_) = self.role else {
             return Vec::new();
-        }
+        };
         let mut effects = self.heartbeats();
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
         effects
@@ -35,7 +60,7 @@ impl Node {
         message: Message,
     ) -> Vec<Effect> {
         if term == 0 || term < self.hard_state.current_term {
-            return vec![self.append_reply(leader, false, 0, self.last_log_index() + 1)];
+            return vec![self.append_rejection(leader, self.last_log_index() + 1)];
         }
         if term > self.hard_state.current_term {
             return self.persist_hard_state(
@@ -60,13 +85,17 @@ impl Node {
         else {
             return Vec::new();
         };
+        debug_assert_eq!(term, self.hard_state.current_term);
         if entry
             .as_ref()
             .is_some_and(|entry| entry.term == 0 || entry.term > term)
         {
-            return vec![self.append_reply(leader, false, 0, self.last_log_index() + 1)];
+            return vec![self.append_rejection(leader, self.last_log_index() + 1)];
         }
-        self.become_follower(Some(leader));
+        match &self.role {
+            RoleState::Follower(Some(progress)) if progress.leader == leader => {}
+            _ => self.role = RoleState::Follower(Some(FollowerProgress::new(leader))),
+        }
         if self.term_at(prev_log_index) != Some(prev_log_term) {
             let retry_index = if prev_log_index > self.last_log_index() {
                 self.last_log_index() + 1
@@ -81,42 +110,100 @@ impl Node {
         {
             return self.reject_append(leader, self.last_log_index() + 1);
         }
-        if let Some(conflict) = entry.as_ref().filter(|incoming| {
-            self.entry_at(incoming.index)
-                .is_some_and(|retained| retained != *incoming)
-        }) {
-            return self.reject_append(leader, conflict.index);
+        if let Some(incoming) = &entry
+            && let Some(retained) = self.entry_at(incoming.index)
+            && retained != incoming
+        {
+            if retained.term == incoming.term
+                || incoming.index <= self.log.commit_index
+                || self.log.durable_index != self.last_log_index()
+            {
+                return self.reject_append(leader, incoming.index);
+            }
+            let Some(revision) = self.log.revision.next() else {
+                return self.reject_append(leader, incoming.index);
+            };
+            self.pending_write = Some(PendingWrite::ReplaceSuffix(PendingReplacement {
+                entry: incoming.clone(),
+                leader_commit,
+                revision,
+            }));
+            return vec![
+                Effect::ResetTimer(Timer::Election),
+                Effect::ReplaceLogSuffix {
+                    revision,
+                    entry: entry.expect("conflicting entry exists"),
+                },
+            ];
         }
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
         let new_entry = entry.filter(|entry| entry.index > self.last_log_index());
         if let Some(entry) = &new_entry {
-            self.log.push(entry.clone());
+            self.log.entries.push(entry.clone());
         }
-        let identity = (leader, term);
-        if self.matched_leader == Some(identity) {
-            self.matched_index = self.matched_index.max(through);
-            self.requested_commit = self.requested_commit.max(leader_commit);
-        } else {
-            self.matched_leader = Some(identity);
-            self.matched_index = through;
-            self.requested_commit = leader_commit;
+        self.finish_append(through, leader_commit, new_entry)
+    }
+
+    pub(super) fn log_suffix_replaced(&mut self, revision: LogRevision) -> Vec<Effect> {
+        let Some(PendingWrite::ReplaceSuffix(pending)) = &self.pending_write else {
+            return Vec::new();
+        };
+        if pending.revision != revision {
+            return Vec::new();
         }
+        let Some(PendingWrite::ReplaceSuffix(pending)) = self.pending_write.take() else {
+            unreachable!("matched pending replacement");
+        };
+        let index = pending.entry.index;
+        let keep = usize::try_from(index - 1).expect("replacement is within the log");
+        self.log.entries.truncate(keep);
+        self.log.entries.push(pending.entry);
+        self.log.revision = revision;
+        self.log.durable_index = index;
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            unreachable!("suffix replaced without an active leader");
+        };
+        progress.matched_index = 0;
+        progress.requested_commit = 0;
+        progress.pending_ack_indexes.clear();
+        self.finish_append(index, pending.leader_commit, None)
+    }
+
+    fn finish_append(
+        &mut self,
+        through: LogIndex,
+        leader_commit: LogIndex,
+        new_entry: Option<Entry>,
+    ) -> Vec<Effect> {
+        let context = self.ack_context();
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            unreachable!("append accepted without an active leader");
+        };
+        progress.matched_index = progress.matched_index.max(through);
+        progress.requested_commit = progress.requested_commit.max(leader_commit);
         let mut effects = vec![Effect::ResetTimer(Timer::Election)];
-        if through <= self.durable_index {
-            effects.push(self.append_reply(leader, true, through, through + 1));
-            effects.extend(self.advance_follower_commit());
-            return effects;
-        }
-        let pending = PendingAck {
-            leader,
-            term,
+        let matched = MatchedAppend {
+            leader: progress.leader,
+            term: self.hard_state.current_term,
             through,
         };
-        if !self.pending_acks.contains(&pending) {
-            self.pending_acks.push(pending);
-        }
-        if let Some(entry) = new_entry {
-            effects.push(Effect::PersistLog(entry));
+        match append_ack(matched, context) {
+            AppendAck::Send(effect) => {
+                effects.push(effect);
+                effects.extend(self.advance_follower_commit());
+            }
+            AppendAck::Wait => {
+                if !progress.pending_ack_indexes.contains(&through) {
+                    progress.pending_ack_indexes.push(through);
+                }
+                if let Some(entry) = new_entry {
+                    effects.push(Effect::PersistLog {
+                        revision: self.log.revision,
+                        entry,
+                    });
+                }
+            }
+            AppendAck::Discard => {}
         }
         effects
     }
@@ -138,59 +225,72 @@ impl Node {
                 AfterHardStatePersisted::StepDown,
             );
         }
-        if self.role != Role::Leader || term != self.hard_state.current_term {
+        if term != self.hard_state.current_term {
             return Vec::new();
         }
+        if !accepted && (retry_index == 0 || retry_index > self.last_log_index().saturating_add(1))
+        {
+            return Vec::new();
+        }
+        let RoleState::Leader(peers) = &mut self.role else {
+            return Vec::new();
+        };
+        let Some(progress) = peers.get_mut(&follower) else {
+            return Vec::new();
+        };
         if accepted {
-            if match_index > self.durable_index {
+            if match_index > self.log.durable_index {
                 return Vec::new();
             }
-            let Some(progress) = self.peer_progress.get_mut(&follower) else {
-                return Vec::new();
-            };
             progress.match_index = progress.match_index.max(match_index);
             progress.next_index = progress.next_index.max(match_index.saturating_add(1));
-            let old_commit = self.commit_index;
+            let old_commit = self.log.commit_index;
             let mut effects = self.advance_leader_commit();
-            if self.commit_index > old_commit {
+            if self.log.commit_index > old_commit {
                 effects.extend(self.heartbeats());
             } else {
-                effects.extend(self.replication_to(follower));
+                effects.extend(self.replication_effect(follower));
             }
             return effects;
         }
-        if retry_index == 0 || retry_index > self.last_log_index().saturating_add(1) {
-            return Vec::new();
-        }
-        let Some(progress) = self.peer_progress.get_mut(&follower) else {
-            return Vec::new();
-        };
         progress.next_index = retry_index.min(progress.next_index.saturating_sub(1).max(1));
-        self.replication_to(follower)
+        self.replication_effect(follower).into_iter().collect()
     }
 
-    pub(super) fn propose(&mut self, command: Bytes) -> Vec<Effect> {
-        if self.role != Role::Leader {
-            return Vec::new();
+    /// Admit a local proposal and return the write required to persist it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command if the caller should retry it or forward it to a
+    /// leader. A completely exhausted log index is a terminal failure.
+    pub fn propose(&mut self, command: Bytes) -> Result<Effect, ProposalError> {
+        if self.pending_write.is_some() {
+            return Err(ProposalError::Retry(command));
         }
+        let RoleState::Leader(_) = self.role else {
+            return Err(ProposalError::NotLeader {
+                leader: self.leader_id(),
+                command,
+            });
+        };
         let Some(index) = self.last_log_index().checked_add(1) else {
-            return Vec::new();
+            return Err(ProposalError::LogFull);
         };
         let entry = Entry {
             index,
             term: self.hard_state.current_term,
             command,
         };
-        self.log.push(entry.clone());
-        vec![Effect::PersistLog(entry)]
+        self.log.entries.push(entry.clone());
+        Ok(Effect::PersistLog {
+            revision: self.log.revision,
+            entry,
+        })
     }
 
     pub(super) fn become_leader(&mut self) -> Vec<Effect> {
-        self.role = Role::Leader;
-        self.leader_id = Some(self.id);
-        self.candidate_votes.clear();
-        let next_index = self.durable_index.saturating_add(1);
-        self.peer_progress = self
+        let next_index = self.log.durable_index.saturating_add(1);
+        let peers = self
             .other_voters()
             .map(|peer| {
                 (
@@ -202,37 +302,33 @@ impl Node {
                 )
             })
             .collect();
+        self.role = RoleState::Leader(peers);
         let mut effects = self.heartbeats();
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
         effects
     }
 
     pub(super) fn heartbeats(&self) -> Vec<Effect> {
-        self.other_voters()
-            .map(|peer| self.append_effect(peer))
+        let RoleState::Leader(peers) = &self.role else {
+            return Vec::new();
+        };
+        peers
+            .iter()
+            .map(|(&peer, progress)| self.append_effect(peer, progress.next_index))
             .collect()
     }
 
-    pub(super) fn replication_to(&self, peer: NodeId) -> Vec<Effect> {
-        if self
-            .peer_progress
-            .get(&peer)
-            .is_none_or(|progress| progress.next_index > self.durable_index)
-        {
-            return Vec::new();
-        }
-        vec![self.append_effect(peer)]
+    pub(super) fn replication_effect(&self, peer: NodeId) -> Option<Effect> {
+        let RoleState::Leader(peers) = &self.role else {
+            return None;
+        };
+        let next_index = peers.get(&peer)?.next_index;
+        (next_index <= self.log.durable_index).then(|| self.append_effect(peer, next_index))
     }
 
-    fn append_effect(&self, peer: NodeId) -> Effect {
-        let next_index = self
-            .peer_progress
-            .get(&peer)
-            .map_or(self.last_log_index().saturating_add(1), |progress| {
-                progress.next_index
-            });
+    fn append_effect(&self, peer: NodeId, next_index: LogIndex) -> Effect {
         let prev_log_index = next_index.saturating_sub(1);
-        let entry = (next_index <= self.durable_index)
+        let entry = (next_index <= self.log.durable_index)
             .then(|| self.entry_at(next_index).cloned())
             .flatten();
         Effect::Send {
@@ -241,25 +337,19 @@ impl Node {
                 term: self.hard_state.current_term,
                 prev_log_index,
                 prev_log_term: self.term_at(prev_log_index).unwrap_or(0),
-                leader_commit: self.commit_index,
+                leader_commit: self.log.commit_index,
                 entry,
             },
         }
     }
 
-    pub(super) fn append_reply(
-        &self,
-        leader: NodeId,
-        accepted: bool,
-        match_index: LogIndex,
-        retry_index: LogIndex,
-    ) -> Effect {
+    fn append_rejection(&self, leader: NodeId, retry_index: LogIndex) -> Effect {
         Effect::Send {
             recipient: leader,
             message: Message::AppendResponse {
                 term: self.hard_state.current_term,
-                accepted,
-                match_index,
+                accepted: false,
+                match_index: 0,
                 retry_index,
             },
         }
@@ -267,7 +357,7 @@ impl Node {
 
     fn reject_append(&self, leader: NodeId, retry_index: LogIndex) -> Vec<Effect> {
         vec![
-            self.append_reply(leader, false, 0, retry_index),
+            self.append_rejection(leader, retry_index),
             Effect::ResetTimer(Timer::Election),
         ]
     }

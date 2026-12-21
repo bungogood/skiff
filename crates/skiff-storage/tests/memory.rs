@@ -36,13 +36,13 @@ fn restart_discards_only_the_unsynced_suffix() {
 #[test]
 fn invalid_batch_is_rejected_without_appending_its_prefix() {
     let mut storage = MemoryStorage::default();
-    assert!(matches!(
-        storage.append_log(&[entry(1), entry(3)]),
-        Err(Error::NonContiguous {
-            expected: 2,
-            actual: 3
-        })
-    ));
+    let Err(Error::NonContiguous {
+        expected: 2,
+        actual: 3,
+    }) = storage.append_log(&[entry(1), entry(3)])
+    else {
+        panic!("expected a gap at index 2");
+    };
     assert!(storage.recovered_state().log.is_empty());
     assert_eq!(storage.entry(1).unwrap(), None);
 }
@@ -58,13 +58,12 @@ fn hard_state_matches_file_store_transition_rules() {
         .unwrap();
     assert_eq!(storage.recovered_state().hard_state.current_term, 2);
 
-    assert!(matches!(
-        storage.persist_hard_state(HardState {
-            current_term: 2,
-            voted_for: Some(2),
-        }),
-        Err(Error::InvalidHardState(_))
-    ));
+    let Err(Error::InvalidHardState(_)) = storage.persist_hard_state(HardState {
+        current_term: 2,
+        voted_for: Some(2),
+    }) else {
+        panic!("expected a same-term vote change to fail");
+    };
 }
 
 #[test]

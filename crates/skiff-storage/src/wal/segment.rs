@@ -26,6 +26,13 @@ pub(super) struct PreparedSegment {
     path: PathBuf,
 }
 
+impl PreparedSegment {
+    pub(super) fn discard(self) -> Result<(), Error> {
+        fs::remove_file(self.path)?;
+        Ok(())
+    }
+}
+
 pub(super) fn prepare(directory: &Path, capacity: u64, id: u64) -> Result<PreparedSegment, Error> {
     let path = directory.join(format!("segment-{id:020}.prep"));
     let file = OpenOptions::new()
@@ -56,7 +63,7 @@ pub(super) fn activate(
     prepared.file.seek(SeekFrom::Start(0))?;
     prepared.file.write_all(&header)?;
     let sync_ns = sync_with_timing(&prepared.file)?;
-    let path = directory.join(format!("segment-{:020}.wal", prepared.id));
+    let path = path(directory, prepared.id);
     fs::rename(&prepared.path, &path)?;
     sync_directory(directory)?;
     Ok((
@@ -73,9 +80,7 @@ pub(super) fn activate(
 
 pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), Error> {
     let mut file = File::open(path)?;
-    let mut header_bytes = [0_u8; SEGMENT_HEADER_LEN];
-    file.read_exact(&mut header_bytes)?;
-    let header = decode_segment_header(path, &header_bytes)?;
+    let header = read_header(&mut file, path)?;
     let mut entries = Vec::new();
     if header.write_offset < SEGMENT_HEADER_BYTES || header.write_offset > header.capacity {
         return Err(Error::corruption(
@@ -127,6 +132,16 @@ pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), E
         ));
     }
     Ok((header, entries, offset))
+}
+
+pub(super) fn path(directory: &Path, id: u64) -> PathBuf {
+    directory.join(format!("segment-{id:020}.wal"))
+}
+
+pub(super) fn read_header(file: &mut File, path: &Path) -> Result<SegmentHeader, Error> {
+    let mut bytes = [0_u8; SEGMENT_HEADER_LEN];
+    file.read_exact(&mut bytes)?;
+    decode_segment_header(path, &bytes)
 }
 
 pub(super) fn committed(directory: &Path) -> Result<Vec<(u64, PathBuf)>, Error> {

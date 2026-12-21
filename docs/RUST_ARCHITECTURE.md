@@ -26,17 +26,27 @@ dependency. The Linux runtime and its I/O adapters use `std`.
 
 ## Core
 
-`skiff_core::Node` is the only consensus state machine. It owns:
+`skiff_core::Node` is the only consensus state machine. It owns fixed membership,
+the persisted term and vote, the replicated log, and one active role:
 
-- term, vote, role, and recognized leader;
-- voter membership and candidate votes;
-- log entries and follower progress;
-- durable, committed, apply-requested, and applied indexes.
+- A follower keeps the recognized leader, matched prefix, advertised commit,
+  and outstanding acknowledgment indexes. The persisted term scopes all of
+  them; a new term resets the role before accepting an append.
+- A candidate keeps the voters that granted it a vote.
+- A leader keeps replication progress for each peer; its leader ID is its own ID.
 
-All state changes enter through `Node::step(Event)` and return `Effect` values.
-The runtime must complete hard-state persistence before dependent messages are
-sent, make log entries durable before successful append responses, and confirm
-application before `applied_index` advances.
+The log keeps its durable, committed, apply-requested, and applied watermarks
+separate: none implies the next stage has completed. A separate write state
+allows at most one hard-state or suffix-replacement barrier. Ordinary append
+progress is tracked by the log's durable watermark, independently of the role.
+
+`Node::step(Event)` handles protocol traffic, timers, and completions, and
+returns `Effect` values. `Node::propose` separately admits a local command:
+it returns a persistence effect on success, or returns the command when the
+caller needs to retry it or forward it to a leader. The runtime must complete
+hard-state persistence before dependent messages are sent, make log entries
+durable before successful append responses, and confirm application before
+`applied_index` advances.
 
 The canonical RPC model contains `RequestVote`, `VoteResponse`, `AppendEntries`,
 and `AppendResponse`. Heartbeats are empty `AppendEntries` messages. Catch-up is
@@ -56,8 +66,13 @@ publishes their durable prefix. Recovery rejects corruption inside that prefix
 and ignores bytes beyond it. Linux uses `posix_fallocate`; macOS attempts
 `F_PREALLOCATE` before setting the segment length.
 
-Durable suffix truncation is not implemented. Conflicting retained entries are
-rejected until storage and core can replace a suffix atomically.
+For a conflict above the known commit index, the follower fences its previous
+appends and requests a durable suffix replacement. The WAL publishes a
+checksummed truncation intent, shortens the target segment, and removes later
+segments before making the cut region available for reuse. Opening the WAL
+finishes an interrupted cut before reading entries. A crash may recover the
+old log, the common prefix, or the prefix with the new entry; core sends no
+successful reply for the replacement until storage confirms that entry.
 
 ## Transport
 
@@ -92,9 +107,16 @@ traffic. TCP remains a separate future profile and is not composed with UDP.
 `skiff-node` selects exactly one UDP profile per run. It recovers `Node` from
 `Storage`, receives and
 authenticates datagrams, executes persistence/send/timer/application effects,
-and feeds completions back into core. Persistence is currently synchronous,
-which keeps completion ordering explicit and avoids an asynchronous operation-ID
-layer.
+and feeds completions back into core. Persistence is currently synchronous.
+Append effects and completions carry a log revision. Ordinary appends share
+the current revision, so an ordered writer can batch consecutive appends and
+report one cumulative durable index. A suffix replacement uses a new
+revision: prior writes must complete before the cut, and core waits for the
+matching replacement completion before adopting that revision or ACKing.
+Recovery starts a new node instance; the runtime must not deliver completions
+from the previous instance. Network pipelining is a separate change: bound
+the in-flight entries and bytes per peer, and keep sent indexes distinct from
+durably matched indexes.
 
 Core send effects remain peer-specific. In `udp-unicast`, every effect is routed
 to its peer. In `udp-multicast`, only consecutive equal `AppendEntries` effects
@@ -119,7 +141,8 @@ both publish shutdown status and synchronously flush the provider.
 
 ## Node Configuration
 
-Save one TOML file per node and start it with:
+Skiff reads `skiff.toml` from its working directory by default. Save one file
+per node and use `--config` (or `-c`) to select a different path:
 
 ```sh
 cargo run -p skiff-node -- --config node-1.toml
@@ -142,20 +165,29 @@ address = "192.0.2.3:9000"
 ```
 
 A relative `data_dir` is resolved from the directory containing the TOML file.
-The existing CLI flags still work without `--config`.
+Unknown keys and invalid settings fail startup before Skiff opens its data
+directory.
 
-Optional top-level settings go above the first `[[peers]]` entry:
-`election_timeout_min_ms` (300), `election_timeout_max_ms` (600),
-`heartbeat_interval_ms` (100), `run_duration_ms` (unset), and `proposals`
-(an empty array of strings by default).
-
-For multicast, replace `bind` and add these top-level settings:
+`run_duration_ms` and `proposals` are optional top-level keys. Put them before
+any table headers. Without them the node runs until stopped and has no startup
+proposals. Timing overrides go in `[timing]`; omitted fields keep the defaults
+shown here:
 
 ```toml
-bind = "0.0.0.0:9000"
-transport = "udp-multicast"
-multicast_group = "239.192.0.1:9000"
-multicast_interface = "192.0.2.1"
+[timing]
+election_min_ms = 300
+election_max_ms = 600
+heartbeat_ms = 100
+```
+
+For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
+table:
+
+```toml
+[transport]
+mode = "udp-multicast"
+group = "239.192.0.1:9000"
+interface = "192.0.2.1"
 ```
 
 The multicast listener requires the IPv4 wildcard address. The interface is
@@ -176,6 +208,7 @@ Implemented:
 - durable term and vote transitions before dependent sends;
 - elections and role changes in the same state machine as replication;
 - durable follower acknowledgements;
+- durable replacement of conflicting uncommitted suffixes;
 - current-term quorum commit;
 - explicit application completion;
 - deterministic transport and memory storage;
@@ -183,7 +216,6 @@ Implemented:
 
 Not yet implemented:
 
-- durable conflicting-suffix replacement;
 - persisted commit/application progress and replay;
 - snapshots, compaction, and membership changes;
 - cryptographic peer authentication;
@@ -207,8 +239,9 @@ At receive and scenario checkpoints, including after restart, the harness checks
 Current scenarios cover clean election and commit, lost-append retransmission,
 duplicate and reordered datagrams, minority partition and healing, crash/restart,
 hard-state or log-sync failure before dependent network sends, and application
-failure. A restart scenario also checks that replicating a prior-term entry to
-a quorum cannot by itself commit it; a current-term entry commits both.
+failure. The harness also checks that a healed leader drops its divergent
+uncommitted suffix and that replicating a prior-term entry to a quorum cannot
+by itself commit it.
 
 Run the local checks with:
 
@@ -223,10 +256,10 @@ The next verification work should exercise these Raft properties:
 | Property | What to check |
 | --- | --- |
 | Election safety | With split votes, delayed responses, and crashes around vote persistence, each term elects at most one leader and each voter casts at most one durable vote. |
-| Log matching and leader completeness | Logs agreeing at an index and term agree through that index. Every newly elected leader contains all earlier committed entries. Isolate an old leader after it durably writes an uncommitted entry; let a new leader commit a conflicting entry, heal, and require the old leader to converge without touching the committed prefix. This case needs durable suffix replacement. |
+| Log matching and leader completeness | Logs agreeing at an index and term agree through that index. Every newly elected leader contains all earlier committed entries. Exercise a wider range of partitions, restarts, and delayed replies around conflicting-suffix replacement. |
 | Commit and apply | A leader advances commit only through a durable quorum and an entry in its current term. A minority cannot commit, and no two nodes apply different commands at the same index. Check recovery and replay at the state-machine boundary once the application has durable state. |
 | Progress after faults | Once a majority can communicate and storage succeeds, the cluster elects a leader, commits new work, and catches up lagging nodes. Exercise this with reproducible event schedules, including lost replies and both three- and four-voter configurations. With four voters, two cannot commit. |
-| Crash consistency | With file storage, interrupt writes around WAL publication, term/vote persistence, and future suffix replacement. Reopen the files and compare the recovered state to the expected durable prefix before testing the next vote or acknowledgment. |
+| Crash consistency | With file storage, interrupt writes around WAL publication, term/vote persistence, and suffix replacement. Reopen the files and compare the recovered state to the expected durable prefix before testing the next vote or acknowledgment. |
 
 Use deterministic scenarios to exercise the production event and effect path,
 then use the real sockets and disks to test assumptions the simulator cannot
@@ -245,18 +278,62 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
 
 ## Lean Verification
 
-`./verification/verify.sh` translates the Rust recovery validators used by
-`Node::recover` and checks `verification/Recovery.lean`. It requires Charon
+`./verification/verify.sh` translates selected Rust functions and checks
+[`Recovery.lean`](../verification/Recovery.lean),
+[`Progress.lean`](../verification/Progress.lean), and
+[`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
+storage proof in [`WalPublication.lean`](../verification/WalPublication.lean).
+It requires Charon
 (`bea3fcc27f625ee05ffe2a1acd1d761e8d2f32b9`) and Aeneas
 (`6aaefc2be07fd1dc53a4074c383c29b33ff369fb`) on `PATH`, or specified via the
 `CHARON` and `AENEAS` environment variables. Lake pins the Lean toolchain and
 the matching Aeneas library.
 
-The proofs characterize exactly when the Rust validators accept a recovered
+The recovery proofs characterize when the Rust validators accept a recovered
 entry's index and term or a recovered vote. The vote proof takes the caller's
-voter-membership result as input. The next proof boundary is the enclosing
-recovery transition: connect these checks to all entries in the durable log,
-preserve the recovered hard state, and prove that the restarted follower cannot
-emit a successful append response beyond its durable prefix. WAL decoding,
-filesystem sync behavior, and the full consensus protocol are covered by
-separate tests, not by these Lean theorems.
+voter-membership result as input.
+
+The progress proof checks the commit-index calculation called by the Rust
+follower. Given an already durable previous commit, the index never moves
+backward or past the durable index. If it advances, it stays at or below the
+leader's advertised commit and the matched index. Storage durability and the
+correctness of those input indexes are outside this proof.
+
+Both immediate and deferred successful append responses go through the same
+private Rust gate. The Lean proof covers its actual `Send` effect: the
+acknowledged index must be durable and the reply must come from a follower in
+the matched term and be addressed to the matched leader. A separate inductive
+history shows that the witnessed log contents are a prefix of the published
+log across append, publication, and restart. Restart discards recorded
+matches, so the follower must establish fresh match evidence before replying.
+
+The history theorem assumes that acceptance established the matching contents
+and that storage published the stated prefix. Connecting those assumptions to
+the full `Node::step` and `Node::recover` transitions is the next proof
+boundary, followed by using the acknowledgments to prove leader quorum
+commit. The history models durable suffix replacement by retaining a prefix and
+discarding recorded matches. The core's check that the cut cannot remove its
+committed entries, and the crash behavior of the truncation intent itself,
+are not yet connected to these Lean theorems.
+Concrete WAL recovery and socket behavior are checked separately.
+
+`MemoryStorage` models a restart that retains its synced prefix in memory;
+it cannot survive a process exit. The executable uses `FileStorage`.
+`WalPublication.lean` models an append-only WAL segment: until the new header
+is valid, recovery uses the old prefix even when the new record bytes have
+been synced. A newly valid header may expose the batch before `sync` returns.
+Once `sync` returns successfully, the model proves later append checkpoints
+and interruptions preserve the published entries. An explicit Raft suffix
+replacement can remove previously durable entries above the commit index.
+The model assumes prior synced
+bytes survive and recovery selects the newest valid header. Rust tests cover
+reopening a real segment with synced records beyond the published header.
+Header decoding, segment rotation, and term/vote persistence are outside
+this storage proof.
+
+`Node::step` and `Node::recover` remain the public boundary. Aeneas translates
+private functions, and Lean's history stays outside runtime state. The
+append-response gate uses scalar fields, and the deferred path filters its
+existing queue in place. For changes to a consensus hot path, compare the
+affected transitions in release builds against the previous implementation.
+Measure on RK1 before drawing conclusions about board throughput.

@@ -53,6 +53,30 @@ fn discards_written_but_unsynced_tail() {
 }
 
 #[test]
+fn synced_data_without_a_new_header_does_not_extend_the_recovered_prefix() {
+    let directory = TempDir::new().unwrap();
+    let published = vec![entry(1, 100), entry(2, 200)];
+    {
+        let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+        wal.append_batch(&published).unwrap();
+        assert_eq!(wal.sync().unwrap(), 2);
+        wal.append_batch(&[entry(3, 150), entry(4, 250)]).unwrap();
+
+        // Persist the new records without letting the WAL write its next header.
+        OpenOptions::new()
+            .write(true)
+            .open(directory.path().join("segment-00000000000000000000.wal"))
+            .unwrap()
+            .sync_data()
+            .unwrap();
+    }
+
+    let (wal, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();
+    assert_eq!(recovered, published);
+    assert_eq!(wal.durable_index(), 2);
+}
+
+#[test]
 fn segment_is_preallocated_to_configured_size() {
     let directory = TempDir::new().unwrap();
     let (_wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
@@ -82,13 +106,13 @@ fn rejects_non_contiguous_batches() {
     let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
 
     let error = wal.append_batch(&[entry(2, 16)]).unwrap_err();
-    assert!(matches!(
-        error,
-        Error::NonContiguous {
-            expected: 1,
-            actual: 2
-        }
-    ));
+    let Error::NonContiguous {
+        expected: 1,
+        actual: 2,
+    } = error
+    else {
+        panic!("expected a gap at index 1, got {error}");
+    };
 }
 
 #[test]
@@ -99,7 +123,9 @@ fn rejects_oversized_batch_before_appending_its_prefix() {
     let error = wal
         .append_batch(&[entry(1, 16), entry(2, 20 * 1024)])
         .unwrap_err();
-    assert!(matches!(error, Error::RecordTooLarge { index: 2 }));
+    let Error::RecordTooLarge { index: 2 } = error else {
+        panic!("expected an oversized record at index 2, got {error}");
+    };
     assert_eq!(wal.last_index(), 0);
     assert_eq!(wal.durable_index(), 0);
 }
@@ -109,10 +135,9 @@ fn rejects_a_second_writer_for_the_same_directory() {
     let directory = TempDir::new().unwrap();
     let (_wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
 
-    assert!(matches!(
-        SegmentedWal::open(directory.path(), config()),
-        Err(Error::Locked)
-    ));
+    let Err(Error::Locked) = SegmentedWal::open(directory.path(), config()) else {
+        panic!("expected the WAL's writer lock to reject the second writer");
+    };
 }
 
 #[test]
@@ -129,8 +154,7 @@ fn detects_committed_record_corruption() {
     file.write_all(&[0xff]).unwrap();
     file.sync_data().unwrap();
 
-    assert!(matches!(
-        SegmentedWal::open(directory.path(), config()),
-        Err(Error::Corruption { .. })
-    ));
+    let Err(Error::Corruption { .. }) = SegmentedWal::open(directory.path(), config()) else {
+        panic!("expected a corrupt record to prevent recovery");
+    };
 }

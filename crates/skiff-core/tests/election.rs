@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use skiff_core::{Effect, Entry, Event, HardState, Message, Node, Role, Timer};
+use skiff_core::{Effect, Entry, Event, HardState, LogRevision, Message, Node, Role, Timer};
 
 fn node(id: u32) -> Node {
     Node::new(id, [1, 2, 3].into_iter().filter(|peer| *peer != id)).unwrap()
@@ -40,19 +40,16 @@ fn campaign_persists_term_and_self_vote_before_requesting_votes() {
     let effects = persist_campaign(&mut node, state);
     assert_eq!(node.role(), Role::Candidate);
     assert_eq!(node.hard_state(), state);
-    assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(
-                effect,
-                Effect::Send {
-                    message: Message::RequestVote { .. },
-                    ..
-                }
-            ))
-            .count(),
-        2
-    );
+    for recipient in [2, 3] {
+        assert!(effects.contains(&Effect::Send {
+            recipient,
+            message: Message::RequestVote {
+                term: 1,
+                last_log_index: 0,
+                last_log_term: 0
+            },
+        }));
+    }
     assert!(effects.contains(&Effect::ResetTimer(Timer::Election)));
 }
 
@@ -75,19 +72,18 @@ fn candidate_becomes_leader_after_a_majority_and_heartbeats_are_empty_appends() 
     });
     assert_eq!(node.role(), Role::Leader);
     assert_eq!(node.leader_id(), Some(1));
-    assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(
-                effect,
-                Effect::Send {
-                    message: Message::AppendEntries { entry, .. },
-                    ..
-                } if entry.is_none()
-            ))
-            .count(),
-        2
-    );
+    for recipient in [2, 3] {
+        assert!(effects.contains(&Effect::Send {
+            recipient,
+            message: Message::AppendEntries {
+                term: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entry: None
+            },
+        }));
+    }
     assert!(effects.contains(&Effect::ResetTimer(Timer::Heartbeat)));
 }
 
@@ -148,7 +144,10 @@ fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
         },
     });
     node.step(Event::HardStatePersisted(term_one));
-    node.step(Event::LogDurable(1));
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 1,
+    });
 
     let term_two = HardState {
         current_term: 2,
@@ -221,13 +220,15 @@ fn higher_term_append_is_persisted_before_leader_is_accepted() {
     assert_eq!(node.role(), Role::Follower);
     assert_eq!(node.leader_id(), Some(3));
     assert!(effects.contains(&Effect::ResetTimer(Timer::Election)));
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Send {
-            recipient: 3,
-            message: Message::AppendResponse { accepted: true, .. },
-        }
-    )));
+    assert!(effects.contains(&Effect::Send {
+        recipient: 3,
+        message: Message::AppendResponse {
+            term: 2,
+            accepted: true,
+            match_index: 0,
+            retry_index: 1
+        },
+    }));
 }
 
 #[test]
@@ -262,19 +263,22 @@ fn log_durability_completion_is_recorded_while_a_hard_state_write_is_pending() {
         node.step(Event::Campaign),
         vec![Effect::PersistHardState(campaign)]
     );
-    assert!(node.step(Event::LogDurable(1)).is_empty());
+    assert!(
+        node.step(Event::LogDurable {
+            revision: LogRevision::INITIAL,
+            through: 1,
+        })
+        .is_empty()
+    );
     assert_eq!(node.durable_index(), 1);
 
     let effects = node.step(Event::HardStatePersisted(campaign));
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Send {
-            message: Message::RequestVote {
-                last_log_index: 1,
-                last_log_term: 1,
-                ..
-            },
-            ..
-        }
-    )));
+    assert!(effects.contains(&Effect::Send {
+        recipient: 2,
+        message: Message::RequestVote {
+            term: 2,
+            last_log_index: 1,
+            last_log_term: 1
+        },
+    }));
 }

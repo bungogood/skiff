@@ -1,5 +1,14 @@
 use bytes::Bytes;
-use skiff_core::{Effect, Entry, Event, HardState, Message, Node, RecoveredState, Timer};
+use skiff_core::{
+    Effect, Entry, Event, HardState, LogRevision, Message, Node, RecoveredState, Timer,
+};
+
+fn initial_durable(through: u64) -> Event {
+    Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through,
+    }
+}
 
 fn entry(index: u64) -> Entry {
     Entry {
@@ -45,25 +54,184 @@ fn receive(node: &mut Node, message: Message) -> Vec<Effect> {
 fn follower_never_acknowledges_before_durability() {
     let mut node = follower();
     let effects = receive(&mut node, append(Some(entry(1)), 0));
-    assert!(effects.contains(&Effect::PersistLog(entry(1))));
-    assert!(
-        !effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Send { .. }))
+    assert_eq!(
+        effects,
+        [
+            Effect::ResetTimer(Timer::Election),
+            Effect::PersistLog {
+                revision: LogRevision::INITIAL,
+                entry: entry(1)
+            },
+        ]
     );
 
-    let effects = node.step(Event::LogDurable(1));
-    assert!(matches!(
-        effects.as_slice(),
+    let effects = node.step(initial_durable(1));
+    assert_eq!(
+        effects,
         [Effect::Send {
+            recipient: 1,
             message: Message::AppendResponse {
+                term: 1,
                 match_index: 1,
                 accepted: true,
-                ..
+                retry_index: 2,
             },
-            ..
         }]
-    ));
+    );
+}
+
+#[test]
+fn conflicting_durable_suffix_requires_its_own_completion() {
+    let mut node = follower();
+    receive(&mut node, append(Some(entry(1)), 1));
+    receive(&mut node, append(Some(entry(2)), 1));
+    receive(&mut node, append(Some(entry(3)), 1));
+    node.step(initial_durable(3));
+
+    let new_term = HardState {
+        current_term: 2,
+        voted_for: None,
+    };
+    let append_from_new_leader = |node: &mut Node, entry: Entry, prev_log_term| {
+        node.step(Event::Received {
+            from: 3,
+            message: Message::AppendEntries {
+                term: new_term.current_term,
+                prev_log_index: entry.index - 1,
+                prev_log_term,
+                leader_commit: 2,
+                entry: Some(entry),
+            },
+        })
+    };
+    let replacement = Entry {
+        term: 2,
+        ..entry(2)
+    };
+    append_from_new_leader(&mut node, replacement.clone(), 1);
+    let effects = node.step(Event::HardStatePersisted(new_term));
+    let [
+        Effect::ResetTimer(Timer::Election),
+        Effect::ReplaceLogSuffix {
+            revision,
+            entry: persisted,
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("expected a replacement write");
+    };
+    let revision = *revision;
+    assert_eq!(persisted, &replacement);
+    assert_ne!(revision, LogRevision::INITIAL);
+    assert!(node.step(initial_durable(3)).is_empty());
+    assert!(
+        node.step(Event::LogSuffixReplaced(LogRevision::INITIAL))
+            .is_empty()
+    );
+    assert_eq!(node.log(), &[entry(1), entry(2), entry(3)]);
+    assert_eq!(node.commit_index(), 1);
+
+    let effects = node.step(Event::LogSuffixReplaced(revision));
+    assert!(effects.contains(&Effect::Send {
+        recipient: 3,
+        message: Message::AppendResponse {
+            term: 2,
+            accepted: true,
+            match_index: 2,
+            retry_index: 3,
+        },
+    }));
+    assert_eq!(node.log(), &[entry(1), replacement]);
+    assert_eq!(node.durable_index(), 2);
+    assert_eq!(node.commit_index(), 2);
+
+    let effects = append_from_new_leader(&mut node, entry(2), 1);
+    assert!(effects.contains(&Effect::Send {
+        recipient: 3,
+        message: Message::AppendResponse {
+            term: 2,
+            accepted: false,
+            match_index: 0,
+            retry_index: 2
+        },
+    }));
+    assert_eq!(node.log()[1].term, 2);
+
+    let new_tail = Entry {
+        term: 2,
+        ..entry(3)
+    };
+    let effects = append_from_new_leader(&mut node, new_tail.clone(), 2);
+    assert!(effects.contains(&Effect::PersistLog {
+        revision,
+        entry: new_tail
+    }));
+    assert!(node.step(initial_durable(3)).is_empty());
+    assert_eq!(node.durable_index(), 2);
+    assert!(
+        !node
+            .step(Event::LogDurable {
+                revision,
+                through: 3
+            })
+            .is_empty()
+    );
+    assert_eq!(node.durable_index(), 3);
+}
+
+#[test]
+fn durability_after_a_term_change_only_acknowledges_new_matches() {
+    for leader in [1, 3] {
+        let mut node = follower();
+        receive(&mut node, append(Some(entry(1)), 0));
+
+        let new_term = HardState {
+            current_term: 2,
+            voted_for: None,
+        };
+        assert_eq!(
+            node.step(Event::Received {
+                from: leader,
+                message: Message::AppendEntries {
+                    term: 2,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    leader_commit: 0,
+                    entry: None,
+                },
+            }),
+            [Effect::PersistHardState(new_term)]
+        );
+        node.step(Event::HardStatePersisted(new_term));
+        assert_eq!(node.leader_id(), Some(leader));
+        assert!(node.step(initial_durable(1)).is_empty());
+
+        let effects = node.step(Event::Received {
+            from: leader,
+            message: Message::AppendEntries {
+                term: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entry: Some(entry(1)),
+            },
+        });
+        assert_eq!(
+            effects,
+            [
+                Effect::ResetTimer(Timer::Election),
+                Effect::Send {
+                    recipient: leader,
+                    message: Message::AppendResponse {
+                        term: 2,
+                        accepted: true,
+                        match_index: 1,
+                        retry_index: 2,
+                    },
+                },
+            ]
+        );
+    }
 }
 
 #[test]
@@ -73,15 +241,15 @@ fn durable_commit_requests_apply_without_advancing_applied_index() {
     receive(&mut node, append(Some(entry(2)), 3));
     receive(&mut node, append(Some(entry(3)), 3));
 
-    let effects = node.step(Event::LogDurable(3));
-    assert!(matches!(
+    let effects = node.step(initial_durable(3));
+    assert_eq!(
         effects.last(),
-        Some(Effect::Apply(entries)) if entries == &vec![entry(1), entry(2), entry(3)]
-    ));
+        Some(&Effect::Apply(vec![entry(1), entry(2), entry(3)]))
+    );
     assert_eq!(node.commit_index(), 3);
     assert_eq!(node.apply_requested_index(), 3);
     assert_eq!(node.applied_index(), 0);
-    assert!(node.step(Event::LogDurable(3)).is_empty());
+    assert!(node.step(initial_durable(3)).is_empty());
 
     assert!(node.step(Event::ApplicationCompleted(2)).is_empty());
     assert_eq!(node.applied_index(), 2);
@@ -101,17 +269,15 @@ fn predecessor_gap_is_rejected_with_explicit_retry_index() {
         entry: Some(entry(5)),
     };
     let effects = receive(&mut node, message);
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Send {
-            message: Message::AppendResponse {
-                accepted: false,
-                retry_index: 1,
-                ..
-            },
-            ..
-        }
-    )));
+    assert!(effects.contains(&Effect::Send {
+        recipient: 1,
+        message: Message::AppendResponse {
+            term: 1,
+            accepted: false,
+            match_index: 0,
+            retry_index: 1
+        },
+    }));
 }
 
 #[test]
@@ -176,21 +342,18 @@ fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
 
         assert!(node.log().is_empty());
         assert_eq!(node.durable_index(), 0);
-        assert!(
-            !effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::PersistLog(_)))
-        );
-        assert!(effects.iter().any(|effect| matches!(
-            effect,
-            Effect::Send {
+        assert_eq!(
+            effects,
+            [Effect::Send {
+                recipient: 1,
                 message: Message::AppendResponse {
+                    term: 1,
                     accepted: false,
-                    ..
+                    match_index: 0,
+                    retry_index: 1
                 },
-                ..
-            }
-        )));
+            }]
+        );
     }
 }
 
@@ -198,24 +361,24 @@ fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
 fn retransmission_of_durable_entry_is_idempotent() {
     let mut node = follower();
     receive(&mut node, append(Some(entry(1)), 0));
-    node.step(Event::LogDurable(1));
+    node.step(initial_durable(1));
 
     let effects = receive(&mut node, append(Some(entry(1)), 1));
     assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(effect, Effect::Send { .. }))
-            .count(),
-        1
-    );
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Apply(entries) if entries == &vec![entry(1)]
-    )));
-    assert!(
-        !effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::PersistLog(_)))
+        effects,
+        [
+            Effect::ResetTimer(Timer::Election),
+            Effect::Send {
+                recipient: 1,
+                message: Message::AppendResponse {
+                    term: 1,
+                    accepted: true,
+                    match_index: 1,
+                    retry_index: 2
+                },
+            },
+            Effect::Apply(vec![entry(1)]),
+        ]
     );
 }
 
@@ -224,23 +387,28 @@ fn duplicate_before_durability_does_not_duplicate_pending_ack() {
     let mut node = follower();
     let request = append(Some(entry(1)), 0);
     assert!(
-        receive(&mut node, request.clone())
-            .iter()
-            .any(|effect| matches!(effect, Effect::PersistLog(_)))
+        receive(&mut node, request.clone()).contains(&Effect::PersistLog {
+            revision: LogRevision::INITIAL,
+            entry: entry(1),
+        })
     );
-    assert!(
-        !receive(&mut node, request)
-            .iter()
-            .any(|effect| matches!(effect, Effect::PersistLog(_)))
+    assert_eq!(
+        receive(&mut node, request),
+        [Effect::ResetTimer(Timer::Election)]
     );
 
-    let effects = node.step(Event::LogDurable(1));
+    let effects = node.step(initial_durable(1));
     assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(effect, Effect::Send { .. }))
-            .count(),
-        1
+        effects,
+        [Effect::Send {
+            recipient: 1,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 1,
+                retry_index: 2
+            },
+        }]
     );
 }
 
@@ -255,7 +423,7 @@ fn application_cannot_complete_beyond_the_requested_index() {
 fn application_completion_cannot_move_backwards() {
     let mut node = follower();
     receive(&mut node, append(Some(entry(1)), 1));
-    node.step(Event::LogDurable(1));
+    node.step(initial_durable(1));
     node.step(Event::ApplicationCompleted(1));
     node.step(Event::ApplicationCompleted(0));
 }

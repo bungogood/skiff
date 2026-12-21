@@ -1,48 +1,51 @@
-mod cli;
+mod config;
 mod runtime;
 mod telemetry;
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use bytes::Bytes;
-use clap::Parser;
-use cli::{Cli, TransportArg};
+use clap::{CommandFactory, Parser, error::ErrorKind};
+use config::{NodeConfig, Transport};
 use runtime::{Runtime, RuntimeConfig, TransportProfile};
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, Storage};
 use skiff_transport::UdpTransport;
 use telemetry::Telemetry;
 
+#[derive(Parser)]
+#[command(about = "Run one Skiff consensus node")]
+struct Cli {
+    /// Path to the node's TOML configuration.
+    #[arg(short, long, value_name = "FILE", default_value = "skiff.toml")]
+    config: PathBuf,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Cli::parse().load()?;
+    let config = NodeConfig::load(&Cli::parse().config)
+        .unwrap_or_else(|err| Cli::command().error(ErrorKind::ValueValidation, err).exit());
 
     let peers = config
         .peers
         .iter()
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
+    let (profile, transport) = match config.transport {
+        Transport::UdpUnicast {} => (
+            TransportProfile::UdpUnicast,
+            UdpTransport::bind(config.bind)?,
+        ),
+        Transport::UdpMulticast { group, interface } => (
+            TransportProfile::UdpMulticast {
+                group: group.into(),
+            },
+            UdpTransport::bind_multicast_v4(config.bind, group, interface)?,
+        ),
+    };
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
     let recovered = Storage::recovered_state(&storage);
     let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?;
-    let profile = match config.transport {
-        TransportArg::UdpUnicast => TransportProfile::UdpUnicast,
-        TransportArg::UdpMulticast => TransportProfile::UdpMulticast {
-            group: config
-                .multicast_group
-                .expect("validated multicast group")
-                .into(),
-        },
-    };
-    let transport = match config.transport {
-        TransportArg::UdpUnicast => UdpTransport::bind(config.bind)?,
-        TransportArg::UdpMulticast => UdpTransport::bind_multicast_v4(
-            config.bind,
-            config.multicast_group.expect("validated multicast group"),
-            config
-                .multicast_interface
-                .expect("validated multicast interface"),
-        )?,
-    };
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::new(

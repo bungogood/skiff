@@ -100,21 +100,23 @@ PY
 
 For step 4, save this as `node-1.toml` on `tpn1`. Make equivalent files on the
 other nodes with their own ID, interface address, and peer list. Omit
-`proposals` on nodes 2–4 and set their `election_timeout_min_ms` to 3000 and
-`election_timeout_max_ms` to 5000 so node 1 can propose promptly. Start the
-processes together. For the unicast baseline, bind each node's VLAN address
-instead of `0.0.0.0`, select `udp-unicast`, and omit `multicast_group` and
-`multicast_interface`. Use a fresh `data_dir` for each run.
+`proposals` on nodes 2–4 and give them a `[timing]` table with
+`election_min_ms = 3000` and `election_max_ms = 5000` so node 1 can propose
+promptly. Start the processes together. For the unicast baseline, bind each
+node's VLAN address instead of `0.0.0.0` and omit the `[transport]` table.
+Use a fresh `data_dir` for each run.
 
 ```toml
 node_id = 1
 bind = "0.0.0.0:9400"
-transport = "udp-multicast"
-multicast_group = "239.192.0.1:9400"
-multicast_interface = "10.20.0.1"
 data_dir = "data/multicast-smoke"
 run_duration_ms = 10000
 proposals = ["vlan20-smoke"]
+
+[transport]
+mode = "udp-multicast"
+group = "239.192.0.1:9400"
+interface = "10.20.0.1"
 
 [[peers]]
 id = 2

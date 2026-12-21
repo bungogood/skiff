@@ -5,7 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use skiff_core::{Effect, Entry, Event, LogIndex, Message, Node, NodeId, Role, Timer};
+use skiff_core::{
+    Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Timer,
+};
 use skiff_storage::Storage;
 use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
 use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame};
@@ -224,7 +226,7 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
     pub(crate) fn run(
         &mut self,
         duration: Option<Duration>,
-        mut proposals: Vec<Bytes>,
+        proposals: Vec<Bytes>,
     ) -> Result<(), RuntimeError> {
         if let Some((index, proposal)) = proposals
             .iter()
@@ -245,6 +247,7 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                     .ok_or_else(|| RuntimeError::new("run duration exceeds the clock range"))
             })
             .transpose()?;
+        let mut proposals = VecDeque::from(proposals);
         loop {
             if end.is_some_and(|deadline| Instant::now() >= deadline) {
                 if proposals.is_empty() && self.outbound.is_empty() {
@@ -265,9 +268,10 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                 if now >= self.heartbeat_deadline {
                     self.deliver(Event::HeartbeatTimeout)?;
                 }
-                if !proposals.is_empty() {
-                    for proposal in std::mem::take(&mut proposals) {
-                        self.deliver(Event::Propose(proposal))?;
+                while let Some(proposal) = proposals.pop_front() {
+                    if let Some(retry) = self.submit_proposal(proposal)? {
+                        proposals.push_front(retry);
+                        break;
                     }
                 }
             } else if now >= self.election_deadline {
@@ -314,12 +318,24 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
-        if matches!(event, Event::Propose(_)) {
-            self.telemetry.proposal();
-        }
         let effects = VecDeque::from(self.node.step(event));
         self.observe_node_state();
         self.execute_effects(effects)
+    }
+
+    fn submit_proposal(&mut self, command: Bytes) -> Result<Option<Bytes>, RuntimeError> {
+        match self.node.propose(command) {
+            Ok(effect) => {
+                self.telemetry.proposal();
+                self.observe_node_state();
+                self.execute_effects(VecDeque::from([effect]))?;
+                Ok(None)
+            }
+            Err(ProposalError::Retry(command) | ProposalError::NotLeader { command, .. }) => {
+                Ok(Some(command))
+            }
+            Err(ProposalError::LogFull) => Err(RuntimeError::new("log index is exhausted")),
+        }
     }
 
     fn execute_effects(&mut self, mut effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
@@ -334,7 +350,7 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                     effects.extend(self.node.step(Event::HardStatePersisted(state)));
                     self.observe_node_state();
                 }
-                Effect::PersistLog(entry) => {
+                Effect::PersistLog { revision, entry } => {
                     let started = Instant::now();
                     self.storage
                         .append_log(std::slice::from_ref(&entry))
@@ -345,16 +361,28 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                         RuntimeError::new(format!("log synchronization failed: {error}"))
                     })?;
                     self.telemetry.log_persisted(started.elapsed(), durable);
-                    effects.extend(self.node.step(Event::LogDurable(durable)));
+                    effects.extend(self.node.step(Event::LogDurable {
+                        revision,
+                        through: durable,
+                    }));
+                    self.observe_node_state();
+                }
+                Effect::ReplaceLogSuffix { revision, entry } => {
+                    let started = Instant::now();
+                    self.storage.replace_log_suffix(&entry).map_err(|error| {
+                        RuntimeError::new(format!("log suffix replacement failed: {error}"))
+                    })?;
+                    self.telemetry.log_persisted(started.elapsed(), entry.index);
+                    effects.extend(self.node.step(Event::LogSuffixReplaced(revision)));
                     self.observe_node_state();
                 }
                 Effect::Send { recipient, message } => {
-                    if matches!(message, Message::AppendEntries { .. }) {
+                    if let Message::AppendEntries { .. } = message {
                         let mut recipients = vec![recipient];
-                        while matches!(
-                            effects.front(),
-                            Some(Effect::Send { message: next, .. }) if next == &message
-                        ) {
+                        while let Some(Effect::Send { message: next, .. }) = effects.front() {
+                            if next != &message {
+                                break;
+                            }
                             let Some(Effect::Send { recipient, .. }) = effects.pop_front() else {
                                 unreachable!("matched send effect")
                             };
@@ -389,7 +417,10 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
         recipients: &[NodeId],
         message: &Message,
     ) -> Result<(), RuntimeError> {
-        let heartbeat = matches!(message, Message::AppendEntries { entry: None, .. });
+        let Message::AppendEntries { entry, .. } = message else {
+            unreachable!("append routing only handles AppendEntries");
+        };
+        let heartbeat = entry.is_none();
         let exact_peer_set = recipients.len() == self.peers.len()
             && recipients.iter().copied().collect::<BTreeSet<_>>()
                 == self.peers.keys().copied().collect();
@@ -689,10 +720,11 @@ mod tests {
         );
 
         // Keep the trait in the test path: the executable and simulator use it identically.
-        assert!(matches!(
-            runtime.transport.try_receive(1, MAX_DATAGRAM_BYTES),
-            Err(skiff_transport::Error::WouldBlock)
-        ));
+        let Err(skiff_transport::Error::WouldBlock) =
+            runtime.transport.try_receive(1, MAX_DATAGRAM_BYTES)
+        else {
+            panic!("expected the empty transport to block");
+        };
     }
 
     #[test]

@@ -83,10 +83,13 @@ impl Harness {
     }
 
     fn propose(&mut self, id: NodeId, command: &'static [u8]) -> Result<(), RuntimeError> {
-        self.nodes
+        let retry = self
+            .nodes
             .get_mut(&id)
             .unwrap()
-            .deliver(Event::Propose(Bytes::from_static(command)))
+            .submit_proposal(Bytes::from_static(command))?;
+        assert!(retry.is_none(), "harness proposal was not admitted");
+        Ok(())
     }
 
     fn poll(&mut self, id: NodeId) -> Result<(), RuntimeError> {
@@ -170,11 +173,17 @@ impl Harness {
     fn elect_one(&mut self) -> Result<(), RuntimeError> {
         self.campaign(1)?;
         let request = self.frame(1, 2, |message| {
-            matches!(message, Message::RequestVote { .. })
+            let Message::RequestVote { term, .. } = message else {
+                return false;
+            };
+            *term != 0
         });
         self.deliver(&request)?;
         let vote = self.frame(2, 1, |message| {
-            matches!(message, Message::VoteResponse { granted: true, .. })
+            let Message::VoteResponse { granted, .. } = message else {
+                return false;
+            };
+            *granted
         });
         self.deliver(&vote)?;
         assert_eq!(self.nodes[&1].node.role(), Role::Leader);
@@ -283,15 +292,20 @@ fn node_for_address(addresses: &BTreeMap<NodeId, SocketAddr>, address: SocketAdd
         .unwrap_or_else(|| panic!("unknown node address {address}"))
 }
 
+fn appended_entry(message: &Message) -> Option<&Entry> {
+    let Message::AppendEntries { entry, .. } = message else {
+        return None;
+    };
+    entry.as_ref()
+}
+
 #[test]
 fn clean_election_and_proposal_commit_and_apply() {
     let mut harness = Harness::new();
 
     harness.elect_one().unwrap();
     harness.propose(1, b"set x=1").unwrap();
-    let append = harness.frame(1, 2, |message| {
-        matches!(message, Message::AppendEntries { entry: Some(_), .. })
-    });
+    let append = harness.frame(1, 2, |message| appended_entry(message).is_some());
     assert_eq!(
         append.message,
         Message::AppendEntries {
@@ -308,14 +322,15 @@ fn clean_election_and_proposal_commit_and_apply() {
     );
     harness.deliver(&append).unwrap();
     let acknowledgement = harness.frame(2, 1, |message| {
-        matches!(
-            message,
-            Message::AppendResponse {
-                accepted: true,
-                match_index: 1,
-                ..
-            }
-        )
+        let Message::AppendResponse {
+            accepted,
+            match_index,
+            ..
+        } = message
+        else {
+            return false;
+        };
+        *accepted && *match_index == 1
     });
     harness.deliver(&acknowledgement).unwrap();
     harness.drain().unwrap();
@@ -359,25 +374,15 @@ fn lost_append_is_retransmitted_on_heartbeat() {
     harness.elect_one().unwrap();
     harness.propose(1, b"retry").unwrap();
 
-    let lost = harness.frame(1, 2, |message| {
-        matches!(message, Message::AppendEntries { entry: Some(_), .. })
-    });
+    let lost = harness.frame(1, 2, |message| appended_entry(message).is_some());
     harness.drop(&lost);
-    let other = harness.frame(1, 3, |message| {
-        matches!(message, Message::AppendEntries { entry: Some(_), .. })
-    });
+    let other = harness.frame(1, 3, |message| appended_entry(message).is_some());
     harness.drop(&other);
     assert!(harness.pending().is_empty());
 
     harness.heartbeat(1).unwrap();
     let retry = harness.frame(1, 2, |message| {
-        matches!(
-            message,
-            Message::AppendEntries {
-                entry: Some(Entry { index: 1, .. }),
-                ..
-            }
-        )
+        appended_entry(message).is_some_and(|entry| entry.index == 1)
     });
     harness.deliver(&retry).unwrap();
     harness.drain().unwrap();
@@ -392,13 +397,9 @@ fn duplicate_and_reordered_datagrams_are_idempotent() {
     harness.elect_one().unwrap();
     harness.propose(1, b"once").unwrap();
 
-    let to_two = harness.frame(1, 2, |message| {
-        matches!(message, Message::AppendEntries { entry: Some(_), .. })
-    });
+    let to_two = harness.frame(1, 2, |message| appended_entry(message).is_some());
     let duplicate = harness.duplicate(&to_two);
-    let to_three = harness.frame(1, 3, |message| {
-        matches!(message, Message::AppendEntries { entry: Some(_), .. })
-    });
+    let to_three = harness.frame(1, 3, |message| appended_entry(message).is_some());
     harness.deliver(&duplicate).unwrap();
     harness.deliver(&to_three).unwrap();
     harness.deliver(&to_two).unwrap();
@@ -435,6 +436,42 @@ fn minority_partition_allows_majority_commit_and_healed_catch_up() {
         assert_eq!(runtime.node.commit_index(), 1);
         assert_eq!(runtime.node.applied_index(), 1);
     }
+}
+
+#[test]
+fn healed_leader_replaces_its_durable_uncommitted_suffix() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+    harness.propose(1, b"committed prefix").unwrap();
+    harness.drain().unwrap();
+
+    harness.propose(1, b"old suffix").unwrap();
+    harness.drain_partitioned(1).unwrap();
+    harness.propose(1, b"old suffix tail").unwrap();
+    harness.drain_partitioned(1).unwrap();
+    assert_eq!(harness.nodes[&1].node.durable_index(), 3);
+    assert_eq!(harness.nodes[&1].node.commit_index(), 1);
+
+    harness.campaign(2).unwrap();
+    harness.drain_partitioned(1).unwrap();
+    assert_eq!(harness.nodes[&2].node.role(), Role::Leader);
+    harness.propose(2, b"new suffix").unwrap();
+    harness.drain_partitioned(1).unwrap();
+    assert_eq!(harness.nodes[&2].node.commit_index(), 2);
+
+    harness.heartbeat(2).unwrap();
+    harness.drain().unwrap();
+    let winner = harness.nodes[&2].node.log();
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.log(), winner);
+        assert_eq!(runtime.node.durable_index(), 2);
+        assert_eq!(runtime.node.applied_index(), 2);
+    }
+    assert_eq!(winner[0].command, b"committed prefix".as_slice());
+    assert_eq!(winner[1].command, b"new suffix".as_slice());
+
+    harness.restart(1);
+    assert_eq!(harness.nodes[&1].node.log(), harness.nodes[&2].node.log());
 }
 
 #[test]
@@ -508,6 +545,15 @@ impl Storage for FailingStorage {
             return Err(InjectedStorageError::Injected("log synchronization"));
         }
         self.inner.sync_log().map_err(InjectedStorageError::Inner)
+    }
+
+    fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {
+        if self.fail_sync {
+            return Err(InjectedStorageError::Injected("log suffix replacement"));
+        }
+        self.inner
+            .replace_log_suffix(entry)
+            .map_err(InjectedStorageError::Inner)
     }
 
     fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
@@ -584,7 +630,7 @@ fn log_sync_failure_prevents_dependent_append_messages() {
     runtime.storage.fail_sync = true;
 
     let error = runtime
-        .deliver(Event::Propose(Bytes::from_static(b"must-sync")))
+        .submit_proposal(Bytes::from_static(b"must-sync"))
         .unwrap_err();
 
     assert!(error.to_string().contains("log synchronization failed"));
@@ -650,10 +696,10 @@ fn application_failure_does_not_complete_application() {
         })
         .unwrap_err();
 
-    assert!(matches!(
-        error,
-        RuntimeError::Application(ref message) if message == "injected apply failure"
-    ));
+    let RuntimeError::Application(message) = &error else {
+        panic!("expected an application error, got {error}");
+    };
+    assert_eq!(message, "injected apply failure");
     assert_eq!(
         error.to_string(),
         "application failed: injected apply failure"

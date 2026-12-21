@@ -1,7 +1,7 @@
 //! Portable nonblocking UDP transport.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -95,7 +95,7 @@ fn validate_multicast_config(
     group: SocketAddrV4,
     interface: Ipv4Addr,
 ) -> Result<(), Error> {
-    if !matches!(address.ip(), IpAddr::V4(ip) if ip.is_unspecified()) {
+    if address.ip() != Ipv4Addr::UNSPECIFIED {
         return Err(Error::InvalidInput(
             "IPv4 multicast reception requires a wildcard bind address",
         ));

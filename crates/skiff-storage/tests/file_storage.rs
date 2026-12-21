@@ -61,10 +61,10 @@ fn initialized_facade_rejects_deleted_wal_segments() {
         Ok(_) => panic!("deleted WAL was silently recreated"),
         Err(error) => error,
     };
-    assert!(matches!(
-        error,
-        Error::MissingWalSegments { directory: path } if path == directory.path()
-    ));
+    let Error::MissingWalSegments { directory: path } = error else {
+        panic!("expected missing WAL segments, got {error}");
+    };
+    assert_eq!(path, directory.path());
     assert!(
         !directory
             .path()
@@ -85,4 +85,36 @@ fn facade_discards_an_unsynced_log_suffix_on_reopen() {
 
     let storage = FileStorage::open(directory.path(), Config::default()).unwrap();
     assert_eq!(storage.recovered_state().log, vec![entry(1)]);
+}
+
+#[test]
+fn replacing_a_suffix_across_segments_preserves_the_prefix_on_reopen() {
+    let directory = TempDir::new().unwrap();
+    let config = Config {
+        segment_bytes: 16 * 1024,
+        prepare_at_percent: 50,
+    };
+    let old: Vec<_> = (1..=10)
+        .map(|index| Entry {
+            command: vec![55; 3000].into(),
+            ..entry(index)
+        })
+        .collect();
+    let replacement = Entry {
+        term: 3,
+        command: vec![77; 9000].into(),
+        ..entry(3)
+    };
+    let expected = [&old[..2], &[replacement.clone(), entry(4)]].concat();
+    {
+        let mut storage = FileStorage::open(directory.path(), config).unwrap();
+        storage.append_log(&old).unwrap();
+        storage.sync_log().unwrap();
+        storage.replace_log_suffix(&replacement).unwrap();
+        assert_eq!(storage.recovered_state().log, expected[..3]);
+        storage.append_log(&[entry(4)]).unwrap();
+        storage.sync_log().unwrap();
+    }
+    let storage = FileStorage::open(directory.path(), config).unwrap();
+    assert_eq!(storage.recovered_state().log, expected);
 }

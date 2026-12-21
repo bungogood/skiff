@@ -1,13 +1,13 @@
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 
-use crate::{Effect, HardState, LogIndex, Message, NodeId, Role, Term, Timer};
+use crate::{Effect, HardState, LogIndex, Message, NodeId, Term, Timer};
 
-use super::Node;
+use super::{Node, PendingWrite, RoleState};
 
 #[derive(Clone, Debug)]
 pub(super) enum AfterHardStatePersisted {
     Campaign,
-    Vote { candidate: NodeId, granted: bool },
+    Vote { candidate: NodeId },
     Append { leader: NodeId, message: Message },
     StepDown,
 }
@@ -20,7 +20,7 @@ pub(super) struct PendingHardState {
 
 impl Node {
     pub(super) fn start_campaign(&mut self) -> Vec<Effect> {
-        if self.role == Role::Leader {
+        if let RoleState::Leader(_) = self.role {
             return Vec::new();
         }
         let Some(term) = self.hard_state.current_term.checked_add(1) else {
@@ -50,13 +50,12 @@ impl Node {
         }
         let up_to_date = (last_log_term, last_log_index) >= self.last_durable_position();
         if term > self.hard_state.current_term {
-            let granted = up_to_date;
             return self.persist_hard_state(
                 HardState {
                     current_term: term,
-                    voted_for: granted.then_some(candidate),
+                    voted_for: up_to_date.then_some(candidate),
                 },
-                AfterHardStatePersisted::Vote { candidate, granted },
+                AfterHardStatePersisted::Vote { candidate },
             );
         }
         let can_vote =
@@ -75,10 +74,7 @@ impl Node {
                 current_term: term,
                 voted_for: Some(candidate),
             },
-            AfterHardStatePersisted::Vote {
-                candidate,
-                granted: true,
-            },
+            AfterHardStatePersisted::Vote { candidate },
         )
     }
 
@@ -97,33 +93,36 @@ impl Node {
                 AfterHardStatePersisted::StepDown,
             );
         }
-        if term != self.hard_state.current_term || self.role != Role::Candidate || !granted {
+        let quorum = self.quorum();
+        let RoleState::Candidate(granted_votes) = &mut self.role else {
+            return Vec::new();
+        };
+        if term != self.hard_state.current_term || !granted {
             return Vec::new();
         }
-        self.candidate_votes.insert(voter);
-        if self.candidate_votes.len() < self.quorum() {
+        granted_votes.insert(voter);
+        if granted_votes.len() < quorum {
             return Vec::new();
         }
         self.become_leader()
     }
 
     pub(super) fn hard_state_persisted(&mut self, state: HardState) -> Vec<Effect> {
-        let Some(pending) = self.pending_hard_state.as_ref() else {
+        let Some(PendingWrite::HardState(pending)) = self.pending_write.as_ref() else {
             return Vec::new();
         };
         if pending.state != state {
             return Vec::new();
         }
-        let pending = self
-            .pending_hard_state
-            .take()
-            .expect("pending state exists");
+        let Some(PendingWrite::HardState(pending)) = self.pending_write.take() else {
+            unreachable!("matched pending hard state");
+        };
+        // Every continuation replaces the role, so no tracked follower match
+        // or queued acknowledgment crosses into a newly persisted term.
         self.hard_state = state;
         match pending.after {
             AfterHardStatePersisted::Campaign => {
-                self.role = Role::Candidate;
-                self.leader_id = None;
-                self.candidate_votes = BTreeSet::from([self.id]);
+                self.role = RoleState::Candidate(BTreeSet::from([self.id]));
                 let (last_log_term, last_log_index) = self.last_durable_position();
                 let mut effects = self
                     .other_voters()
@@ -139,18 +138,19 @@ impl Node {
                 effects.push(Effect::ResetTimer(Timer::Election));
                 effects
             }
-            AfterHardStatePersisted::Vote { candidate, granted } => {
-                self.become_follower(None);
+            AfterHardStatePersisted::Vote { candidate } => {
+                self.role = RoleState::Follower(None);
                 vec![
-                    self.vote_reply(candidate, granted),
+                    self.vote_reply(candidate, state.voted_for == Some(candidate)),
                     Effect::ResetTimer(Timer::Election),
                 ]
             }
             AfterHardStatePersisted::Append { leader, message } => {
+                self.role = RoleState::Follower(None);
                 self.accept_append(leader, message)
             }
             AfterHardStatePersisted::StepDown => {
-                self.become_follower(None);
+                self.role = RoleState::Follower(None);
                 vec![Effect::ResetTimer(Timer::Election)]
             }
         }
@@ -161,7 +161,7 @@ impl Node {
         state: HardState,
         after: AfterHardStatePersisted,
     ) -> Vec<Effect> {
-        self.pending_hard_state = Some(PendingHardState { state, after });
+        self.pending_write = Some(PendingWrite::HardState(PendingHardState { state, after }));
         vec![Effect::PersistHardState(state)]
     }
 

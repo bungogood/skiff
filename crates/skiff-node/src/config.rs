@@ -1,0 +1,296 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use skiff_core::NodeId;
+use skiff_transport::protocol::MAX_COMMAND_BYTES;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeConfig {
+    pub(crate) node_id: NodeId,
+    pub(crate) bind: SocketAddr,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) peers: Vec<Peer>,
+    #[serde(default)]
+    pub(crate) transport: Transport,
+    #[serde(default)]
+    timing: Timing,
+    run_duration_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) proposals: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum Transport {
+    UdpUnicast {},
+    UdpMulticast {
+        group: SocketAddrV4,
+        interface: Ipv4Addr,
+    },
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self::UdpUnicast {}
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Peer {
+    pub(crate) id: NodeId,
+    pub(crate) address: SocketAddr,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[allow(
+    clippy::struct_field_names,
+    reason = "TOML timing keys include their unit"
+)]
+struct Timing {
+    election_min_ms: u64,
+    election_max_ms: u64,
+    heartbeat_ms: u64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            election_min_ms: 300,
+            election_max_ms: 600,
+            heartbeat_ms: 100,
+        }
+    }
+}
+
+impl NodeConfig {
+    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+        let source = fs::read_to_string(path)
+            .map_err(|err| format!("cannot read config {}: {err}", path.display()))?;
+        let mut config: Self = toml::from_str(&source)
+            .map_err(|err| format!("cannot parse config {}:\n{err}", path.display()))?;
+        config
+            .validate()
+            .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            config.data_dir = parent.join(config.data_dir);
+        }
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.node_id == 0 {
+            return Err("node_id must be nonzero".into());
+        }
+        if self.data_dir.as_os_str().is_empty() {
+            return Err("data_dir must not be empty".into());
+        }
+        if self.peers.is_empty() {
+            return Err("at least one peer is required".into());
+        }
+        let timing = &self.timing;
+        if timing.election_min_ms == 0
+            || timing.election_min_ms > timing.election_max_ms
+            || timing.election_max_ms > 60_000
+            || timing.heartbeat_ms == 0
+            || timing.heartbeat_ms >= timing.election_min_ms
+        {
+            return Err(
+                "timing must satisfy 0 < heartbeat_ms < election_min_ms <= election_max_ms <= 60000"
+                    .into(),
+            );
+        }
+        if self.run_duration_ms == Some(0) {
+            return Err("run_duration_ms must be positive".into());
+        }
+        if self.bind.port() == 0
+            || self.bind.ip().is_multicast()
+            || self.bind.ip() == Ipv4Addr::BROADCAST
+        {
+            return Err("bind must use a local or wildcard address and a nonzero port".into());
+        }
+        let local_endpoint = match self.transport {
+            Transport::UdpUnicast {} => self.bind,
+            Transport::UdpMulticast { group, interface } => {
+                if self.bind.ip() != Ipv4Addr::UNSPECIFIED || self.bind.port() != group.port() {
+                    return Err("multicast bind must use 0.0.0.0 and the group port".into());
+                }
+                if !group.ip().is_multicast() {
+                    return Err("transport.group must use an IPv4 multicast address".into());
+                }
+                if !is_unicast(interface.into()) {
+                    return Err("transport.interface must be a local unicast IPv4 address".into());
+                }
+                SocketAddrV4::new(interface, group.port()).into()
+            }
+        };
+        if let Some((index, proposal)) = self
+            .proposals
+            .iter()
+            .enumerate()
+            .find(|(_, proposal)| proposal.len() > MAX_COMMAND_BYTES)
+        {
+            return Err(format!(
+                "proposal {} is {} bytes; maximum is {MAX_COMMAND_BYTES}",
+                index + 1,
+                proposal.len()
+            ));
+        }
+
+        let mut ids = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        for peer in &self.peers {
+            if peer.id == 0 || peer.id == self.node_id {
+                return Err("peer IDs must be nonzero and differ from node_id".into());
+            }
+            if !is_unicast(peer.address.ip()) || peer.address.port() == 0 {
+                return Err(format!("peer {} must use a unicast endpoint", peer.id));
+            }
+            if let Transport::UdpMulticast { group, .. } = self.transport
+                && (!peer.address.is_ipv4() || peer.address.port() != group.port())
+            {
+                return Err(format!(
+                    "peer {} must use IPv4 and the multicast group port",
+                    peer.id
+                ));
+            }
+            if peer.address == local_endpoint {
+                return Err(format!("peer {} uses the local node's endpoint", peer.id));
+            }
+            if !ids.insert(peer.id) || !addresses.insert(peer.address) {
+                return Err("peer IDs and addresses must be unique".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn election_timeout_range(&self) -> (Duration, Duration) {
+        (
+            Duration::from_millis(self.timing.election_min_ms),
+            Duration::from_millis(self.timing.election_max_ms),
+        )
+    }
+
+    pub(crate) fn heartbeat_interval(&self) -> Duration {
+        Duration::from_millis(self.timing.heartbeat_ms)
+    }
+
+    pub(crate) fn run_duration(&self) -> Option<Duration> {
+        self.run_duration_ms.map(Duration::from_millis)
+    }
+}
+
+fn is_unicast(ip: IpAddr) -> bool {
+    !ip.is_unspecified() && !ip.is_multicast() && ip != Ipv4Addr::BROADCAST
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NodeConfig, Transport};
+    use skiff_transport::protocol::MAX_COMMAND_BYTES;
+
+    const UNICAST: &str = r#"
+        node_id = 1
+        bind = "127.0.0.1:9400"
+        data_dir = "data"
+        peers = [{ id = 2, address = "127.0.0.1:9401" }]
+    "#;
+
+    const MULTICAST: &str = r#"
+        node_id = 1
+        bind = "0.0.0.0:9400"
+        data_dir = "data"
+        peers = [{ id = 2, address = "10.20.0.2:9400" }]
+        run_duration_ms = 10_000
+        proposals = ["vlan20-smoke"]
+
+        [transport]
+        mode = "udp-multicast"
+        group = "239.192.0.1:9400"
+        interface = "10.20.0.1"
+
+        [timing]
+        election_min_ms = 900
+        election_max_ms = 1800
+    "#;
+
+    #[test]
+    fn defaults_to_unicast_and_default_timing() {
+        let config: NodeConfig = toml::from_str(UNICAST).unwrap();
+        config.validate().unwrap();
+        let Transport::UdpUnicast {} = config.transport else {
+            panic!("expected the default unicast profile");
+        };
+        let (min, max) = config.election_timeout_range();
+        assert_eq!((min.as_millis(), max.as_millis()), (300, 600));
+        assert_eq!(config.heartbeat_interval().as_millis(), 100);
+    }
+
+    #[test]
+    fn loads_multicast_and_partial_timing() {
+        let config: NodeConfig = toml::from_str(MULTICAST).unwrap();
+        config.validate().unwrap();
+        let Transport::UdpMulticast { group, interface } = config.transport else {
+            panic!("expected the configured multicast profile");
+        };
+        assert_eq!(group.to_string(), "239.192.0.1:9400");
+        assert_eq!(interface.to_string(), "10.20.0.1");
+        let (min, max) = config.election_timeout_range();
+        assert_eq!((min.as_millis(), max.as_millis()), (900, 1800));
+        assert_eq!(config.heartbeat_interval().as_millis(), 100);
+        assert_eq!(config.run_duration().unwrap().as_millis(), 10_000);
+        assert_eq!(config.proposals, ["vlan20-smoke"]);
+    }
+
+    #[test]
+    fn rejects_invalid_peer_sets() {
+        let source: NodeConfig = toml::from_str(&UNICAST.replace(
+            r#"{ id = 2, address = "127.0.0.1:9401" }"#,
+            r#"{ id = 2, address = "127.0.0.1:9401" }, { id = 2, address = "[::1]:9402" }"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            source.validate().unwrap_err(),
+            "peer IDs and addresses must be unique"
+        );
+
+        let source: NodeConfig =
+            toml::from_str(&MULTICAST.replace("10.20.0.2:9400", "10.20.0.1:9400")).unwrap();
+        assert_eq!(
+            source.validate().unwrap_err(),
+            "peer 2 uses the local node's endpoint"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_multicast_and_oversized_proposals() {
+        let mut config: NodeConfig = toml::from_str(MULTICAST).unwrap();
+        config.bind.set_port(9401);
+        assert_eq!(
+            config.validate().unwrap_err(),
+            "multicast bind must use 0.0.0.0 and the group port"
+        );
+        config.bind.set_port(9400);
+        config.proposals = vec!["x".repeat(MAX_COMMAND_BYTES + 1)];
+        assert!(config.validate().unwrap_err().starts_with("proposal 1 is"));
+    }
+
+    #[test]
+    fn rejects_missing_required_fields_and_unknown_keys() {
+        assert!(toml::from_str::<NodeConfig>(&UNICAST.replace("node_id = 1", "")).is_err());
+        assert!(toml::from_str::<NodeConfig>(&format!("{UNICAST}\nunknown = 1")).is_err());
+        assert!(toml::from_str::<NodeConfig>(&format!("{MULTICAST}\nheartbeet_ms = 123")).is_err());
+        assert!(
+            toml::from_str::<NodeConfig>(&format!(
+                "{UNICAST}\n[transport]\nmode = \"udp-unicast\"\ngroup = \"239.192.0.1:9400\""
+            ))
+            .is_err()
+        );
+    }
+}

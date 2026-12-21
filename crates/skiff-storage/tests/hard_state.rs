@@ -46,28 +46,18 @@ fn idempotent_persist_does_not_publish_a_generation() {
 fn enforces_term_and_same_term_vote_invariants() {
     let directory = TempDir::new().unwrap();
     let mut store = HardStateStore::open(directory.path()).unwrap();
-    assert!(matches!(
-        store.persist(state(0, Some(2))),
-        Err(Error::InvalidHardState(_))
-    ));
-    assert!(matches!(
-        store.persist(state(1, Some(0))),
-        Err(Error::InvalidHardState(_))
-    ));
+    for invalid in [state(0, Some(2)), state(1, Some(0))] {
+        let Err(Error::InvalidHardState(_)) = store.persist(invalid) else {
+            panic!("expected an invalid vote to be rejected: {invalid:?}");
+        };
+    }
 
     store.persist(state(2, Some(2))).unwrap();
-    assert!(matches!(
-        store.persist(state(1, Some(2))),
-        Err(Error::InvalidHardState(_))
-    ));
-    assert!(matches!(
-        store.persist(state(2, Some(3))),
-        Err(Error::InvalidHardState(_))
-    ));
-    assert!(matches!(
-        store.persist(state(2, None)),
-        Err(Error::InvalidHardState(_))
-    ));
+    for invalid in [state(1, Some(2)), state(2, Some(3)), state(2, None)] {
+        let Err(Error::InvalidHardState(_)) = store.persist(invalid) else {
+            panic!("expected an invalid state transition to be rejected: {invalid:?}");
+        };
+    }
     assert_eq!(store.state(), state(2, Some(2)));
     assert_eq!(store.generation(), 1);
 
@@ -149,10 +139,9 @@ fn rejects_a_store_when_both_generations_are_corrupt() {
     file.write_all(&[0xff]).unwrap();
     file.sync_data().unwrap();
 
-    assert!(matches!(
-        HardStateStore::open(directory.path()),
-        Err(Error::Corruption { .. })
-    ));
+    let Err(Error::Corruption { .. }) = HardStateStore::open(directory.path()) else {
+        panic!("expected recovery to reject two corrupt generations");
+    };
 }
 
 #[test]
@@ -161,8 +150,7 @@ fn rejects_a_second_hard_state_writer_but_can_share_the_wal_directory() {
     let (_wal, _) = SegmentedWal::open(directory.path(), Config::default()).unwrap();
     let _store = HardStateStore::open(directory.path()).unwrap();
 
-    assert!(matches!(
-        HardStateStore::open(directory.path()),
-        Err(Error::Locked)
-    ));
+    let Err(Error::Locked) = HardStateStore::open(directory.path()) else {
+        panic!("expected the hard-state lock to reject a second writer");
+    };
 }

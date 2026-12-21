@@ -1,5 +1,6 @@
 pub(crate) mod format;
 mod segment;
+mod truncate;
 
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
@@ -44,6 +45,7 @@ impl SegmentedWal {
         fs::create_dir_all(&directory)?;
         let lock_file = acquire_lock(&directory, "writer.lock")?;
         sync_directory(&directory)?;
+        truncate::resume(&directory)?;
 
         let mut segment_paths = segment::committed(&directory)?;
         segment_paths.sort_by_key(|(id, _)| *id);
@@ -143,11 +145,7 @@ impl SegmentedWal {
                     actual: entry.index,
                 });
             }
-            let record = encode_record(entry)?;
-            if format::SEGMENT_HEADER_BYTES + record.len() as u64 > self.config.segment_bytes {
-                return Err(Error::RecordTooLarge { index: entry.index });
-            }
-            records.push(record);
+            records.push(self.encode_checked(entry)?);
         }
 
         let result = self.append_encoded(entries, &records);
@@ -155,6 +153,58 @@ impl SegmentedWal {
             self.poisoned = true;
         }
         result
+    }
+
+    fn encode_checked(&self, entry: &Entry) -> Result<Vec<u8>, Error> {
+        let record = encode_record(entry)?;
+        if format::SEGMENT_HEADER_BYTES + record.len() as u64 > self.config.segment_bytes {
+            return Err(Error::RecordTooLarge { index: entry.index });
+        }
+        Ok(record)
+    }
+
+    pub(crate) fn replace_suffix(
+        &mut self,
+        retained: &[Entry],
+        entry: &Entry,
+    ) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if self.durable_index != self.last_index {
+            return Err(Error::InvalidSuffixReplacement(entry.index));
+        }
+        let record = self.encode_checked(entry)?;
+        let result = self.cut_and_append(retained, entry, record);
+        self.poisoned = result.is_err();
+        result
+    }
+
+    fn cut_and_append(
+        &mut self,
+        retained: &[Entry],
+        entry: &Entry,
+        record: Vec<u8>,
+    ) -> Result<(), Error> {
+        if let Some(preparation) = self.preparation.take()
+            && let Ok(Ok(prepared)) = preparation.join()
+        {
+            prepared.discard()?;
+        }
+        let header = truncate::plan(&self.directory, retained)?;
+        let file = truncate::publish(&self.directory, header)?;
+        self.active = ActiveSegment {
+            id: header.id,
+            first_index: header.first_index,
+            file,
+            write_offset: header.write_offset,
+            generation: header.generation,
+        };
+        self.last_index = header.durable_index;
+        self.durable_index = header.durable_index;
+        self.append_encoded(std::slice::from_ref(entry), &[record])?;
+        self.sync()?;
+        Ok(())
     }
 
     fn append_encoded(&mut self, entries: &[Entry], records: &[Vec<u8>]) -> Result<(), Error> {
@@ -237,9 +287,15 @@ impl SegmentedWal {
     }
 
     fn checkpoint_active(&mut self) -> Result<(), Error> {
+        let generation = self.active.generation.checked_add(1).ok_or_else(|| {
+            Error::corruption(
+                &segment::path(&self.directory, self.active.id),
+                0,
+                "segment header generation is exhausted",
+            )
+        })?;
         let data_sync_ns = sync_with_timing(&self.active.file)?;
         self.record_fdatasync(data_sync_ns);
-        let generation = self.active.generation + 1;
         let header = encode_header_slot(SegmentHeader {
             id: self.active.id,
             first_index: self.active.first_index,

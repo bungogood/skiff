@@ -1,3 +1,4 @@
+mod append_ack;
 mod election;
 mod progress;
 mod recovery;
@@ -8,31 +9,43 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::{Effect, Entry, Event, HardState, LogIndex, Message, NodeId, Role, Term};
+use crate::{Effect, Entry, Event, HardState, LogIndex, LogRevision, Message, NodeId, Role, Term};
 use election::PendingHardState;
-use replication::{PeerProgress, PendingAck};
+use replication::{FollowerProgress, PeerProgress, PendingReplacement};
 
 pub use recovery::RecoveryError;
+
+#[derive(Debug)]
+enum RoleState {
+    Follower(Option<FollowerProgress>),
+    Candidate(BTreeSet<NodeId>),
+    Leader(BTreeMap<NodeId, PeerProgress>),
+}
+
+#[derive(Debug)]
+enum PendingWrite {
+    HardState(PendingHardState),
+    ReplaceSuffix(PendingReplacement),
+}
+
+#[derive(Debug)]
+struct LogState {
+    entries: Vec<Entry>,
+    revision: LogRevision,
+    durable_index: LogIndex,
+    commit_index: LogIndex,
+    apply_requested_index: LogIndex,
+    applied_index: LogIndex,
+}
 
 #[derive(Debug)]
 pub struct Node {
     id: NodeId,
     voters: BTreeSet<NodeId>,
     hard_state: HardState,
-    role: Role,
-    leader_id: Option<NodeId>,
-    log: Vec<Entry>,
-    durable_index: LogIndex,
-    commit_index: LogIndex,
-    apply_requested_index: LogIndex,
-    applied_index: LogIndex,
-    candidate_votes: BTreeSet<NodeId>,
-    peer_progress: BTreeMap<NodeId, PeerProgress>,
-    pending_hard_state: Option<PendingHardState>,
-    pending_acks: Vec<PendingAck>,
-    requested_commit: LogIndex,
-    matched_leader: Option<(NodeId, Term)>,
-    matched_index: LogIndex,
+    role: RoleState,
+    log: LogState,
+    pending_write: Option<PendingWrite>,
 }
 
 impl Node {
@@ -53,72 +66,77 @@ impl Node {
 
     #[must_use]
     pub fn role(&self) -> Role {
-        self.role
+        match self.role {
+            RoleState::Follower(_) => Role::Follower,
+            RoleState::Candidate(_) => Role::Candidate,
+            RoleState::Leader(_) => Role::Leader,
+        }
     }
 
     #[must_use]
     pub fn leader_id(&self) -> Option<NodeId> {
-        self.leader_id
+        match &self.role {
+            RoleState::Follower(progress) => progress.as_ref().map(|progress| progress.leader),
+            RoleState::Leader(_) => Some(self.id),
+            RoleState::Candidate(_) => None,
+        }
     }
 
     #[must_use]
     pub fn log(&self) -> &[Entry] {
-        &self.log
+        &self.log.entries
     }
 
     #[must_use]
     pub fn durable_index(&self) -> LogIndex {
-        self.durable_index
+        self.log.durable_index
     }
 
     #[must_use]
     pub fn commit_index(&self) -> LogIndex {
-        self.commit_index
+        self.log.commit_index
     }
 
     #[must_use]
     pub fn apply_requested_index(&self) -> LogIndex {
-        self.apply_requested_index
+        self.log.apply_requested_index
     }
 
     #[must_use]
     pub fn applied_index(&self) -> LogIndex {
-        self.applied_index
+        self.log.applied_index
     }
 
     #[must_use]
     pub fn peer_match_index(&self, peer: NodeId) -> Option<LogIndex> {
-        self.peer_progress
-            .get(&peer)
-            .map(|progress| progress.match_index)
+        let RoleState::Leader(peers) = &self.role else {
+            return None;
+        };
+        peers.get(&peer).map(|progress| progress.match_index)
     }
 
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
-        if self.pending_hard_state.is_some() {
-            match event {
-                Event::HardStatePersisted(state) => return self.hard_state_persisted(state),
-                Event::LogDurable(index) => {
-                    self.record_durable(index);
-                    return Vec::new();
-                }
-                Event::ApplicationCompleted(index) => {
-                    return self.application_completed(index);
-                }
-                Event::Campaign
-                | Event::ElectionTimeout
-                | Event::HeartbeatTimeout
-                | Event::Received { .. }
-                | Event::Propose(_) => return Vec::new(),
+        match (&self.pending_write, event) {
+            (_, Event::ApplicationCompleted(index)) => self.application_completed(index),
+            (Some(PendingWrite::ReplaceSuffix(_)), Event::LogSuffixReplaced(revision)) => {
+                self.log_suffix_replaced(revision)
             }
-        }
-        match event {
-            Event::Campaign | Event::ElectionTimeout => self.start_campaign(),
-            Event::HeartbeatTimeout => self.heartbeat_timeout(),
-            Event::Received { from, message } => self.receive(from, message),
-            Event::HardStatePersisted(state) => self.hard_state_persisted(state),
-            Event::LogDurable(index) => self.log_durable(index),
-            Event::ApplicationCompleted(index) => self.application_completed(index),
-            Event::Propose(command) => self.propose(command),
+            (Some(PendingWrite::HardState(_)), Event::HardStatePersisted(state)) => {
+                self.hard_state_persisted(state)
+            }
+            (Some(PendingWrite::HardState(_)), Event::LogDurable { revision, through }) => {
+                self.record_durable(revision, through);
+                Vec::new()
+            }
+            // A cut changes the meaning of log indexes. An ordinary append
+            // completion cannot be used as evidence of replacement durability.
+            (Some(_), _) | (None, Event::HardStatePersisted(_) | Event::LogSuffixReplaced(_)) => {
+                Vec::new()
+            }
+            (None, Event::Campaign | Event::ElectionTimeout) => self.start_campaign(),
+            (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(),
+            (None, Event::Received { from, message }) => self.receive(from, message),
+            (None, Event::LogDurable { revision, through }) => self.log_durable(revision, through),
         }
     }
 
@@ -147,21 +165,14 @@ impl Node {
         }
     }
 
-    pub(super) fn become_follower(&mut self, leader: Option<NodeId>) {
-        self.role = Role::Follower;
-        self.leader_id = leader;
-        self.candidate_votes.clear();
-        self.peer_progress.clear();
-    }
-
     pub(super) fn last_log_index(&self) -> LogIndex {
-        self.log.last().map_or(0, |entry| entry.index)
+        self.log.entries.last().map_or(0, |entry| entry.index)
     }
 
     pub(super) fn last_durable_position(&self) -> (Term, LogIndex) {
         (
-            self.term_at(self.durable_index).unwrap_or(0),
-            self.durable_index,
+            self.term_at(self.log.durable_index).unwrap_or(0),
+            self.log.durable_index,
         )
     }
 
@@ -176,7 +187,7 @@ impl Node {
         if index == 0 {
             return None;
         }
-        self.log.get(usize::try_from(index - 1).ok()?)
+        self.log.entries.get(usize::try_from(index - 1).ok()?)
     }
 
     pub(super) fn other_voters(&self) -> impl Iterator<Item = NodeId> + '_ {

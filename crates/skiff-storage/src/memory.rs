@@ -74,6 +74,16 @@ impl Storage for MemoryStorage {
         Ok(self.durable_entries.last().map_or(0, |entry| entry.index))
     }
 
+    fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {
+        let keep = super::suffix_start(entry.index, self.durable_entries.len())?;
+        if !self.unstable_entries.is_empty() {
+            return Err(Error::InvalidSuffixReplacement(entry.index));
+        }
+        self.durable_entries.truncate(keep);
+        self.durable_entries.push(entry.clone());
+        Ok(())
+    }
+
     fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
         let Some(offset) = index
             .checked_sub(1)

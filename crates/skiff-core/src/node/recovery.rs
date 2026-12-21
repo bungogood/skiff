@@ -1,12 +1,9 @@
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    vec::Vec,
-};
+use alloc::collections::BTreeSet;
 use core::{error::Error, fmt};
 
-use crate::{HardState, LogIndex, NodeId, RecoveredState, Role, Term};
+use crate::{HardState, LogIndex, LogRevision, NodeId, RecoveredState, Term};
 
-use super::Node;
+use super::{LogState, Node, RoleState};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryError {
@@ -62,20 +59,16 @@ impl Node {
             id,
             voters,
             hard_state: recovered.hard_state,
-            role: Role::Follower,
-            leader_id: None,
-            log: recovered.log,
-            durable_index,
-            commit_index: 0,
-            apply_requested_index: 0,
-            applied_index: 0,
-            candidate_votes: BTreeSet::new(),
-            peer_progress: BTreeMap::new(),
-            pending_hard_state: None,
-            pending_acks: Vec::new(),
-            requested_commit: 0,
-            matched_leader: None,
-            matched_index: 0,
+            role: RoleState::Follower(None),
+            log: LogState {
+                entries: recovered.log,
+                revision: LogRevision::INITIAL,
+                durable_index,
+                commit_index: 0,
+                apply_requested_index: 0,
+                applied_index: 0,
+            },
+            pending_write: None,
         })
     }
 }

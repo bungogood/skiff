@@ -1,5 +1,25 @@
 use bytes::Bytes;
-use skiff_core::{Effect, Event, HardState, Message, Node, Role};
+use skiff_core::{
+    Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError, Role,
+};
+
+fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
+    effects.iter().filter_map(|effect| {
+        let Effect::Send {
+            recipient,
+            message:
+                Message::AppendEntries {
+                    leader_commit,
+                    entry,
+                    ..
+                },
+        } = effect
+        else {
+            return None;
+        };
+        Some((*recipient, *leader_commit, entry.as_ref()))
+    })
+}
 
 fn leader() -> Node {
     let mut node = Node::new(1, [2, 3]).unwrap();
@@ -21,18 +41,22 @@ fn leader() -> Node {
 }
 
 fn propose_durable(node: &mut Node) {
-    assert!(matches!(
-        node.step(Event::Propose(Bytes::from_static(b"command"))).as_slice(),
-        [Effect::PersistLog(entry)] if entry.index == 1
-    ));
-    let effects = node.step(Event::LogDurable(1));
+    let Effect::PersistLog {
+        revision: LogRevision::INITIAL,
+        entry,
+    } = node.propose(Bytes::from_static(b"command")).unwrap()
+    else {
+        panic!("expected the proposal to append to the initial log");
+    };
+    assert_eq!(entry.index, 1);
+    let effects = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 1,
+    });
     assert_eq!(node.commit_index(), 0);
     assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(effect, Effect::Send {
-                message: Message::AppendEntries { entry, .. }, ..
-            } if entry.is_some()))
+        appends(&effects)
+            .filter(|(_, _, entry)| entry.is_some())
             .count(),
         2
     );
@@ -55,28 +79,14 @@ fn leader_commits_after_one_follower_acknowledges_durability() {
     assert_eq!(node.peer_match_index(2), Some(1));
     assert_eq!(node.commit_index(), 1);
     assert_eq!(node.applied_index(), 0);
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect, Effect::Apply(_)))
-    );
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Send {
-            message: Message::AppendEntries {
-                leader_commit: 1,
-                entry,
-                ..
-            },
-            ..
-        } if entry.is_none()
-    )));
+    assert!(effects.contains(&Effect::Apply(node.log().to_vec())));
+    assert!(appends(&effects).any(|(_, commit, entry)| commit == 1 && entry.is_none()));
 }
 
 #[test]
 fn leader_does_not_commit_without_its_own_durability() {
     let mut node = leader();
-    node.step(Event::Propose(Bytes::from_static(b"command")));
+    node.propose(Bytes::from_static(b"command")).unwrap();
     assert!(
         node.step(Event::Received {
             from: 2,
@@ -94,6 +104,49 @@ fn leader_does_not_commit_without_its_own_durability() {
 }
 
 #[test]
+fn higher_term_steps_down_even_when_the_append_is_invalid() {
+    let mut node = leader();
+    let state = HardState {
+        current_term: 2,
+        voted_for: None,
+    };
+    assert_eq!(
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendEntries {
+                term: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entry: Some(skiff_core::Entry {
+                    index: 1,
+                    term: 3,
+                    command: Bytes::from_static(b"invalid term"),
+                }),
+            },
+        }),
+        [Effect::PersistHardState(state)]
+    );
+    let command = Bytes::from_static(b"retry after barrier");
+    assert_eq!(
+        node.propose(command.clone()),
+        Err(ProposalError::Retry(command.clone()))
+    );
+    assert!(node.log().is_empty());
+    node.step(Event::HardStatePersisted(state));
+    assert_eq!(node.role(), Role::Follower);
+    assert_eq!(node.leader_id(), None);
+    assert_eq!(node.peer_match_index(2), None);
+    assert_eq!(
+        node.propose(command.clone()),
+        Err(ProposalError::NotLeader {
+            leader: None,
+            command
+        })
+    );
+}
+
+#[test]
 fn rejected_append_retries_from_the_follower_supplied_index() {
     let mut node = leader();
     propose_durable(&mut node);
@@ -107,17 +160,20 @@ fn rejected_append_retries_from_the_follower_supplied_index() {
             retry_index: 1,
         },
     });
-    assert!(matches!(
-        effects.as_slice(),
-        [Effect::Send {
+    let [
+        Effect::Send {
             recipient: 2,
-            message: Message::AppendEntries {
-                prev_log_index: 0,
-                entry,
-                ..
-            },
-        }] if entry.is_some()
-    ));
+            message:
+                Message::AppendEntries {
+                    prev_log_index: 0,
+                    entry: Some(_),
+                    ..
+                },
+        },
+    ] = effects.as_slice()
+    else {
+        panic!("expected one retry from the start of the log");
+    };
 }
 
 #[test]
@@ -149,15 +205,8 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 
     let effects = node.step(Event::HeartbeatTimeout);
     assert_eq!(
-        effects
-            .iter()
-            .filter(|effect| matches!(
-                effect,
-                Effect::Send {
-                    message: Message::AppendEntries { entry, .. },
-                    ..
-                } if entry.is_some()
-            ))
+        appends(&effects)
+            .filter(|(_, _, entry)| entry.is_some())
             .count(),
         2
     );
@@ -167,16 +216,13 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 fn catch_up_streams_one_entry_per_accepted_response() {
     let mut node = leader();
     for command in [&b"one"[..], &b"two"[..], &b"three"[..]] {
-        node.step(Event::Propose(Bytes::copy_from_slice(command)));
+        node.propose(Bytes::copy_from_slice(command)).unwrap();
     }
-    let initial = node.step(Event::LogDurable(3));
-    assert!(initial.iter().all(|effect| !matches!(
-        effect,
-        Effect::Send {
-            message: Message::AppendEntries { entry, .. },
-            ..
-        } if entry.is_none()
-    )));
+    let initial = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 3,
+    });
+    assert!(appends(&initial).all(|(_, _, entry)| entry.is_some()));
 
     for (matched, next) in [(1, 2), (2, 3)] {
         let effects = node.step(Event::Received {
@@ -188,19 +234,9 @@ fn catch_up_streams_one_entry_per_accepted_response() {
                 retry_index: matched + 1,
             },
         });
-        assert!(effects.iter().any(|effect| matches!(
-            effect,
-            Effect::Send {
-                recipient: 2,
-                message: Message::AppendEntries { entry: Some(entry), .. },
-            } if entry.index == next
-        )));
-        assert!(effects.iter().all(|effect| !matches!(
-            effect,
-            Effect::Send {
-                message: Message::AppendEntries { entry, .. },
-                ..
-            } if entry.is_none()
-        )));
+        assert!(appends(&effects).any(|(peer, _, entry)| {
+            peer == 2 && entry.is_some_and(|entry| entry.index == next)
+        }));
+        assert!(appends(&effects).all(|(_, _, entry)| entry.is_some()));
     }
 }

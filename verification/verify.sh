@@ -7,10 +7,13 @@ export PATH="$PWD/verification/.lake/tools:$PATH"
 : "${AENEAS:=aeneas}"
 
 mkdir -p target
+roots='crate::node::recovery::validate_recovered_entry,crate::node::recovery::validate_recovered_vote'
+roots+=',crate::node::progress::follower_commit_index'
+roots+=',crate::node::append_ack::append_ack'
 "$CHARON" cargo --preset=aeneas \
-    --start-from 'crate::node::recovery::validate_recovered_entry,crate::node::recovery::validate_recovered_vote' \
+    --start-from "$roots" \
     --dest-file "$PWD/target/generated.llbc" -- --locked -p skiff-core --lib
 "$AENEAS" -backend lean -abort-on-error -no-progress-bar \
     -namespace Skiff -dest verification target/generated.llbc
 cd verification
-lake build Recovery
+lake build

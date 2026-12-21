@@ -108,6 +108,15 @@ impl Storage for FileStorage {
         Ok(durable_index)
     }
 
+    fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {
+        let keep = crate::suffix_start(entry.index, self.durable_len)?;
+        self.wal.replace_suffix(&self.entries[..keep], entry)?;
+        self.entries.truncate(keep);
+        self.entries.push(entry.clone());
+        self.durable_len = self.entries.len();
+        Ok(())
+    }
+
     fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
         let Some(offset) = index
             .checked_sub(1)

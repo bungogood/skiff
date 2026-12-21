@@ -81,9 +81,7 @@ fn decode_header_slot(bytes: &[u8]) -> Option<SegmentHeader> {
     })
 }
 
-pub(crate) fn encode_record(entry: &Entry) -> Result<Vec<u8>, Error> {
-    let command_bytes = u32::try_from(entry.command.len())
-        .map_err(|_| Error::RecordTooLarge { index: entry.index })?;
+pub(super) fn record_len(entry: &Entry) -> Result<u32, Error> {
     let unaligned = RECORD_HEADER_BYTES
         .checked_add(entry.command.len())
         .and_then(|bytes| bytes.checked_add(RECORD_TRAILER_BYTES))
@@ -92,9 +90,14 @@ pub(crate) fn encode_record(entry: &Entry) -> Result<Vec<u8>, Error> {
         .checked_add(7)
         .map(|bytes| bytes & !7)
         .ok_or(Error::RecordTooLarge { index: entry.index })?;
-    let total_u32 =
-        u32::try_from(total).map_err(|_| Error::RecordTooLarge { index: entry.index })?;
-    let mut bytes = vec![0_u8; total];
+    u32::try_from(total).map_err(|_| Error::RecordTooLarge { index: entry.index })
+}
+
+pub(crate) fn encode_record(entry: &Entry) -> Result<Vec<u8>, Error> {
+    let command_bytes = u32::try_from(entry.command.len())
+        .map_err(|_| Error::RecordTooLarge { index: entry.index })?;
+    let total_u32 = record_len(entry)?;
+    let mut bytes = vec![0_u8; total_u32 as usize];
     bytes[0..4].copy_from_slice(RECORD_MAGIC);
     bytes[4..8].copy_from_slice(&total_u32.to_be_bytes());
     bytes[8..16].copy_from_slice(&entry.index.to_be_bytes());

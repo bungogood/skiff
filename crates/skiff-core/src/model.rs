@@ -5,6 +5,19 @@ pub type NodeId = u32;
 pub type Term = u64;
 pub type LogIndex = u64;
 
+/// Identifies a log history within one running node. Recovery starts a new
+/// instance; completions from the previous instance must not be delivered.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LogRevision(u64);
+
+impl LogRevision {
+    pub const INITIAL: Self = Self(0);
+
+    pub(crate) fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct HardState {
     pub current_term: Term,
@@ -68,18 +81,46 @@ pub enum Event {
     Campaign,
     ElectionTimeout,
     HeartbeatTimeout,
-    Received { from: NodeId, message: Message },
+    Received {
+        from: NodeId,
+        message: Message,
+    },
     HardStatePersisted(HardState),
-    LogDurable(LogIndex),
+    LogDurable {
+        revision: LogRevision,
+        through: LogIndex,
+    },
+    /// Storage has discarded the old suffix and made this replacement durable.
+    LogSuffixReplaced(LogRevision),
     ApplicationCompleted(LogIndex),
-    Propose(Bytes),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProposalError {
+    NotLeader {
+        leader: Option<NodeId>,
+        command: Bytes,
+    },
+    Retry(Bytes),
+    LogFull,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     PersistHardState(HardState),
-    PersistLog(Entry),
-    Send { recipient: NodeId, message: Message },
+    PersistLog {
+        revision: LogRevision,
+        entry: Entry,
+    },
+    /// Replace at this entry's index, after previous appends have completed.
+    ReplaceLogSuffix {
+        revision: LogRevision,
+        entry: Entry,
+    },
+    Send {
+        recipient: NodeId,
+        message: Message,
+    },
     ResetTimer(Timer),
     Apply(Vec<Entry>),
 }

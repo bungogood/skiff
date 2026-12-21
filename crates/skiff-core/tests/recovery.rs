@@ -85,7 +85,7 @@ fn rejects_invalid_voters_hard_state_and_log() {
             actual: 3,
         }
     );
-    assert!(matches!(
+    assert_eq!(
         Node::recover(
             1,
             [2, 3],
@@ -96,7 +96,12 @@ fn rejects_invalid_voters_hard_state_and_log() {
                 },
                 log: vec![entry(1, 3)],
             },
-        ),
-        Err(RecoveryError::EntryTermAfterHardState { .. })
-    ));
+        )
+        .unwrap_err(),
+        RecoveryError::EntryTermAfterHardState {
+            index: 1,
+            entry_term: 3,
+            current_term: 2
+        }
+    );
 }
