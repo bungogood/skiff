@@ -48,7 +48,11 @@ impl Node {
         if term < self.hard_state.current_term {
             return vec![self.vote_reply(candidate, false)];
         }
-        let up_to_date = (last_log_term, last_log_index) >= self.last_durable_position();
+        // An ordered writer can make accepted entries durable before it
+        // persists this vote. Include those entries in the freshness check.
+        let local_index = self.last_log_index();
+        let local_term = self.term_at(local_index).unwrap_or(0);
+        let up_to_date = (last_log_term, last_log_index) >= (local_term, local_index);
         if term > self.hard_state.current_term {
             return self.persist_hard_state(
                 HardState {

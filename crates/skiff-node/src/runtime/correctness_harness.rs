@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::ops::Range;
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role, Term};
@@ -10,7 +11,7 @@ use skiff_storage::{MemoryStorage, Storage};
 use skiff_transport::protocol;
 use skiff_transport::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 
-use super::{Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile};
+use super::{Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer};
 use crate::telemetry::Telemetry;
 
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
@@ -516,6 +517,7 @@ struct FailingStorage {
     inner: MemoryStorage,
     fail_hard_state: bool,
     fail_sync: bool,
+    first_sync: Option<(Sender<()>, Receiver<()>)>,
 }
 
 impl Storage for FailingStorage {
@@ -541,6 +543,10 @@ impl Storage for FailingStorage {
     }
 
     fn sync_log(&mut self) -> Result<LogIndex, Self::Error> {
+        if let Some((started, release)) = self.first_sync.take() {
+            started.send(()).unwrap();
+            release.recv().unwrap();
+        }
         if self.fail_sync {
             return Err(InjectedStorageError::Injected("log synchronization"));
         }
@@ -578,6 +584,7 @@ fn failing_runtime(
         inner: MemoryStorage::default(),
         fail_hard_state,
         fail_sync: false,
+        first_sync: None,
     };
     let node = Node::recover(1, [2, 3], storage.recovered_state()).unwrap();
     Runtime::new(
@@ -637,6 +644,96 @@ fn log_sync_failure_prevents_dependent_append_messages() {
     assert!(network.pending().is_empty());
     assert_eq!(runtime.node.durable_index(), 0);
     assert_eq!(runtime.node.log().len(), 1);
+}
+
+#[test]
+fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
+    use super::persistence::MAX_IN_FLIGHT;
+
+    for fail_sync in [false, true] {
+        let network = SimulatedNetwork::default();
+        let inline = failing_runtime(&network, false);
+        let (sync_started, started) = mpsc::channel();
+        let (release, sync_release) = mpsc::channel();
+        let storage = FailingStorage {
+            fail_sync,
+            first_sync: Some((sync_started, sync_release)),
+            ..inline.storage
+        };
+        let mut runtime = Runtime::new(
+            inline.node,
+            inline.transport,
+            Writer::spawn(storage).unwrap(),
+            inline.peers,
+            runtime_config(),
+            Telemetry::default(),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(5);
+        runtime.deliver(Event::Campaign).unwrap();
+        assert!(runtime.poll_storage(timeout).unwrap());
+        runtime
+            .deliver(Event::Received {
+                from: 2,
+                message: Message::VoteResponse {
+                    term: 1,
+                    granted: true,
+                },
+            })
+            .unwrap();
+        for datagram in network.pending() {
+            network.drop_datagram(datagram.id).unwrap();
+        }
+
+        let command = Bytes::from_static(b"pending");
+        assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
+        started.recv_timeout(timeout).unwrap();
+        for _ in 1..MAX_IN_FLIGHT {
+            assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
+        }
+        assert_eq!(
+            runtime.submit_proposal(command.clone()).unwrap(),
+            Some(command)
+        );
+        assert_eq!(runtime.node.log().len(), MAX_IN_FLIGHT);
+        assert_eq!(runtime.node.durable_index(), 0);
+
+        runtime.heartbeat_deadline = Instant::now();
+        let error = runtime
+            .run(Some(Duration::from_millis(10)), vec![])
+            .unwrap_err();
+        assert!(error.to_string().contains("pending storage write(s)"));
+        let heartbeats = network.pending();
+        assert!(!heartbeats.is_empty());
+        for datagram in heartbeats {
+            let Message::AppendEntries {
+                entry: None,
+                prev_log_index: 0,
+                ..
+            } = protocol::decode(datagram.bytes).unwrap()
+            else {
+                panic!("an unsynced entry escaped the writer");
+            };
+            network.drop_datagram(datagram.id).unwrap();
+        }
+
+        release.send(()).unwrap();
+        if fail_sync {
+            let error = runtime.poll_storage(timeout).unwrap_err();
+            assert!(
+                std::error::Error::source(&error)
+                    .unwrap()
+                    .is::<InjectedStorageError>()
+            );
+            assert_eq!(runtime.node.durable_index(), 0);
+            assert!(network.pending().is_empty());
+        } else {
+            assert!(runtime.poll_storage(timeout).unwrap());
+            assert_eq!(runtime.node.durable_index(), 1);
+            assert!(runtime.poll_storage(timeout).unwrap());
+            assert_eq!(runtime.node.durable_index(), MAX_IN_FLIGHT as u64);
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]

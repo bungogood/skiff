@@ -122,7 +122,7 @@ fn granted_vote_is_not_sent_before_hard_state_is_persisted() {
 }
 
 #[test]
-fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
+fn higher_term_vote_checks_appends_queued_ahead_of_the_vote() {
     let mut node = node(1);
     let entry = Entry {
         index: 1,
@@ -144,10 +144,7 @@ fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
         },
     });
     node.step(Event::HardStatePersisted(term_one));
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 1,
-    });
+    assert_eq!(node.durable_index(), 0);
 
     let term_two = HardState {
         current_term: 2,
@@ -164,6 +161,14 @@ fn denied_higher_term_vote_resets_the_election_timer_after_persistence() {
         }),
         vec![Effect::PersistHardState(term_two)]
     );
+    assert!(
+        node.step(Event::LogDurable {
+            revision: LogRevision::INITIAL,
+            through: 1,
+        })
+        .is_empty()
+    );
+    assert_eq!(node.durable_index(), 1);
     assert_eq!(
         node.step(Event::HardStatePersisted(term_two)),
         vec![

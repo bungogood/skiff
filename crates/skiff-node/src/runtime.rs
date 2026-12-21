@@ -1,18 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Timer,
 };
-use skiff_storage::Storage;
 use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
-use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame};
+use skiff_transport::{
+    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
+};
 
 use crate::telemetry::Telemetry;
+
+mod persistence;
+pub(crate) use persistence::Writer;
+use persistence::{Persistence, Write};
 
 const RECEIVE_BATCH: usize = 64;
 const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
@@ -45,6 +49,10 @@ impl TransportProfile {
 pub(crate) enum RuntimeError {
     Runtime(String),
     Application(String),
+    Storage {
+        operation: &'static str,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 impl RuntimeError {
@@ -55,6 +63,16 @@ impl RuntimeError {
     fn application(error: impl fmt::Display) -> Self {
         Self::Application(error.to_string())
     }
+
+    fn storage(
+        operation: &'static str,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Storage {
+            operation,
+            source: Box::new(source),
+        }
+    }
 }
 
 impl fmt::Display for RuntimeError {
@@ -62,11 +80,21 @@ impl fmt::Display for RuntimeError {
         match self {
             Self::Runtime(message) => formatter.write_str(message),
             Self::Application(message) => write!(formatter, "application failed: {message}"),
+            Self::Storage { operation, source } => {
+                write!(formatter, "{operation} failed: {source}")
+            }
         }
     }
 }
 
-impl std::error::Error for RuntimeError {}
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) trait Application {
     type Error: fmt::Display;
@@ -117,14 +145,18 @@ struct Outbound {
     logical_deliveries: usize,
 }
 
-pub(crate) struct Runtime<T: DatagramTransport, S: Storage, A: Application = ContiguousApplication>
-{
+pub(crate) struct Runtime<
+    T: DatagramTransport,
+    S: Persistence,
+    A: Application = ContiguousApplication,
+> {
     node: Node,
     transport: T,
     storage: S,
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
+    inbound: VecDeque<ReceivedDatagram>,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -138,7 +170,7 @@ pub(crate) struct Runtime<T: DatagramTransport, S: Storage, A: Application = Con
     telemetry: Telemetry,
 }
 
-impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
+impl<T: DatagramTransport, S: Persistence> Runtime<T, S> {
     pub(crate) fn new(
         node: Node,
         transport: T,
@@ -159,7 +191,7 @@ impl<T: DatagramTransport, S: Storage> Runtime<T, S> {
     }
 }
 
-impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
+impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     pub(crate) fn with_application(
         node: Node,
         transport: T,
@@ -203,6 +235,7 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
             peers,
             sources,
             application,
+            inbound: VecDeque::new(),
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -249,7 +282,16 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
             .transpose()?;
         let mut proposals = VecDeque::from(proposals);
         loop {
+            while self.poll_storage(Duration::ZERO)? {}
             if end.is_some_and(|deadline| Instant::now() >= deadline) {
+                let writes = self.storage.pending();
+                if writes != 0 {
+                    return Err(RuntimeError::new(format!(
+                        "timed shutdown with {writes} pending storage write(s), {} pending proposal(s) and {} outbound datagram(s)",
+                        proposals.len(),
+                        self.outbound.len()
+                    )));
+                }
                 if proposals.is_empty() && self.outbound.is_empty() {
                     return Ok(());
                 }
@@ -274,10 +316,13 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                         break;
                     }
                 }
-            } else if now >= self.election_deadline {
+            } else if now >= self.election_deadline && self.storage.ready() {
                 self.deliver(Event::ElectionTimeout)?;
             }
-            thread::sleep(IDLE_SLEEP);
+            let wait = end.map_or(IDLE_SLEEP, |deadline| {
+                IDLE_SLEEP.min(deadline.saturating_duration_since(Instant::now()))
+            });
+            self.poll_storage(wait)?;
         }
     }
 
@@ -290,15 +335,19 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
     }
 
     fn receive(&mut self) -> Result<(), RuntimeError> {
-        let received = match self
-            .transport
-            .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
+        if self.storage.ready() && self.inbound.is_empty() {
+            self.inbound = match self
+                .transport
+                .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
+            {
+                Ok(received) => received.into(),
+                Err(TransportError::WouldBlock) => return Ok(()),
+                Err(error) => return Err(RuntimeError::new(format!("receive failed: {error}"))),
+            };
+        }
+        while self.storage.ready()
+            && let Some(datagram) = self.inbound.pop_front()
         {
-            Ok(received) => received,
-            Err(TransportError::WouldBlock) => return Ok(()),
-            Err(error) => return Err(RuntimeError::new(format!("receive failed: {error}"))),
-        };
-        for datagram in received {
             if datagram.truncated {
                 self.telemetry.malformed_datagram();
                 continue;
@@ -324,6 +373,9 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
     }
 
     fn submit_proposal(&mut self, command: Bytes) -> Result<Option<Bytes>, RuntimeError> {
+        if !self.storage.ready() {
+            return Ok(Some(command));
+        }
         match self.node.propose(command) {
             Ok(effect) => {
                 self.telemetry.proposal();
@@ -338,43 +390,22 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
         }
     }
 
+    fn poll_storage(&mut self, timeout: Duration) -> Result<bool, RuntimeError> {
+        let Some(completion) = self.storage.poll(timeout)? else {
+            return Ok(false);
+        };
+        let event = completion.report(&self.telemetry);
+        self.deliver(event)?;
+        Ok(true)
+    }
+
     fn execute_effects(&mut self, mut effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
         while let Some(effect) = effects.pop_front() {
-            match effect {
-                Effect::PersistHardState(state) => {
-                    let started = Instant::now();
-                    self.storage.persist_hard_state(state).map_err(|error| {
-                        RuntimeError::new(format!("hard-state persistence failed: {error}"))
-                    })?;
-                    self.telemetry.hard_state_persisted(started.elapsed());
-                    effects.extend(self.node.step(Event::HardStatePersisted(state)));
-                    self.observe_node_state();
-                }
-                Effect::PersistLog { revision, entry } => {
-                    let started = Instant::now();
-                    self.storage
-                        .append_log(std::slice::from_ref(&entry))
-                        .map_err(|error| {
-                            RuntimeError::new(format!("log append failed: {error}"))
-                        })?;
-                    let durable = self.storage.sync_log().map_err(|error| {
-                        RuntimeError::new(format!("log synchronization failed: {error}"))
-                    })?;
-                    self.telemetry.log_persisted(started.elapsed(), durable);
-                    effects.extend(self.node.step(Event::LogDurable {
-                        revision,
-                        through: durable,
-                    }));
-                    self.observe_node_state();
-                }
+            let write = match effect {
+                Effect::PersistHardState(state) => Write::HardState(state),
+                Effect::PersistLog { revision, entry } => Write::Append(revision, entry),
                 Effect::ReplaceLogSuffix { revision, entry } => {
-                    let started = Instant::now();
-                    self.storage.replace_log_suffix(&entry).map_err(|error| {
-                        RuntimeError::new(format!("log suffix replacement failed: {error}"))
-                    })?;
-                    self.telemetry.log_persisted(started.elapsed(), entry.index);
-                    effects.extend(self.node.step(Event::LogSuffixReplaced(revision)));
-                    self.observe_node_state();
+                    Write::ReplaceSuffix(revision, entry)
                 }
                 Effect::Send { recipient, message } => {
                     if let Message::AppendEntries { .. } = message {
@@ -392,12 +423,15 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                     } else {
                         self.route_unicast(std::slice::from_ref(&recipient), &message, false)?;
                     }
+                    continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
                     self.reset_election_timer(Instant::now());
+                    continue;
                 }
                 Effect::ResetTimer(Timer::Heartbeat) => {
                     self.heartbeat_deadline = Instant::now() + self.heartbeat_interval;
+                    continue;
                 }
                 Effect::Apply(entries) => {
                     let completed = self
@@ -406,7 +440,12 @@ impl<T: DatagramTransport, S: Storage, A: Application> Runtime<T, S, A> {
                         .map_err(RuntimeError::application)?;
                     effects.extend(self.node.step(Event::ApplicationCompleted(completed)));
                     self.observe_node_state();
+                    continue;
                 }
+            };
+            if let Some(completion) = self.storage.submit(write)? {
+                effects.extend(self.node.step(completion.report(&self.telemetry)));
+                self.observe_node_state();
             }
         }
         self.flush_outbound()

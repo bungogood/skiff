@@ -9,7 +9,7 @@ in one place, and the executable only delivers events and executes effects.
 skiff-core       deterministic Node, messages, events, and effects
 skiff-storage    memory and file-backed durable state
 skiff-transport  bounded wire codec, UDP, and deterministic simulation
-skiff-node       CLI, synchronous runtime driver, and OTLP telemetry
+skiff-node       CLI, UDP runtime, ordered storage worker, and OTLP telemetry
 ```
 
 The dependency direction is one way:
@@ -105,14 +105,22 @@ traffic. TCP remains a separate future profile and is not composed with UDP.
 ## Runtime
 
 `skiff-node` selects exactly one UDP profile per run. It recovers `Node` from
-`Storage`, receives and
-authenticates datagrams, executes persistence/send/timer/application effects,
-and feeds completions back into core. Persistence is currently synchronous.
-Append effects and completions carry a log revision. Ordinary appends share
-the current revision, so an ordered writer can batch consecutive appends and
-report one cumulative durable index. A suffix replacement uses a new
-revision: prior writes must complete before the cut, and core waits for the
-matching replacement completion before adopting that revision or ACKing.
+`Storage`, checks datagram sources against configured peer addresses,
+executes persistence/send/timer/application effects,
+and feeds completions back into core. A single writer thread owns `FileStorage`
+and allows at most 64 outstanding writes, including work in progress and
+completions the runtime has yet to consume. It batches already queued,
+consecutive appends for the same revision without a batching delay. Each
+batch reports one cumulative durable index, and a storage failure stops the
+node before it sends dependent replies. The synchronous driver remains
+available to the deterministic test harness.
+
+Hard-state writes and suffix replacement are ordered barriers. The runtime
+retains local proposals and the remainder of its receive batch when it hits
+a barrier or the outstanding-write limit. Leader heartbeats can continue
+during ordinary appends and advertise only durable entries. A suffix
+replacement uses a new revision: prior writes finish before the cut, and
+core waits for the matching completion before adopting the revision or ACKing.
 Recovery starts a new node instance; the runtime must not deliver completions
 from the previous instance. Network pipelining is a separate change: bound
 the in-flight entries and bytes per peer, and keep sent indexes distinct from

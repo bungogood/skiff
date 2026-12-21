@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use config::{NodeConfig, Transport};
-use runtime::{Runtime, RuntimeConfig, TransportProfile};
+use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer};
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, Storage};
 use skiff_transport::UdpTransport;
@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = Runtime::new(
         node,
         transport,
-        storage,
+        Writer::spawn(storage)?,
         peers,
         RuntimeConfig {
             election_timeout: (election_min, election_max),

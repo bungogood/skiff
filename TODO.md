@@ -4,20 +4,19 @@ Keep one deterministic, `no_std` consensus core. The runtime owns storage,
 transport, timers, and application execution. Compare performance changes
 under the same quorum and durability rules.
 
-## Next: asynchronous storage
+## Storage and replication
 
 - [x] Tag log writes and completions with their revision so stale completions
   cannot certify different entries at the same index. Report local proposal
   admission explicitly so the runtime can retain commands during barriers.
-- [ ] Run a single writer on a bounded queue. Keep local proposals queued when
+- [x] Run a single writer on a bounded queue. Keep local proposals queued when
   the writer is full or core is waiting on a barrier. Carry typed storage
   failures through the worker and stop before sending dependent replies.
-- [ ] Batch consecutive appends by entry count, bytes, or maximum delay. Report
-  one cumulative durable index per sync. Coalesce ready follower ACKs within
-  one leader and term, without acknowledging beyond the matched durable prefix.
-- [ ] Test delayed completions, queue saturation, failed syncs, leader changes,
-  and replacement after prior appends drain. Keep synchronous storage as the
-  comparison baseline.
+- [x] Batch consecutive queued appends and report one cumulative durable index
+  per sync. Test delayed completions, queue saturation, and failed syncs.
+- [ ] Coalesce ready follower ACKs within one leader and term without
+  acknowledging beyond the matched durable prefix. Test writer ordering across
+  leader changes and replacement during catch-up.
 - [ ] Pipeline replication with a bounded per-peer window. Track sent
   positions separately from confirmed matches, and test that loss and reordering
   cannot either strand a follower or turn a retry into durability evidence.
