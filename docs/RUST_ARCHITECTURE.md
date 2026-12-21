@@ -143,7 +143,7 @@ cargo run -p skiff-node -- \
 ```
 
 For the Turing Pi 2 private VLAN, see the
-[BMC firmware patch and setup notes](TURING_PI_FIRMWARE.md).
+[BMC firmware patch and setup notes](../firmware/turing-pi-2/README.md).
 
 Commands currently have no application semantics. The runtime uses an explicit
 contiguous application boundary so completion is honest, but a real state
@@ -176,24 +176,42 @@ interpreter, codec, `SimulatedTransport`, and `MemoryStorage`. It does not use
 wall-clock timers or sleeps. Tests explicitly choose when each datagram is
 delivered, dropped, duplicated, reordered, or withheld by a partition.
 
-After each scheduling decision the harness checks:
+At receive and scenario checkpoints, including after restart, the harness checks:
 
 - `applied <= apply_requested <= commit <= durable <= log tail` on every node;
 - runtime application progress equals core application progress;
-- storage's durable tail equals the core durable index;
-- at most one leader exists in a term;
-- committed log prefixes agree across all nodes.
+- storage's recovered log equals the core's durable prefix;
+- only one leader ID is ever observed per term, including across restarts;
+- any committed prefix agrees with every previously observed commit.
 
 Current scenarios cover clean election and commit, lost-append retransmission,
 duplicate and reordered datagrams, minority partition and healing, crash/restart,
-and hard-state or log-sync failure before dependent network sends.
+hard-state or log-sync failure before dependent network sends, and application
+failure. A restart scenario also checks that replicating a prior-term entry to
+a quorum cannot by itself commit it; a current-term entry commits both.
 
-Run the complete deterministic gate with:
+Run the local checks with:
 
 ```sh
+cargo fmt --all -- --check
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
+
+The next verification work should exercise these Raft properties:
+
+| Property | What to check |
+| --- | --- |
+| Election safety | With split votes, delayed responses, and crashes around vote persistence, each term elects at most one leader and each voter casts at most one durable vote. |
+| Log matching and leader completeness | Logs agreeing at an index and term agree through that index. Every newly elected leader contains all earlier committed entries. Isolate an old leader after it durably writes an uncommitted entry; let a new leader commit a conflicting entry, heal, and require the old leader to converge without touching the committed prefix. This case needs durable suffix replacement. |
+| Commit and apply | A leader advances commit only through a durable quorum and an entry in its current term. A minority cannot commit, and no two nodes apply different commands at the same index. Check recovery and replay at the state-machine boundary once the application has durable state. |
+| Progress after faults | Once a majority can communicate and storage succeeds, the cluster elects a leader, commits new work, and catches up lagging nodes. Exercise this with reproducible event schedules, including lost replies and both three- and four-voter configurations. With four voters, two cannot commit. |
+| Crash consistency | With file storage, interrupt writes around WAL publication, term/vote persistence, and future suffix replacement. Reopen the files and compare the recovered state to the expected durable prefix before testing the next vote or acknowledgment. |
+
+Use deterministic scenarios to exercise the production event and effect path,
+then use the real sockets and disks to test assumptions the simulator cannot
+check. The [Turing Pi smoke test](../firmware/turing-pi-2/README.md#verify-on-the-board) checks
+network delivery and isolation separately from the consensus properties.
 
 Check the core on a target with no `std`, and build the runtime for Turing Pi RK1
 Linux (the second command requires an AArch64 GNU linker when cross-compiling):

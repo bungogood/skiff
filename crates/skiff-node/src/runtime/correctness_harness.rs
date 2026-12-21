@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use bytes::Bytes;
-use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role};
+use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role, Term};
 use skiff_storage::{MemoryStorage, Storage};
 use skiff_transport::protocol;
 use skiff_transport::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
@@ -27,6 +27,8 @@ struct Harness {
     network: SimulatedNetwork,
     addresses: BTreeMap<NodeId, SocketAddr>,
     nodes: BTreeMap<NodeId, Runtime<SimulatedTransport, MemoryStorage>>,
+    leaders_by_term: BTreeMap<Term, NodeId>,
+    committed_log: Vec<Entry>,
 }
 
 impl Harness {
@@ -64,6 +66,8 @@ impl Harness {
             network,
             addresses,
             nodes,
+            leaders_by_term: BTreeMap::new(),
+            committed_log: Vec::new(),
         }
     }
 
@@ -86,7 +90,9 @@ impl Harness {
     }
 
     fn poll(&mut self, id: NodeId) -> Result<(), RuntimeError> {
-        self.nodes.get_mut(&id).unwrap().receive()
+        self.nodes.get_mut(&id).unwrap().receive()?;
+        self.assert_invariants();
+        Ok(())
     }
 
     fn pending(&self) -> Vec<PendingFrame> {
@@ -142,7 +148,6 @@ impl Harness {
             for id in NODE_IDS {
                 self.poll(id)?;
             }
-            self.assert_invariants();
         }
         panic!("network did not drain after 100 deterministic rounds");
     }
@@ -158,7 +163,6 @@ impl Harness {
             } else {
                 self.deliver(&frame)?;
             }
-            self.assert_invariants();
         }
         panic!("partitioned network did not settle after 100 deterministic decisions");
     }
@@ -199,10 +203,10 @@ impl Harness {
         )
         .unwrap();
         self.nodes.insert(id, runtime);
+        self.assert_invariants();
     }
 
-    fn assert_invariants(&self) {
-        let mut leaders = BTreeMap::<u64, NodeId>::new();
+    fn assert_invariants(&mut self) {
         for (&id, runtime) in &self.nodes {
             let node = &runtime.node;
             let applied = node.applied_index();
@@ -218,37 +222,29 @@ impl Harness {
                 "node {id}: applied={applied} apply_requested={apply_requested} commit={commit} durable={durable} tail={tail}"
             );
             assert_eq!(runtime.application.applied_index(), applied);
+            let durable_len = usize::try_from(durable).expect("durable index fits in the log");
             assert_eq!(
-                runtime
-                    .storage
-                    .recovered_state()
-                    .log
-                    .last()
-                    .map_or(0, |entry| entry.index),
-                durable
+                runtime.storage.recovered_state().log,
+                node.log()[..durable_len]
             );
             if node.role() == Role::Leader {
-                assert!(
-                    leaders.insert(node.hard_state().current_term, id).is_none(),
-                    "multiple leaders in term {}",
-                    node.hard_state().current_term
-                );
-            }
-        }
-
-        for left in NODE_IDS {
-            for right in NODE_IDS.into_iter().filter(|right| *right > left) {
-                let left_node = &self.nodes[&left].node;
-                let right_node = &self.nodes[&right].node;
-                let agreed =
-                    usize::try_from(left_node.commit_index().min(right_node.commit_index()))
-                        .expect("committed index fits in the in-memory log");
+                let term = node.hard_state().current_term;
                 assert_eq!(
-                    &left_node.log()[..agreed],
-                    &right_node.log()[..agreed],
-                    "committed prefixes differ for nodes {left} and {right}"
+                    *self.leaders_by_term.entry(term).or_insert(id),
+                    id,
+                    "multiple leaders elected in term {term}"
                 );
             }
+
+            let committed_len = usize::try_from(commit).expect("committed index fits in the log");
+            let agreed_len = committed_len.min(self.committed_log.len());
+            assert_eq!(
+                node.log()[..agreed_len],
+                self.committed_log[..agreed_len],
+                "node {id} disagrees with an earlier commit"
+            );
+            self.committed_log
+                .extend_from_slice(&node.log()[agreed_len..committed_len]);
         }
     }
 
@@ -327,6 +323,33 @@ fn clean_election_and_proposal_commit_and_apply() {
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.commit_index(), 1);
         assert_eq!(runtime.node.applied_index(), 1);
+    }
+}
+
+#[test]
+fn restarted_leader_commits_a_prior_term_entry_only_after_a_current_term_entry() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+
+    harness.propose(1, b"prior term").unwrap();
+    harness.drain_partitioned(1).unwrap();
+    assert_eq!(harness.nodes[&1].node.durable_index(), 1);
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
+
+    harness.restart(1);
+    harness.elect_one().unwrap();
+    assert_eq!(harness.nodes[&1].node.hard_state().current_term, 2);
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.durable_index(), 1);
+        assert_eq!(runtime.node.commit_index(), 0);
+        assert_eq!(runtime.node.applied_index(), 0);
+    }
+
+    harness.propose(1, b"current term").unwrap();
+    harness.drain().unwrap();
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.commit_index(), 2);
+        assert_eq!(runtime.node.applied_index(), 2);
     }
 }
 
