@@ -244,7 +244,6 @@ write limit). Defaults:
 ```toml
 [performance]
 replicate_before_sync = false
-append_receipts = true
 replication_window = 8
 wal_queue_entries = 64
 wal_group_entries = 64
@@ -264,8 +263,6 @@ udp_socket_buffer_bytes = 4194304
 
 Set `replicate_before_sync = true` to test overlapping network replication with
 the leader's local sync, using the same window, WAL groups, and commit contract.
-Set `append_receipts = false` on all voters to benchmark without volatile
-receive watermarks. The setting only controls whether a follower sends receipts.
 
 `wal_group_delay_us` bounds how long the writer waits for another entry after
 starting a group, up to 10 ms. The optional socket buffer setting requests
@@ -316,8 +313,9 @@ responses fell from **171,289 to 120,803**, with **6,714** receipts sent.
 Median committed goodput rose from **0.571 to 0.624 Gbps**; admission-to-apply
 p99 fell from **2,646 to 2,240 ms**. All nodes applied the full log in all
 runs. These are saturated loopback bursts; all three enabled runs sent fewer
-extra data packets and had a lower p99 than all three disabled runs. Receipts
-are enabled by default.
+extra data packets and had a lower p99 than all three disabled runs. These
+comparisons used a temporary switch; receipts are part of wire v3 with no
+configuration option. Remove `append_receipts` from older TOML configurations.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

@@ -68,7 +68,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             heartbeat_interval: config.heartbeat_interval(),
             transport_profile: profile,
             replicate_before_sync: config.performance.replicate_before_sync,
-            append_receipts: config.performance.append_receipts,
         },
         telemetry.clone(),
     )?;

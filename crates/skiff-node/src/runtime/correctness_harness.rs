@@ -278,7 +278,6 @@ fn runtime_config() -> RuntimeConfig {
         heartbeat_interval: Duration::from_millis(25),
         transport_profile: TransportProfile::UdpUnicast,
         replicate_before_sync: false,
-        append_receipts: false,
     }
 }
 
@@ -705,10 +704,7 @@ fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
         )
         .unwrap(),
         inline.peers,
-        RuntimeConfig {
-            append_receipts: true,
-            ..runtime_config()
-        },
+        runtime_config(),
         Telemetry::default(),
     )
     .unwrap();

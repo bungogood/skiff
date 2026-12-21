@@ -11,10 +11,10 @@ under the same quorum and durability rules.
 - [x] Send cumulative volatile receipts and use them to skip a received
   prefix for one retry tick. Check the Rust watermark and retry calculations
   in Lean and keep durable ACKs as the only evidence of follower durability.
-- [x] Probe a fully received window for lost durable ACKs and enable receipts
-  by default after comparing replication traffic and latency on loopback.
-- [ ] Compare receipts on and off on the RK1s under sustained load and with a
-  slow follower.
+- [x] Probe a fully received window for lost durable ACKs and make receipts
+  part of wire v3 after comparing replication traffic and latency on loopback.
+- [ ] Measure receipt traffic and repair on the RK1s under sustained load and
+  with a slow follower.
 - [ ] Replace whole-window retries with paced gap repair. Distinguish a missing
   entry from a follower that has retained it and is still syncing. Carry
   explicit receiver incarnation if hints need to survive beyond one retry
