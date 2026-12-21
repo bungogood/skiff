@@ -28,7 +28,20 @@ theorem follower_commit_index_safe (previous requested durable matched : U64)
   obtain ⟨next, h_run, h_value⟩ := follower_commit_index_spec previous requested durable matched
   exact ⟨next, h_run, by omega⟩
 
+-- The input `quorum` is the order statistic computed by the Rust caller.
+-- It may be ahead of the local writer, even for a majority of remote voters.
+theorem leader_commit_candidate_safe (localDurable quorum : U64) :
+    ∃ candidate,
+      Skiff.node.progress.leader_commit_candidate localDurable quorum = .ok candidate ∧
+      candidate.val ≤ localDurable.val ∧ candidate.val ≤ quorum.val := by
+  let candidate := core.cmp.impls.OrdU64.min localDurable quorum
+  refine ⟨candidate, ?_, ?_, ?_⟩
+  · simp [Skiff.node.progress.leader_commit_candidate, candidate]
+  · simp [candidate]
+  · simp [candidate]
+
 assert_no_sorry follower_commit_index_spec
 assert_no_sorry follower_commit_index_safe
+assert_no_sorry leader_commit_candidate_safe
 
 end Skiff.Progress

@@ -9,6 +9,7 @@ export PATH="$PWD/verification/.lake/tools:$PATH"
 mkdir -p target
 roots='crate::node::recovery::validate_recovered_entry,crate::node::recovery::validate_recovered_vote'
 roots+=',crate::node::progress::follower_commit_index'
+roots+=',crate::node::progress::leader_commit_candidate'
 roots+=',crate::node::append_ack::append_ack'
 "$CHARON" cargo --preset=aeneas \
     --start-from "$roots" \

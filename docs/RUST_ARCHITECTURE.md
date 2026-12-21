@@ -127,8 +127,10 @@ to the deterministic test harness.
 
 Hard-state writes and suffix replacement are ordered barriers. The runtime
 retains local proposals and the remainder of its receive batch when it hits
-a barrier or the outstanding-write limit. Leader heartbeats can continue
-during ordinary appends and advertise only durable entries. A suffix
+a barrier or the outstanding-write limit. With `replicate_before_sync` enabled,
+the leader can send entries as soon as it has submitted them to the local writer. Even if a remote
+majority acknowledges first, the leader only commits and applies through its
+own durable index. A suffix
 replacement uses a new revision: prior writes finish before the cut, and
 core waits for the matching completion before adopting the revision or ACKing.
 Recovery starts a new node instance; the runtime must not deliver completions
@@ -235,6 +237,7 @@ write limit). Defaults:
 
 ```toml
 [performance]
+replicate_before_sync = false
 replication_window = 8
 wal_queue_entries = 64
 wal_group_entries = 64
@@ -251,6 +254,9 @@ wal_group_entries = 512
 wal_group_delay_us = 1000
 udp_socket_buffer_bytes = 4194304
 ```
+
+Set `replicate_before_sync = true` to test overlapping network replication with
+the leader's local sync, using the same window, WAL groups, and commit contract.
 
 `wal_group_delay_us` bounds how long the writer waits for another entry after
 starting a group, up to 10 ms. The optional socket buffer setting requests
@@ -384,6 +390,11 @@ the matched term and be addressed to the matched leader. A separate inductive
 history shows that the witnessed log contents are a prefix of the published
 log across append, publication, and restart. Restart discards recorded
 matches, so the follower must establish fresh match evidence before replying.
+
+Lean also checks the leader's production commit-candidate bound: no matter how
+far the reported quorum index advances, the candidate cannot pass the leader's
+local durable index. That proof takes the quorum index as input; it does not
+verify quorum selection, the current-term check, or leader completeness.
 
 The history theorem assumes that acceptance established the matching contents
 and that storage published the stated prefix. Connecting those assumptions to

@@ -33,8 +33,9 @@ impl Node {
                 effects.extend(self.advance_follower_commit());
             }
             RoleState::Leader(_) => {
+                let previous_commit = self.log.commit_index;
                 effects.extend(self.advance_leader_commit());
-                self.replicate_durable(&mut effects);
+                self.replicate_pending(self.log.commit_index > previous_commit, &mut effects);
             }
             RoleState::Follower(None) | RoleState::Candidate(_) => {}
         }
@@ -49,6 +50,7 @@ impl Node {
             return false;
         }
         self.log.durable_index = index;
+        self.log.replication_index = self.log.replication_index.max(index);
         true
     }
 
@@ -88,7 +90,10 @@ impl Node {
             .chain(iter::once(self.log.durable_index))
             .collect::<Vec<_>>();
         matches.sort_unstable();
-        let candidate = matches[matches.len() - self.quorum()];
+        let candidate = leader_commit_candidate(
+            self.log.durable_index,
+            matches[matches.len() - self.quorum()],
+        );
         if candidate > self.log.commit_index
             && self.log.term_at(candidate) == Some(self.hard_state.current_term)
         {
@@ -107,6 +112,12 @@ impl Node {
         self.log.apply_requested_index = self.log.commit_index;
         vec![Effect::Apply(entries)]
     }
+}
+
+fn leader_commit_candidate(local_durable: LogIndex, quorum_durable: LogIndex) -> LogIndex {
+    // A remote majority can finish before the leader's writer. The candidate
+    // must be durable here as well before it is considered for commit.
+    local_durable.min(quorum_durable)
 }
 
 fn follower_commit_index(

@@ -33,6 +33,7 @@ enum PendingWrite {
 struct LogState {
     entries: Vec<Entry>,
     revision: LogRevision,
+    replication_index: LogIndex,
     durable_index: LogIndex,
     commit_index: LogIndex,
     apply_requested_index: LogIndex,
@@ -161,6 +162,9 @@ impl Node {
             (None, Event::Campaign | Event::ElectionTimeout) => self.start_campaign(),
             (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(),
             (None, Event::Received { from, message }) => self.receive(from, message),
+            (None, Event::LogSubmitted { revision, through }) => {
+                self.log_submitted(revision, through)
+            }
             (None, Event::LogDurable { revision, through }) => self.log_durable(revision, through),
         }
     }

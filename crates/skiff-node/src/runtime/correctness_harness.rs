@@ -275,6 +275,7 @@ fn runtime_config() -> RuntimeConfig {
         election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
         heartbeat_interval: Duration::from_millis(25),
         transport_profile: TransportProfile::UdpUnicast,
+        replicate_before_sync: false,
     }
 }
 

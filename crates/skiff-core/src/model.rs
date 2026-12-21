@@ -86,6 +86,12 @@ pub enum Event {
         message: Message,
     },
     HardStatePersisted(HardState),
+    /// The leader has queued this contiguous prefix for local persistence.
+    /// It can be sent to peers, but cannot be committed by this event.
+    LogSubmitted {
+        revision: LogRevision,
+        through: LogIndex,
+    },
     LogDurable {
         revision: LogRevision,
         through: LogIndex,

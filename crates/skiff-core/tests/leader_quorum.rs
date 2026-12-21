@@ -108,6 +108,54 @@ fn leader_does_not_commit_without_its_own_durability() {
 }
 
 #[test]
+fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
+    let mut node = leader();
+    for command in [b"first".as_slice(), b"second".as_slice()] {
+        node.propose(Bytes::copy_from_slice(command)).unwrap();
+    }
+    let sent = node.step(Event::LogSubmitted {
+        revision: LogRevision::INITIAL,
+        through: 2,
+    });
+    assert!(
+        appends(&sent)
+            .map(|(peer, commit, entry)| (peer, commit, entry.unwrap().index))
+            .eq([(2, 0, 1), (3, 0, 1), (2, 0, 2), (3, 0, 2)])
+    );
+    assert_eq!(node.durable_index(), 0);
+
+    for from in [2, 3] {
+        let effects = node.step(Event::Received {
+            from,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 2,
+                retry_index: 3,
+            },
+        });
+        assert!(effects.is_empty());
+        assert_eq!(node.peer_match_index(from), Some(2));
+        assert_eq!(node.commit_index(), 0);
+        assert_eq!(node.apply_requested_index(), 0);
+    }
+
+    for (offset, through) in [1, 2].into_iter().enumerate() {
+        let effects = node.step(Event::LogDurable {
+            revision: LogRevision::INITIAL,
+            through,
+        });
+        assert_eq!(node.commit_index(), through);
+        assert!(effects.contains(&Effect::Apply(vec![node.log()[offset].clone()])));
+        assert!(
+            appends(&effects)
+                .map(|(_, commit, entry)| (commit, entry))
+                .eq([(through, None); 2])
+        );
+    }
+}
+
+#[test]
 fn higher_term_steps_down_even_when_the_append_is_invalid() {
     let mut node = leader();
     let state = HardState {

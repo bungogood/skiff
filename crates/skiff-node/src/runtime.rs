@@ -19,6 +19,7 @@ pub(crate) use persistence::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, Writer};
 use persistence::{Persistence, Write};
 
 const RECEIVE_BATCH: usize = 64;
+const PROPOSAL_BATCH: usize = 256;
 const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
@@ -34,6 +35,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) election_timeout: (Duration, Duration),
     pub(crate) heartbeat_interval: Duration,
     pub(crate) transport_profile: TransportProfile,
+    pub(crate) replicate_before_sync: bool,
 }
 
 impl TransportProfile {
@@ -157,6 +159,8 @@ pub(crate) struct Runtime<
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
     inbound: VecDeque<ReceivedDatagram>,
+    submitted_log: Option<Event>,
+    replicate_before_sync: bool,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -236,6 +240,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             sources,
             application,
             inbound: VecDeque::new(),
+            submitted_log: None,
+            replicate_before_sync: config.replicate_before_sync,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -306,20 +312,29 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.flush_outbound()?;
             let receive_batch_full = self.receive()?;
             let now = Instant::now();
+            let mut proposal_batch_full = false;
             if self.node.role() == Role::Leader {
                 if now >= self.heartbeat_deadline {
                     self.deliver(Event::HeartbeatTimeout)?;
                 }
-                while let Some(proposal) = proposals.pop_front() {
+                let available = proposals.len();
+                for _ in 0..available.min(PROPOSAL_BATCH) {
+                    let proposal = proposals.pop_front().expect("proposal is queued");
                     if let Some(retry) = self.submit_proposal(proposal)? {
                         proposals.push_front(retry);
                         break;
                     }
                 }
+                if let Some(submitted) = self.submitted_log.take() {
+                    self.deliver(submitted)?;
+                }
+                proposal_batch_full = available - proposals.len() == PROPOSAL_BATCH;
             } else if now >= self.election_deadline && self.storage.ready() {
                 self.deliver(Event::ElectionTimeout)?;
             }
-            if receive_batch_full && self.storage.ready() {
+            if (receive_batch_full || (proposal_batch_full && !proposals.is_empty()))
+                && self.storage.ready()
+            {
                 continue;
             }
             let wait = end.map_or(IDLE_SLEEP, |deadline| {
@@ -384,7 +399,20 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             Ok(effect) => {
                 self.telemetry.proposal();
                 self.observe_node_state();
+                let submitted = if self.replicate_before_sync
+                    && let Effect::PersistLog { revision, entry } = &effect
+                {
+                    Some(Event::LogSubmitted {
+                        revision: *revision,
+                        through: entry.index,
+                    })
+                } else {
+                    None
+                };
                 self.execute_effects(VecDeque::from([effect]))?;
+                if submitted.is_some() {
+                    self.submitted_log = submitted;
+                }
                 Ok(None)
             }
             Err(ProposalError::Retry(command) | ProposalError::NotLeader { command, .. }) => {
@@ -719,6 +747,7 @@ mod tests {
                 election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
+                replicate_before_sync: false,
             },
             Telemetry::default(),
         )
@@ -743,6 +772,7 @@ mod tests {
                 election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
+                replicate_before_sync: false,
             },
             Telemetry::default(),
         )
@@ -896,6 +926,7 @@ mod tests {
                 election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: profile,
+                replicate_before_sync: false,
             },
             Telemetry::default(),
         )

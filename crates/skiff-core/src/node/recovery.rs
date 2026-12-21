@@ -63,6 +63,7 @@ impl Node {
             log: LogState {
                 entries: recovered.log,
                 revision: LogRevision::INITIAL,
+                replication_index: durable_index,
                 durable_index,
                 commit_index: 0,
                 apply_requested_index: 0,

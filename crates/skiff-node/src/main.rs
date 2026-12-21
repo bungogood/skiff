@@ -67,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             election_timeout: (election_min, election_max),
             heartbeat_interval: config.heartbeat_interval(),
             transport_profile: profile,
+            replicate_before_sync: config.performance.replicate_before_sync,
         },
         telemetry.clone(),
     )?;

@@ -169,6 +169,7 @@ impl Node {
         self.log.entries.truncate(keep);
         self.log.entries.push(pending.entry);
         self.log.revision = revision;
+        self.log.replication_index = index;
         self.log.durable_index = index;
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             unreachable!("suffix replaced without an active leader");
@@ -338,8 +339,33 @@ impl Node {
         effects
     }
 
-    pub(super) fn replicate_durable(&mut self, effects: &mut Vec<Effect>) {
-        self.replicate_all(Replicate::New, effects);
+    pub(super) fn log_submitted(
+        &mut self,
+        revision: LogRevision,
+        through: LogIndex,
+    ) -> Vec<Effect> {
+        let RoleState::Leader(_) = self.role else {
+            return Vec::new();
+        };
+        if revision != self.log.revision
+            || through <= self.log.replication_index
+            || through > self.last_log_index()
+        {
+            return Vec::new();
+        }
+        self.log.replication_index = through;
+        let mut effects = Vec::new();
+        self.replicate_all(Replicate::New, &mut effects);
+        effects
+    }
+
+    pub(super) fn replicate_pending(&mut self, commit_advanced: bool, effects: &mut Vec<Effect>) {
+        let mode = if commit_advanced {
+            Replicate::Commit
+        } else {
+            Replicate::New
+        };
+        self.replicate_all(mode, effects);
     }
 
     fn replicate_all(&mut self, mode: Replicate, effects: &mut Vec<Effect>) {
@@ -406,7 +432,7 @@ impl Node {
             if mode == Replicate::Retry {
                 let entry = previous
                     .checked_add(1)
-                    .filter(|&index| index <= log.durable_index);
+                    .filter(|&index| index <= log.replication_index);
                 progress.sent_through = progress.sent_through.max(entry.unwrap_or(previous));
                 effects.push(Self::append_effect(log, term, peer, previous, entry));
             }
@@ -419,7 +445,7 @@ impl Node {
             progress.sent_through
         };
         let through = log
-            .durable_index
+            .replication_index
             .min(progress.match_index.saturating_add(window));
         if after < through {
             for index in (after + 1)..=through {
