@@ -443,26 +443,58 @@ fn pipeline_recovers_the_buffered_tail_when_only_the_gap_is_repaired() {
     for frame in harness.pending().into_iter().filter(|frame| frame.to == 3) {
         harness.drop(&frame);
     }
+    let first = harness.frame(1, 2, |message| {
+        appended_entry(message).is_some_and(|entry| entry.index == 1)
+    });
+    harness.deliver(&first).unwrap();
+    let ack = harness.frame(2, 1, |message| {
+        let Message::AppendResponse {
+            accepted,
+            match_index,
+            ..
+        } = message
+        else {
+            return false;
+        };
+        *accepted && *match_index == 1
+    });
+    harness.deliver(&ack).unwrap();
+
     let ahead = harness.frame(1, 2, |message| {
         appended_entry(message).is_some_and(|entry| entry.index == 3)
     });
     harness.deliver(&ahead).unwrap();
-    harness.drain().unwrap();
 
     assert_eq!(harness.nodes[&1].node.commit_index(), 1);
     assert_eq!(harness.nodes[&2].node.durable_index(), 1);
     assert_eq!(harness.nodes[&3].node.durable_index(), 0);
 
-    harness.heartbeat(1).unwrap();
+    let gap = harness.frame(2, 1, |message| {
+        *message
+            == Message::AppendGap {
+                term: 1,
+                first: 2,
+                through: 2,
+            }
+    });
+    harness.deliver(&gap).unwrap();
     let repair = harness.frame(1, 2, |message| {
         appended_entry(message).is_some_and(|entry| entry.index == 2)
     });
-    let redundant = harness.frame(1, 2, |message| {
-        appended_entry(message).is_some_and(|entry| entry.index == 3)
-    });
-    harness.drop(&redundant);
+    assert_eq!(
+        harness
+            .pending()
+            .iter()
+            .filter(|frame| appended_entry(&frame.message).is_some())
+            .count(),
+        1
+    );
     harness.deliver(&repair).unwrap();
     assert_eq!(harness.nodes[&2].node.durable_index(), 3);
+    harness.drain().unwrap();
+    assert_eq!(harness.nodes[&1].node.commit_index(), 3);
+
+    harness.heartbeat(1).unwrap();
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.durable_index(), 3);

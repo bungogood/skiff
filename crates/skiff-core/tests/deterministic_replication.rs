@@ -274,7 +274,7 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
         receive(&mut node, append(Some(entry(through)), 0));
     }
     assert_eq!(
-        node.step(Event::ReportReceipts),
+        node.step(Event::ReportAppendProgress),
         [Effect::Send {
             recipient: 1,
             message: Message::AppendReceipt {
@@ -283,7 +283,7 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
             },
         }]
     );
-    assert!(node.step(Event::ReportReceipts).is_empty());
+    assert!(node.step(Event::ReportAppendProgress).is_empty());
     assert_eq!(node.durable_index(), 0);
     assert_eq!(
         node.step(initial_durable(2)),
@@ -297,7 +297,7 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
             },
         }]
     );
-    assert!(node.step(Event::ReportReceipts).is_empty());
+    assert!(node.step(Event::ReportAppendProgress).is_empty());
 }
 
 #[test]

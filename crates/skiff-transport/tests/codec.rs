@@ -130,6 +130,35 @@ fn append_receipt_is_a_distinct_header_only_frame() {
 }
 
 #[test]
+fn append_gap_round_trips_only_valid_nonempty_ranges() {
+    round_trip(&Message::AppendGap {
+        term: 2,
+        first: 17,
+        through: 21,
+    });
+    assert_eq!(
+        encode(&Message::AppendGap {
+            term: 2,
+            first: 0,
+            through: 21
+        }),
+        Err(Error::InvalidFields)
+    );
+
+    let valid = encode(&Message::AppendGap {
+        term: 2,
+        first: 17,
+        through: 21,
+    })
+    .unwrap();
+    let inverted = edit(valid, |bytes| {
+        bytes[32..40].copy_from_slice(&16u64.to_be_bytes());
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode(inverted), Err(Error::InvalidFields));
+}
+
+#[test]
 fn largest_single_entry_command_fills_the_datagram() {
     let message = Message::AppendEntries {
         term: 9,

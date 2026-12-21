@@ -19,8 +19,10 @@ under the same quorum and durability rules.
   and keep peer repair on unicast.
 - [x] Retain a bounded out-of-order tail and resume it through the normal
   append path once a repair fills the gap.
-- [ ] Replace whole-window retries with paced gap repair. Distinguish a missing
-  entry from a follower that has retained it and is still syncing. Carry
+- [x] Request the exact gap ahead of buffered entries and serve it with bounded
+  unicast repair. Retain heartbeat fallback for losses the follower cannot
+  report or repair traffic that never arrives.
+- [ ] Reduce whole-window retries when targeted repair is in flight. Carry
   explicit receiver incarnation if hints need to survive beyond one retry
   tick. Coalesce replies without losing recovery from a dropped ACK.
 - [ ] Measure repair bytes and queue time separately from live sends. Test a
@@ -109,8 +111,8 @@ under the same quorum and durability rules.
 
 ## Wire and disk format experiments
 
-- [ ] Evaluate [split multicast](docs/RUST_ARCHITECTURE.md#proposed-split-multicast-mode)
-  after exact-gap repair: compare gateway-multicast bodies and leader-multicast
+- [ ] Evaluate [split multicast](docs/RUST_ARCHITECTURE.md#proposed-split-multicast-mode):
+  compare gateway-multicast bodies and leader-multicast
   order references against full-entry multicast at the same durability.
 - [ ] Benchmark compact typed headers and multiple contiguous entries per
   datagram for small commands. Evaluate MoldUDP64-style packet batching and

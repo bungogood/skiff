@@ -14,6 +14,7 @@ use super::{
 
 const MAX_REORDER_ENTRIES: u16 = 256;
 const MAX_REORDER_BYTES: usize = 256 * 1024;
+const MAX_GAP_REPAIR_ENTRIES: LogIndex = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
@@ -21,6 +22,7 @@ pub(super) struct PeerProgress {
     sent_through: LogIndex,
     received_through: LogIndex,
     receipt_fresh: bool,
+    repaired_gap_this_tick: bool,
     // Before the common prefix is known, probe one position at a time.
     probe_previous: Option<LogIndex>,
 }
@@ -57,6 +59,7 @@ pub(super) struct FollowerProgress {
     pub(super) requested_commit: LogIndex,
     pub(super) pending_ack_indexes: Vec<LogIndex>,
     reported_receipt: LogIndex,
+    reported_gap: LogIndex,
     reordered: BTreeMap<LogIndex, DeferredAppend>,
     reordered_bytes: usize,
 }
@@ -76,6 +79,7 @@ impl FollowerProgress {
             requested_commit: 0,
             pending_ack_indexes: Vec::new(),
             reported_receipt: 0,
+            reported_gap: 0,
             reordered: BTreeMap::new(),
             reordered_bytes: 0,
         }
@@ -103,9 +107,12 @@ pub(super) struct PendingReplacement {
 
 impl Node {
     pub(super) fn heartbeat_timeout(&mut self) -> Vec<Effect> {
-        let RoleState::Leader(_) = self.role else {
+        let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
+        for progress in peers.values_mut() {
+            progress.repaired_gap_this_tick = false;
+        }
         let mut effects = Vec::new();
         self.replicate_all(Replicate::Retry, &mut effects);
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
@@ -268,6 +275,7 @@ impl Node {
         progress.requested_commit = 0;
         progress.pending_ack_indexes.clear();
         progress.reported_receipt = 0;
+        progress.reported_gap = 0;
         progress.reordered.clear();
         progress.reordered_bytes = 0;
         self.finish_append(index, pending.leader_commit, None)
@@ -315,22 +323,67 @@ impl Node {
         effects
     }
 
-    pub(super) fn report_receipt(&mut self) -> Vec<Effect> {
+    pub(super) fn report_append_progress(&mut self) -> Vec<Effect> {
+        let next = self.last_log_index().saturating_add(1);
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             return Vec::new();
         };
+        let term = self.hard_state.current_term;
+        let mut effects = Vec::new();
         let through = progress.matched_index;
-        if through <= self.log.durable_index || through <= progress.reported_receipt {
+        if through > self.log.durable_index && through > progress.reported_receipt {
+            progress.reported_receipt = through;
+            effects.push(Effect::Send {
+                recipient: progress.leader,
+                message: Message::AppendReceipt { term, through },
+            });
+        }
+        if let Some((&buffered, _)) = progress.reordered.first_key_value()
+            && next < buffered
+            && next > progress.reported_gap
+        {
+            progress.reported_gap = next;
+            effects.push(Effect::Send {
+                recipient: progress.leader,
+                message: Message::AppendGap {
+                    term,
+                    first: next,
+                    through: buffered - 1,
+                },
+            });
+        }
+        effects
+    }
+
+    pub(super) fn repair_append_gap(
+        &mut self,
+        follower: NodeId,
+        term: Term,
+        first: LogIndex,
+        through: LogIndex,
+    ) -> Vec<Effect> {
+        if term != self.hard_state.current_term || first > through {
             return Vec::new();
         }
-        progress.reported_receipt = through;
-        vec![Effect::Send {
-            recipient: progress.leader,
-            message: Message::AppendReceipt {
-                term: self.hard_state.current_term,
-                through,
-            },
-        }]
+        let multicast_sent = self.multicast.as_ref().map_or(0, |live| live.sent);
+        let RoleState::Leader(peers) = &mut self.role else {
+            return Vec::new();
+        };
+        let Some(progress) = peers.get_mut(&follower) else {
+            return Vec::new();
+        };
+        if progress.probe_previous.is_some()
+            || progress.repaired_gap_this_tick
+            || first <= progress.match_index
+            || through > progress.sent_through.max(multicast_sent)
+        {
+            return Vec::new();
+        }
+        progress.repaired_gap_this_tick = true;
+        let capped = through.min(first.saturating_add(MAX_GAP_REPAIR_ENTRIES - 1));
+        (first..=capped)
+            .map(|index| Self::append_effect(&self.log, term, follower, index - 1, Some(index)))
+            .collect()
     }
 
     pub(super) fn append_receipt(
@@ -470,6 +523,7 @@ impl Node {
                         sent_through: 0,
                         received_through: 0,
                         receipt_fresh: false,
+                        repaired_gap_this_tick: false,
                         probe_previous: (durable != 0).then_some(durable),
                     },
                 )

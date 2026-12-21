@@ -401,7 +401,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.deliver(Event::Received { from, message })?;
         }
         if saw_append {
-            self.deliver(Event::ReportReceipts)?;
+            self.deliver(Event::ReportAppendProgress)?;
         }
         Ok(full || processed == RECEIVE_BATCH)
     }

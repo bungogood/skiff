@@ -161,7 +161,13 @@ The leader probes for a common prefix on election when it has a retained log.
   packets. Followers retain out-of-order entries within a bounded distance
   (the window or 256 entries, whichever is smaller) and at most 256 KiB of
   command bytes. They resume these appends through the normal predecessor and
-  persistence checks once the gap closes. Exact-gap requests remain future work.
+  persistence checks once the gap closes.
+- After a receive batch, a follower can request the missing range before its
+  first buffered entry. The leader repairs it by unicast, at most 16 entries
+  and one request per peer between heartbeat ticks. The range must be in the
+  active term, strictly above the peer's durable match, and already sent.
+  The normal heartbeat retry still covers lost repair traffic and losses
+  with no later buffered entry to reveal the gap.
 
 [HovercRaft (EuroSys 2020)](https://marioskogias.github.io/docs/hovercraft.pdf)
 is a precedent for this split: HovercRaft++ uses a programmable switch to
@@ -252,8 +258,8 @@ Body lookup, short batches, cache eviction, and the tail of missing-body
 repair can erase the gain. Test batched full-entry appends as the small-command
 baseline, where removing payload fan-out saves less.
 
-The current stream can already retain bounded out-of-order entries. Add
-exact-range repair so both modes can share a recovery path. Then A/B with the same gateway, arrivals,
+The current stream already has bounded reordering and exact-range repair;
+both modes can share that recovery path. A/B with the same gateway, arrivals,
 three voters, WAL policy, and commit window. Count leader, gateway, and follower
 wire bytes and packets separately. Measure sustained committed goodput,
 arrival-to-commit p99, and time spent waiting on missing bodies or orders.
@@ -403,7 +409,7 @@ Median committed goodput rose from **0.571 to 0.624 Gbps**; admission-to-apply
 p99 fell from **2,646 to 2,240 ms**. All nodes applied the full log in all
 runs. These are saturated loopback bursts; all three enabled runs sent fewer
 extra data packets and had a lower p99 than all three disabled runs. These
-comparisons used a temporary switch; receipts are part of wire v3 with no
+comparisons used a temporary switch; receipts are now part of the wire protocol with no
 configuration option. Remove `append_receipts` from older TOML configurations.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
@@ -563,7 +569,7 @@ or mismatched bytes. In particular, later media damage to the newest batch can
 be indistinguishable from an interrupted sync. The model does not prove the
 Rust parser, filesystem behavior, segment rotation, or term/vote persistence.
 
-UDP wire version 3 adds a 64-byte `AppendReceipt` frame. A follower can send
+The 64-byte `AppendReceipt` frame first appeared in wire version 3. A follower can send
 one cumulative receipt after a receive batch when its matched prefix advances
 ahead of disk. An in-term receipt within the leader's sent window can suppress
 retransmission of that prefix for one retry tick. A duplicate cannot rearm
@@ -572,7 +578,8 @@ the received position with an empty append so a follower can resend a lost
 durable ACK. A delayed pre-restart receipt can still suppress one tick; without
 fresh progress the next retry starts at the durable match. Only a successful
 durable Raft ACK advances that match or frees replication credits.
-Wire versions 2 and 3 cannot be mixed.
+Wire version 4 adds the 64-byte `AppendGap` request. Upgrade all voters together;
+v4 does not accept older wire versions.
 
 [`ReceiptRepair.lean`](../verification/ReceiptRepair.lean) checks the extracted
 Rust watermark update and retry cutoff. It also models a broader policy with

@@ -24,13 +24,14 @@ pub const MAX_ENTRIES: usize = 1;
 
 const HEADER_BYTES_U16: u16 = 64;
 const MAGIC: [u8; 4] = *b"SKIF";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 
 const REQUEST_VOTE_KIND: u8 = 1;
 const VOTE_RESPONSE_KIND: u8 = 2;
 const APPEND_ENTRIES_KIND: u8 = 3;
 const APPEND_RESPONSE_KIND: u8 = 4;
 const APPEND_RECEIPT_KIND: u8 = 5;
+const APPEND_GAP_KIND: u8 = 6;
 const CHECKSUM_OFFSET: usize = 56;
 
 #[repr(C)]
@@ -176,6 +177,19 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
             header.term = U64::new(*term);
             header.field_0 = U64::new(*through);
         }
+        Message::AppendGap {
+            term,
+            first,
+            through,
+        } => {
+            if *first == 0 || first > through {
+                return Err(Error::InvalidFields);
+            }
+            header.kind = APPEND_GAP_KIND;
+            header.term = U64::new(*term);
+            header.field_0 = U64::new(*first);
+            header.field_1 = U64::new(*through);
+        }
     }
 
     bytes[..HEADER_BYTES].copy_from_slice(header.as_bytes());
@@ -223,25 +237,15 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
     let field_0 = header.field_0.get();
     let field_1 = header.field_1.get();
     let field_2 = header.field_2.get();
+    let is_control = entry_count == 0 && field_2 == 0 && bytes.len() == HEADER_BYTES;
 
     match kind {
-        REQUEST_VOTE_KIND
-            if flags == 0 && entry_count == 0 && field_2 == 0 && bytes.len() == HEADER_BYTES =>
-        {
-            Ok(Message::RequestVote {
-                term,
-                last_log_index: field_0,
-                last_log_term: field_1,
-            })
-        }
-        VOTE_RESPONSE_KIND
-            if flags <= 1
-                && entry_count == 0
-                && field_0 == 0
-                && field_1 == 0
-                && field_2 == 0
-                && bytes.len() == HEADER_BYTES =>
-        {
+        REQUEST_VOTE_KIND if flags == 0 && is_control => Ok(Message::RequestVote {
+            term,
+            last_log_index: field_0,
+            last_log_term: field_1,
+        }),
+        VOTE_RESPONSE_KIND if flags <= 1 && is_control && field_0 == 0 && field_1 == 0 => {
             Ok(Message::VoteResponse {
                 term,
                 granted: flags == 1,
@@ -257,30 +261,27 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
                 entry,
             })
         }
-        APPEND_RESPONSE_KIND
-            if flags <= 1 && entry_count == 0 && field_2 == 0 && bytes.len() == HEADER_BYTES =>
-        {
-            Ok(Message::AppendResponse {
-                term,
-                accepted: flags == 1,
-                match_index: field_0,
-                retry_index: field_1,
-            })
-        }
-        APPEND_RECEIPT_KIND
-            if flags == 0
-                && entry_count == 0
-                && field_1 == 0
-                && field_2 == 0
-                && bytes.len() == HEADER_BYTES =>
-        {
+        APPEND_RESPONSE_KIND if flags <= 1 && is_control => Ok(Message::AppendResponse {
+            term,
+            accepted: flags == 1,
+            match_index: field_0,
+            retry_index: field_1,
+        }),
+        APPEND_RECEIPT_KIND if flags == 0 && is_control && field_1 == 0 => {
             Ok(Message::AppendReceipt {
                 term,
                 through: field_0,
             })
         }
+        APPEND_GAP_KIND if flags == 0 && is_control && field_0 != 0 && field_0 <= field_1 => {
+            Ok(Message::AppendGap {
+                term,
+                first: field_0,
+                through: field_1,
+            })
+        }
         REQUEST_VOTE_KIND | VOTE_RESPONSE_KIND | APPEND_ENTRIES_KIND | APPEND_RESPONSE_KIND
-        | APPEND_RECEIPT_KIND => Err(Error::InvalidFields),
+        | APPEND_RECEIPT_KIND | APPEND_GAP_KIND => Err(Error::InvalidFields),
         _ => Err(Error::UnknownKind),
     }
 }

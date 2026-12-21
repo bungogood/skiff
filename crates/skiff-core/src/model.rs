@@ -79,6 +79,12 @@ pub enum Message {
         term: Term,
         through: LogIndex,
     },
+    /// Requests a missing range before an out-of-order append.
+    AppendGap {
+        term: Term,
+        first: LogIndex,
+        through: LogIndex,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -86,8 +92,8 @@ pub enum Event {
     Campaign,
     ElectionTimeout,
     HeartbeatTimeout,
-    /// Flushes an advisory receipt after processing a receive batch.
-    ReportReceipts,
+    /// Flushes advisory receipts and gap requests after a receive batch.
+    ReportAppendProgress,
     Received {
         from: NodeId,
         message: Message,

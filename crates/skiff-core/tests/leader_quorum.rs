@@ -361,6 +361,52 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
 }
 
 #[test]
+fn gap_repair_is_bounded_and_does_not_advance_commit() {
+    let mut node = elect(
+        Node::new(1, [2, 3])
+            .unwrap()
+            .with_multicast_stream()
+            .with_replication_window(32u16.try_into().unwrap()),
+    );
+    for _ in 0..32 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 32,
+    });
+    let gap = |term, first, through| Event::Received {
+        from: 2,
+        message: Message::AppendGap {
+            term,
+            first,
+            through,
+        },
+    };
+    assert!(node.step(gap(2, 1, 32)).is_empty());
+    assert!(node.step(gap(1, 0, 32)).is_empty());
+    assert!(node.step(gap(1, 2, 33)).is_empty());
+    assert!(
+        appends(&node.step(gap(1, 2, 32)))
+            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .eq((2..=17).map(|index| (2, index)))
+    );
+    assert!(node.step(gap(1, 18, 32)).is_empty());
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
+
+    // Losing the repair still leaves the regular heartbeat fallback.
+    let fallback = node.step(Event::HeartbeatTimeout);
+    assert!(
+        appends(&fallback)
+            .filter(|(peer, _, _)| *peer == 2)
+            .map(|(_, _, entry)| entry.unwrap().index)
+            .eq(1..=32)
+    );
+    assert!(!node.step(gap(1, 18, 32)).is_empty());
+}
+
+#[test]
 fn inherited_suffix_does_not_block_a_new_terms_live_window() {
     let mut node = elect(
         Node::recover(
