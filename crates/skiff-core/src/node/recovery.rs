@@ -69,6 +69,7 @@ impl Node {
                 applied_index: 0,
             },
             pending_write: None,
+            replication_window: Self::DEFAULT_REPLICATION_WINDOW,
         })
     }
 }

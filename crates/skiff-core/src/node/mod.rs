@@ -8,6 +8,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
+use core::num::NonZeroU8;
 
 use crate::{Effect, Entry, Event, HardState, LogIndex, LogRevision, Message, NodeId, Role, Term};
 use election::PendingHardState;
@@ -60,9 +61,19 @@ pub struct Node {
     role: RoleState,
     log: LogState,
     pending_write: Option<PendingWrite>,
+    replication_window: NonZeroU8,
 }
 
 impl Node {
+    pub const DEFAULT_REPLICATION_WINDOW: NonZeroU8 = NonZeroU8::new(8).unwrap();
+
+    /// Sets the number of unacknowledged entries streamed to each peer.
+    #[must_use]
+    pub fn with_replication_window(mut self, window: NonZeroU8) -> Self {
+        self.replication_window = window;
+        self
+    }
+
     #[must_use]
     pub fn id(&self) -> NodeId {
         self.id

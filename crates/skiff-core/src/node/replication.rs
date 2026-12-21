@@ -19,8 +19,6 @@ pub(super) struct PeerProgress {
     probe_previous: Option<LogIndex>,
 }
 
-const REPLICATION_WINDOW: LogIndex = 8;
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Replicate {
     New,
@@ -350,6 +348,7 @@ impl Node {
             Self::emit_appends(
                 &self.log,
                 self.hard_state.current_term,
+                self.replication_window.get().into(),
                 peer,
                 progress,
                 mode,
@@ -382,6 +381,7 @@ impl Node {
             Self::emit_appends(
                 &self.log,
                 self.hard_state.current_term,
+                self.replication_window.get().into(),
                 peer,
                 progress,
                 mode,
@@ -393,6 +393,7 @@ impl Node {
     fn emit_appends(
         log: &LogState,
         term: Term,
+        window: LogIndex,
         peer: NodeId,
         progress: &mut PeerProgress,
         mode: Replicate,
@@ -416,12 +417,12 @@ impl Node {
         };
         let through = log
             .durable_index
-            .min(progress.match_index.saturating_add(REPLICATION_WINDOW));
+            .min(progress.match_index.saturating_add(window));
         if after < through {
             for index in (after + 1)..=through {
                 effects.push(Self::append_effect(log, term, peer, index - 1, Some(index)));
             }
-            progress.sent_through = through;
+            progress.sent_through = progress.sent_through.max(through);
         } else if mode != Replicate::New {
             effects.push(Self::append_effect(
                 log,

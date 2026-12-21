@@ -23,6 +23,9 @@ under the same quorum and durability rules.
 - [ ] Benchmark unicast versus multicast and synchronous versus batched writes
   on the RK1s. Measure commit latency, throughput, datagrams, syncs, and queue
   depth under equivalent durability settings.
+- [ ] Prototype a shared immutable wire/WAL entry record. Compare direct record
+  writes against the current single-copy WAL encoder, including recovery and
+  suffix replacement.
 
 ## Correctness and usability
 
@@ -54,6 +57,8 @@ under the same quorum and durability rules.
 - [ ] Reuse receive buffers and reduce WAL/codec copies. Keep platform-specific
   batching and CPU affinity private to the runtime and adapters.
 - [ ] Compare TCP with the same core and durability rules.
+- [ ] Evaluate MoldUDP64-style packet batching, sequence numbers, and gap
+  repair for UDP transport while preserving Raft's durable acknowledgments.
 - [ ] Profile segment rotation, allocation rates, and durable/commit/apply lag.
   Evaluate a fixed-width WAL index and LZ4 if those measurements justify them.
 

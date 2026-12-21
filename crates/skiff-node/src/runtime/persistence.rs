@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use crate::telemetry::Telemetry;
 
 // Bounds all submitted writes, including the batch being synced and
 // completions the runtime has not processed yet.
-pub(super) const MAX_IN_FLIGHT: usize = 64;
+pub(crate) const MAX_IN_FLIGHT: usize = 64;
 
 pub(crate) enum Write {
     HardState(HardState),
@@ -80,19 +81,23 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn spawn<S: Storage + Send + 'static>(mut storage: S) -> std::io::Result<Self> {
+    pub(crate) fn spawn<S: Storage + Send + 'static>(
+        mut storage: S,
+        group_entries: NonZeroUsize,
+    ) -> std::io::Result<Self> {
+        let group_entries = group_entries.get().min(MAX_IN_FLIGHT);
         let (requests, incoming) = mpsc::sync_channel(MAX_IN_FLIGHT);
         let (outgoing, completions) = mpsc::sync_channel(MAX_IN_FLIGHT);
         thread::Builder::new()
             .name("skiff-storage".into())
             .spawn(move || {
                 let mut next = None;
-                let mut batch = Vec::with_capacity(MAX_IN_FLIGHT);
+                let mut batch = Vec::with_capacity(group_entries);
                 while let Some(write) = next.take().or_else(|| incoming.recv().ok()) {
                     let result = match write {
                         Write::Append(revision, entry) => {
                             batch.push(entry);
-                            while batch.len() < MAX_IN_FLIGHT {
+                            while batch.len() < group_entries {
                                 match incoming.try_recv() {
                                     Ok(Write::Append(other, entry)) if other == revision => {
                                         batch.push(entry);

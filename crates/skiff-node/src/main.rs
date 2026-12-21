@@ -45,13 +45,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
     let recovered = Storage::recovered_state(&storage);
-    let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?;
+    let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?
+        .with_replication_window(config.performance.replication_window);
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::new(
         node,
         transport,
-        Writer::spawn(storage)?,
+        Writer::spawn(storage, config.performance.wal_group_entries)?,
         peers,
         RuntimeConfig {
             election_timeout: (election_min, election_max),

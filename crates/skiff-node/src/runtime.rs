@@ -15,7 +15,7 @@ use skiff_transport::{
 use crate::telemetry::Telemetry;
 
 mod persistence;
-pub(crate) use persistence::Writer;
+pub(crate) use persistence::{MAX_IN_FLIGHT, Writer};
 use persistence::{Persistence, Write};
 
 const RECEIVE_BATCH: usize = 64;

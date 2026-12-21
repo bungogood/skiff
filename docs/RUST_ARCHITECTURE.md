@@ -90,11 +90,19 @@ use `Frame`. Core log/message clones and frame clones share their allocations.
 Portable receive allocates a buffer and copies from the kernel once; ownership of
 that allocation passes into `Frame`, and decode slices the command from it without
 another payload copy. Encoding allocates a contiguous datagram and copies an
-entry command into it once. WAL append copies a command into its encoded record;
-the current grouped write path then copies encoded records into a contiguous
-write buffer. Recovery transfers each owned record allocation into `Bytes` and
+entry command into it once. WAL append encodes records directly into a reusable
+segment write buffer, copying each command once. Recovery transfers each owned
+record allocation into `Bytes` and
 slices the command without a second recovery copy. Receive-buffer reuse is not
 implemented.
+
+An immutable entry record is a candidate for sharing across the wire and WAL.
+It would carry the index, entry term, length, payload, and record checksum. A
+separate RPC envelope would carry the leader term, previous position, and
+commit watermark. Retrying an RPC could then rebuild only the envelope, and an
+accepting follower could write the validated record slice directly. The WAL's
+segment headers, durable prefix publication, and suffix replacement would
+remain storage concerns. This would require a new on-disk and wire version.
 
 `UdpTransport` supports a unicast baseline and an IPv4 multicast comparison
 profile. Multicast listeners bind the wildcard address on the group port, join
@@ -125,9 +133,10 @@ Recovery starts a new node instance; the runtime must not deliver completions
 from the previous instance.
 
 The leader probes for a common prefix on election when it has a retained log.
-Once it knows a peer's prefix, it sends up to eight entries ahead of that
-peer's durable match index. A cumulative ACK frees slots only for that peer
-and only up to a position already sent. Heartbeat ticks retransmit the
+Once it knows a peer's prefix, it sends up to the configured window (eight
+entries by default) ahead of that peer's durable match index. A cumulative ACK
+frees slots only for that peer and only up to a position already sent.
+Heartbeat ticks retransmit the
 unacknowledged range. Rejections can move a probe back, but do not rewind an
 active window: a delayed rejection can refer to an already repaired gap.
 Each entry still occupies one bounded datagram, and aligned sends are grouped
@@ -215,6 +224,17 @@ shown here:
 election_min_ms = 300
 election_max_ms = 600
 heartbeat_ms = 100
+```
+
+For throughput comparisons, use `[performance]` to set the leader's per-peer
+replication window and each node's maximum entries per WAL group. Both accept
+1–64. The writer batches only work already queued and can have up to 64
+outstanding writes regardless of group size. Defaults:
+
+```toml
+[performance]
+replication_window = 8
+wal_group_entries = 64
 ```
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this

@@ -682,6 +682,7 @@ fn log_sync_failure_prevents_dependent_append_messages() {
 fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
     use super::persistence::MAX_IN_FLIGHT;
 
+    const GROUP_ENTRIES: usize = 8;
     for fail_sync in [false, true] {
         let network = SimulatedNetwork::default();
         let inline = failing_runtime(&network, false);
@@ -695,7 +696,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         let mut runtime = Runtime::new(
             inline.node,
             inline.transport,
-            Writer::spawn(storage).unwrap(),
+            Writer::spawn(storage, GROUP_ENTRIES.try_into().unwrap()).unwrap(),
             inline.peers,
             runtime_config(),
             Telemetry::default(),
@@ -762,8 +763,13 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         } else {
             assert!(runtime.poll_storage(timeout).unwrap());
             assert_eq!(runtime.node.durable_index(), 1);
-            assert!(runtime.poll_storage(timeout).unwrap());
-            assert_eq!(runtime.node.durable_index(), MAX_IN_FLIGHT as u64);
+            for through in (1 + GROUP_ENTRIES..MAX_IN_FLIGHT)
+                .step_by(GROUP_ENTRIES)
+                .chain([MAX_IN_FLIGHT])
+            {
+                assert!(runtime.poll_storage(timeout).unwrap());
+                assert_eq!(runtime.node.durable_index(), through as u64);
+            }
         }
     }
 }

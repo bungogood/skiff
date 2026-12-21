@@ -1,12 +1,17 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::num::{NonZeroU8, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use skiff_core::NodeId;
+use skiff_core::{Node, NodeId};
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
+
+use crate::runtime::MAX_IN_FLIGHT;
+
+const MAX_REPLICATION_WINDOW: u8 = 64;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +24,8 @@ pub(crate) struct NodeConfig {
     pub(crate) transport: Transport,
     #[serde(default)]
     timing: Timing,
+    #[serde(default)]
+    pub(crate) performance: Performance,
     run_duration_ms: Option<u64>,
     #[serde(default)]
     pub(crate) proposals: Vec<String>,
@@ -69,6 +76,22 @@ impl Default for Timing {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Performance {
+    pub(crate) replication_window: NonZeroU8,
+    pub(crate) wal_group_entries: NonZeroUsize,
+}
+
+impl Default for Performance {
+    fn default() -> Self {
+        Self {
+            replication_window: Node::DEFAULT_REPLICATION_WINDOW,
+            wal_group_entries: NonZeroUsize::new(MAX_IN_FLIGHT).unwrap(),
+        }
+    }
+}
+
 impl NodeConfig {
     pub(crate) fn load(path: &Path) -> Result<Self, String> {
         let source = fs::read_to_string(path)
@@ -85,6 +108,16 @@ impl NodeConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
+        if self.performance.replication_window.get() > MAX_REPLICATION_WINDOW {
+            return Err(format!(
+                "performance.replication_window must be at most {MAX_REPLICATION_WINDOW}"
+            ));
+        }
+        if self.performance.wal_group_entries.get() > MAX_IN_FLIGHT {
+            return Err(format!(
+                "performance.wal_group_entries must be at most {MAX_IN_FLIGHT}"
+            ));
+        }
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
         }
@@ -246,6 +279,27 @@ mod tests {
         assert_eq!(config.heartbeat_interval().as_millis(), 100);
         assert_eq!(config.run_duration().unwrap().as_millis(), 10_000);
         assert_eq!(config.proposals, ["vlan20-smoke"]);
+    }
+
+    #[test]
+    fn performance_limits_are_tunable_and_bounded() {
+        let config: NodeConfig = toml::from_str(&format!(
+            "{UNICAST}\n[performance]\nreplication_window = 32\nwal_group_entries = 16"
+        ))
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.performance.replication_window.get(), 32);
+        assert_eq!(config.performance.wal_group_entries.get(), 16);
+
+        for key in ["replication_window", "wal_group_entries"] {
+            assert!(
+                toml::from_str::<NodeConfig>(&format!("{UNICAST}\n[performance]\n{key} = 0"))
+                    .is_err()
+            );
+            let too_large: NodeConfig =
+                toml::from_str(&format!("{UNICAST}\n[performance]\n{key} = 65")).unwrap();
+            assert!(too_large.validate().unwrap_err().contains(key));
+        }
     }
 
     #[test]
