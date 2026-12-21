@@ -45,16 +45,34 @@ impl HardStateStore {
     /// Returns an error when another hard-state writer owns the directory,
     /// storage operations fail, or neither generation has a valid checksum.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, Error> {
-        let directory = directory.as_ref().to_path_buf();
-        fs::create_dir_all(&directory)?;
-        let lock_file = acquire_lock(&directory, LOCK_FILE_NAME)?;
-        sync_directory(&directory)?;
-        let path = directory.join(FILE_NAME);
-        if !path.exists() {
-            initialize(&directory, &path)?;
-        }
+        Self::open_in(directory.as_ref(), true)
+    }
 
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+    pub(crate) fn open_existing(directory: &Path) -> Result<Self, Error> {
+        Self::open_in(directory, false)
+    }
+
+    fn open_in(directory: &Path, create: bool) -> Result<Self, Error> {
+        fs::create_dir_all(directory)?;
+        let lock_file = acquire_lock(directory, LOCK_FILE_NAME)?;
+        sync_directory(directory)?;
+        let path = directory.join(FILE_NAME);
+        let open = || OpenOptions::new().read(true).write(true).open(&path);
+        let (mut file, existing) = match open() {
+            Ok(file) => (file, true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Err(Error::corruption(
+                        &path,
+                        0,
+                        "initialized storage is missing hard state",
+                    ));
+                }
+                initialize(directory, &path)?;
+                (open()?, false)
+            }
+            Err(error) => return Err(error.into()),
+        };
         if file.metadata()?.len() != FILE_BYTES {
             return Err(Error::corruption(
                 &path,
@@ -65,6 +83,11 @@ impl HardStateStore {
         let mut bytes = [0_u8; SLOT_BYTES * 2];
         file.read_exact(&mut bytes)?;
         let generation = decode_file(&path, &bytes)?;
+        if existing {
+            // A process restart can read a complete slot from the page cache
+            // before the previous process finished syncing that vote.
+            file.sync_data()?;
+        }
         Ok(Self {
             _lock_file: lock_file,
             file,

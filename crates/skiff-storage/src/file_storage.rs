@@ -26,8 +26,8 @@ impl FileStorage {
     /// # Errors
     ///
     /// Returns an error for locking, I/O, configuration, or recovered WAL
-    /// corruption failures. An initialized directory with no committed WAL
-    /// segments is rejected rather than treated as a new node.
+    /// corruption failures. An initialized directory missing its hard state
+    /// or committed WAL segments is rejected rather than treated as a new node.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
         let directory = directory.as_ref().to_path_buf();
         let initialized = read_manifest(&directory)?;
@@ -35,7 +35,11 @@ impl FileStorage {
             return Err(Error::MissingWalSegments { directory });
         }
 
-        let hard_state = HardStateStore::open(&directory)?;
+        let hard_state = if initialized {
+            HardStateStore::open_existing(&directory)?
+        } else {
+            HardStateStore::open(&directory)?
+        };
         let (wal, entries) = SegmentedWal::open(&directory, config)?;
         if !initialized {
             publish_manifest(&directory)?;

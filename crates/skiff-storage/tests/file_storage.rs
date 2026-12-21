@@ -49,6 +49,22 @@ fn facade_persists_and_recovers_both_stores() {
 }
 
 #[test]
+fn initialized_facade_does_not_recreate_deleted_hard_state() {
+    let directory = TempDir::new().unwrap();
+    drop(FileStorage::open(directory.path(), Config::default()).unwrap());
+    let hard_state = directory.path().join("hard-state");
+    fs::remove_file(&hard_state).unwrap();
+
+    let Err(Error::Corruption { path, .. }) =
+        FileStorage::open(directory.path(), Config::default())
+    else {
+        panic!("an initialized store must not recover with a reset vote");
+    };
+    assert_eq!(path, hard_state);
+    assert!(!hard_state.exists());
+}
+
+#[test]
 fn initialized_facade_rejects_deleted_wal_segments() {
     let directory = TempDir::new().unwrap();
     drop(FileStorage::open(directory.path(), Config::default()).unwrap());
