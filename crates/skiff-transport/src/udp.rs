@@ -3,7 +3,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{Datagram, DatagramTransport, Error, ReceivedDatagram, validate_receive_limits};
 
@@ -67,6 +67,18 @@ impl UdpTransport {
     /// Returns the underlying socket.
     pub fn socket(&self) -> &UdpSocket {
         &self.socket
+    }
+
+    /// Requests UDP send and receive buffer sizes. The OS may grant less.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operating-system error if a buffer cannot be configured.
+    pub fn set_buffer_sizes(&self, bytes: usize) -> Result<(), Error> {
+        let socket = SockRef::from(&self.socket);
+        socket.set_send_buffer_size(bytes)?;
+        socket.set_recv_buffer_size(bytes)?;
+        Ok(())
     }
 
     /// Joins an IPv4 multicast group.

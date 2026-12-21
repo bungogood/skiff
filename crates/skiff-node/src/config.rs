@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::{NonZeroU8, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,9 +9,10 @@ use serde::Deserialize;
 use skiff_core::{Node, NodeId};
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
-use crate::runtime::MAX_IN_FLIGHT;
+use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES};
 
-const MAX_REPLICATION_WINDOW: u8 = 64;
+const MAX_REPLICATION_WINDOW: u16 = 1024;
+const MAX_WAL_GROUP_DELAY_US: u64 = 10_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,15 +80,21 @@ impl Default for Timing {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
-    pub(crate) replication_window: NonZeroU8,
+    pub(crate) replication_window: NonZeroU16,
+    pub(crate) wal_queue_entries: NonZeroUsize,
     pub(crate) wal_group_entries: NonZeroUsize,
+    pub(crate) wal_group_delay_us: u64,
+    pub(crate) udp_socket_buffer_bytes: Option<NonZeroUsize>,
 }
 
 impl Default for Performance {
     fn default() -> Self {
         Self {
             replication_window: Node::DEFAULT_REPLICATION_WINDOW,
-            wal_group_entries: NonZeroUsize::new(MAX_IN_FLIGHT).unwrap(),
+            wal_queue_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
+            wal_group_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
+            wal_group_delay_us: 0,
+            udp_socket_buffer_bytes: None,
         }
     }
 }
@@ -113,9 +120,17 @@ impl NodeConfig {
                 "performance.replication_window must be at most {MAX_REPLICATION_WINDOW}"
             ));
         }
-        if self.performance.wal_group_entries.get() > MAX_IN_FLIGHT {
+        if self.performance.wal_queue_entries.get() > MAX_QUEUE_ENTRIES {
             return Err(format!(
-                "performance.wal_group_entries must be at most {MAX_IN_FLIGHT}"
+                "performance.wal_queue_entries must be at most {MAX_QUEUE_ENTRIES}"
+            ));
+        }
+        if self.performance.wal_group_entries > self.performance.wal_queue_entries {
+            return Err("performance.wal_group_entries must not exceed wal_queue_entries".into());
+        }
+        if self.performance.wal_group_delay_us > MAX_WAL_GROUP_DELAY_US {
+            return Err(format!(
+                "performance.wal_group_delay_us must be at most {MAX_WAL_GROUP_DELAY_US}"
             ));
         }
         if self.node_id == 0 {
@@ -284,20 +299,26 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplication_window = 32\nwal_group_entries = 16"
+            "{UNICAST}\n[performance]\nreplication_window = 1024\nwal_queue_entries = 4096\nwal_group_entries = 512\nwal_group_delay_us = 1000"
         ))
         .unwrap();
         config.validate().unwrap();
-        assert_eq!(config.performance.replication_window.get(), 32);
-        assert_eq!(config.performance.wal_group_entries.get(), 16);
+        assert_eq!(config.performance.replication_window.get(), 1024);
+        assert_eq!(config.performance.wal_queue_entries.get(), 4096);
+        assert_eq!(config.performance.wal_group_entries.get(), 512);
+        assert_eq!(config.performance.wal_group_delay_us, 1000);
 
-        for key in ["replication_window", "wal_group_entries"] {
+        for (key, invalid) in [
+            ("replication_window", 1025),
+            ("wal_queue_entries", 4097),
+            ("wal_group_entries", 65),
+        ] {
             assert!(
                 toml::from_str::<NodeConfig>(&format!("{UNICAST}\n[performance]\n{key} = 0"))
                     .is_err()
             );
             let too_large: NodeConfig =
-                toml::from_str(&format!("{UNICAST}\n[performance]\n{key} = 65")).unwrap();
+                toml::from_str(&format!("{UNICAST}\n[performance]\n{key} = {invalid}")).unwrap();
             assert!(too_large.validate().unwrap_err().contains(key));
         }
     }

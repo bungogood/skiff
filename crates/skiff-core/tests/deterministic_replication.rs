@@ -243,8 +243,19 @@ fn durable_commit_requests_apply_without_advancing_applied_index() {
 
     let effects = node.step(initial_durable(3));
     assert_eq!(
-        effects.last(),
-        Some(&Effect::Apply(vec![entry(1), entry(2), entry(3)]))
+        effects,
+        [
+            Effect::Send {
+                recipient: 1,
+                message: Message::AppendResponse {
+                    term: 1,
+                    accepted: true,
+                    match_index: 3,
+                    retry_index: 4,
+                },
+            },
+            Effect::Apply(vec![entry(1), entry(2), entry(3)]),
+        ]
     );
     assert_eq!(node.commit_index(), 3);
     assert_eq!(node.apply_requested_index(), 3);

@@ -15,7 +15,7 @@ use skiff_transport::{
 use crate::telemetry::Telemetry;
 
 mod persistence;
-pub(crate) use persistence::{MAX_IN_FLIGHT, Writer};
+pub(crate) use persistence::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, Writer};
 use persistence::{Persistence, Write};
 
 const RECEIVE_BATCH: usize = 64;
@@ -304,7 +304,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
 
             self.flush_outbound()?;
-            self.receive()?;
+            let receive_batch_full = self.receive()?;
             let now = Instant::now();
             if self.node.role() == Role::Leader {
                 if now >= self.heartbeat_deadline {
@@ -318,6 +318,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
             } else if now >= self.election_deadline && self.storage.ready() {
                 self.deliver(Event::ElectionTimeout)?;
+            }
+            if receive_batch_full && self.storage.ready() {
+                continue;
             }
             let wait = end.map_or(IDLE_SLEEP, |deadline| {
                 IDLE_SLEEP.min(deadline.saturating_duration_since(Instant::now()))
@@ -334,17 +337,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         &self.application
     }
 
-    fn receive(&mut self) -> Result<(), RuntimeError> {
+    fn receive(&mut self) -> Result<bool, RuntimeError> {
         if self.storage.ready() && self.inbound.is_empty() {
             self.inbound = match self
                 .transport
                 .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
             {
                 Ok(received) => received.into(),
-                Err(TransportError::WouldBlock) => return Ok(()),
+                Err(TransportError::WouldBlock) => return Ok(false),
                 Err(error) => return Err(RuntimeError::new(format!("receive failed: {error}"))),
             };
         }
+        let full = self.inbound.len() == RECEIVE_BATCH;
         while self.storage.ready()
             && let Some(datagram) = self.inbound.pop_front()
         {
@@ -363,7 +367,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.telemetry.message_received();
             self.deliver(Event::Received { from, message })?;
         }
-        Ok(())
+        Ok(full)
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
@@ -576,6 +580,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(());
         }
 
+        // A large replication effect can exceed the queue even on a writable
+        // socket. Send the queued prefix before applying the backlog limit.
+        if self.outbound.len() >= MAX_OUTBOUND_DATAGRAMS
+            || self.outbound_bytes.saturating_add(frame.len()) > MAX_OUTBOUND_BYTES
+        {
+            self.flush_outbound()?;
+        }
         if self.outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
             return Err(RuntimeError::new(format!(
                 "outbound datagram limit exceeded: {} >= {MAX_OUTBOUND_DATAGRAMS}",

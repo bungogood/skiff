@@ -4,6 +4,7 @@ mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
@@ -43,6 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             UdpTransport::bind_multicast_v4(config.bind, group, interface)?,
         ),
     };
+    if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
+        transport.set_buffer_sizes(bytes.get())?;
+    }
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
     let recovered = Storage::recovered_state(&storage);
     let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?
@@ -52,7 +56,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = Runtime::new(
         node,
         transport,
-        Writer::spawn(storage, config.performance.wal_group_entries)?,
+        Writer::spawn(
+            storage,
+            config.performance.wal_queue_entries,
+            config.performance.wal_group_entries,
+            Duration::from_micros(config.performance.wal_group_delay_us),
+        )?,
         peers,
         RuntimeConfig {
             election_timeout: (election_min, election_max),

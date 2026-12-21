@@ -115,13 +115,15 @@ traffic. TCP remains a separate future profile and is not composed with UDP.
 `skiff-node` selects exactly one UDP profile per run. It recovers `Node` from
 `Storage`, checks datagram sources against configured peer addresses,
 executes persistence/send/timer/application effects,
-and feeds completions back into core. A single writer thread owns `FileStorage`
-and allows at most 64 outstanding writes, including work in progress and
-completions the runtime has yet to consume. It batches already queued,
-consecutive appends for the same revision without a batching delay. Each
-batch reports one cumulative durable index, and a storage failure stops the
-node before it sends dependent replies. The synchronous driver remains
-available to the deterministic test harness.
+and feeds completions back into core. A single writer thread owns `FileStorage`.
+Its bounded queue counts work in progress and completions the runtime has yet
+to consume. It batches consecutive appends for the same revision. By default
+it takes only writes already queued; an optional delay can collect a larger
+group. The writer never waits to fill a group once it sees a barrier. Each
+batch reports one cumulative durable index, and a follower emits at most one
+success response for that completion. A storage failure stops the node
+before it sends dependent replies. The synchronous driver remains available
+to the deterministic test harness.
 
 Hard-state writes and suffix replacement are ordered barriers. The runtime
 retains local proposals and the remainder of its receive batch when it hits
@@ -227,15 +229,34 @@ heartbeat_ms = 100
 ```
 
 For throughput comparisons, use `[performance]` to set the leader's per-peer
-replication window and each node's maximum entries per WAL group. Both accept
-1–64. The writer batches only work already queued and can have up to 64
-outstanding writes regardless of group size. Defaults:
+replication window (1–1,024 entries), each node's outstanding write limit
+(1–4,096), and its maximum entries per WAL group (up to the outstanding
+write limit). Defaults:
 
 ```toml
 [performance]
 replication_window = 8
+wal_queue_entries = 64
 wal_group_entries = 64
+wal_group_delay_us = 0
 ```
+
+A larger-group test profile can use:
+
+```toml
+[performance]
+replication_window = 1024
+wal_queue_entries = 4096
+wal_group_entries = 512
+wal_group_delay_us = 1000
+udp_socket_buffer_bytes = 4194304
+```
+
+`wal_group_delay_us` bounds how long the writer waits for another entry after
+starting a group, up to 10 ms. The optional socket buffer setting requests
+that size in both directions; the kernel can cap it. When the runtime reads a
+full receive batch and has room for more writes, it polls again without a
+1 ms idle wait.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

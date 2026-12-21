@@ -17,23 +17,19 @@ impl Node {
         let context = self.ack_context();
         match &mut self.role {
             RoleState::Follower(Some(progress)) => {
-                let leader = progress.leader;
-                let term = self.hard_state.current_term;
-                progress.pending_ack_indexes.retain(|&through| {
+                let indexes = &mut progress.pending_ack_indexes;
+                let ready = indexes.partition_point(|&through| through <= index);
+                if let Some(&through) = indexes[..ready].last() {
+                    indexes.drain(..ready);
                     let matched = MatchedAppend {
-                        leader,
-                        term,
+                        leader: progress.leader,
+                        term: self.hard_state.current_term,
                         through,
                     };
-                    match append_ack(matched, context) {
-                        AppendAck::Wait => true,
-                        AppendAck::Discard => false,
-                        AppendAck::Send(effect) => {
-                            effects.push(effect);
-                            false
-                        }
+                    if let AppendAck::Send(effect) = append_ack(matched, context) {
+                        effects.push(effect);
                     }
-                });
+                }
                 effects.extend(self.advance_follower_commit());
             }
             RoleState::Leader(_) => {

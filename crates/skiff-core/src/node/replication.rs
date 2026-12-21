@@ -203,8 +203,11 @@ impl Node {
                 effects.extend(self.advance_follower_commit());
             }
             AppendAck::Wait => {
-                if !progress.pending_ack_indexes.contains(&through) {
-                    progress.pending_ack_indexes.push(through);
+                let indexes = &mut progress.pending_ack_indexes;
+                if indexes.last().is_none_or(|&last| last < through) {
+                    indexes.push(through);
+                } else if let Err(position) = indexes.binary_search(&through) {
+                    indexes.insert(position, through);
                 }
                 if let Some(entry) = new_entry {
                     effects.push(Effect::PersistLog {

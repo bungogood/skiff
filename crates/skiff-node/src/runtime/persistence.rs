@@ -1,5 +1,5 @@
 use std::num::NonZeroUsize;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,8 @@ use crate::telemetry::Telemetry;
 
 // Bounds all submitted writes, including the batch being synced and
 // completions the runtime has not processed yet.
-pub(crate) const MAX_IN_FLIGHT: usize = 64;
+pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 64;
+pub(crate) const MAX_QUEUE_ENTRIES: usize = 4096;
 
 pub(crate) enum Write {
     HardState(HardState),
@@ -77,17 +78,21 @@ pub(crate) struct Writer {
     requests: SyncSender<Write>,
     completions: Receiver<Result<Completion, RuntimeError>>,
     pending: usize,
+    queue_entries: usize,
     barrier: bool,
 }
 
 impl Writer {
     pub(crate) fn spawn<S: Storage + Send + 'static>(
         mut storage: S,
+        queue_entries: NonZeroUsize,
         group_entries: NonZeroUsize,
+        group_delay: Duration,
     ) -> std::io::Result<Self> {
-        let group_entries = group_entries.get().min(MAX_IN_FLIGHT);
-        let (requests, incoming) = mpsc::sync_channel(MAX_IN_FLIGHT);
-        let (outgoing, completions) = mpsc::sync_channel(MAX_IN_FLIGHT);
+        let queue_entries = queue_entries.get();
+        let group_entries = group_entries.get().min(queue_entries);
+        let (requests, incoming) = mpsc::sync_channel(queue_entries);
+        let (outgoing, completions) = mpsc::sync_channel(queue_entries);
         thread::Builder::new()
             .name("skiff-storage".into())
             .spawn(move || {
@@ -96,17 +101,30 @@ impl Writer {
                 while let Some(write) = next.take().or_else(|| incoming.recv().ok()) {
                     let result = match write {
                         Write::Append(revision, entry) => {
+                            let started = Instant::now();
                             batch.push(entry);
                             while batch.len() < group_entries {
-                                match incoming.try_recv() {
-                                    Ok(Write::Append(other, entry)) if other == revision => {
+                                let request = match incoming.try_recv() {
+                                    Ok(write) => Some(write),
+                                    Err(TryRecvError::Empty) => {
+                                        let remaining =
+                                            group_delay.saturating_sub(started.elapsed());
+                                        if remaining.is_zero() {
+                                            break;
+                                        }
+                                        incoming.recv_timeout(remaining).ok()
+                                    }
+                                    Err(TryRecvError::Disconnected) => break,
+                                };
+                                match request {
+                                    Some(Write::Append(other, entry)) if other == revision => {
                                         batch.push(entry);
                                     }
-                                    Ok(write) => {
+                                    Some(write) => {
                                         next = Some(write);
                                         break;
                                     }
-                                    Err(_) => break,
+                                    None => break,
                                 }
                             }
                             let result = persist_appends(&mut storage, revision, &batch);
@@ -125,6 +143,7 @@ impl Writer {
             requests,
             completions,
             pending: 0,
+            queue_entries,
             barrier: false,
         })
     }
@@ -150,7 +169,7 @@ impl Persistence for Writer {
     }
 
     fn ready(&self) -> bool {
-        !self.barrier && self.pending < MAX_IN_FLIGHT
+        !self.barrier && self.pending < self.queue_entries
     }
 
     fn pending(&self) -> usize {
@@ -220,4 +239,56 @@ fn persist_appends(
         durable: Some(through),
         writes: batch.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use skiff_storage::MemoryStorage;
+
+    use super::*;
+
+    #[test]
+    fn a_barrier_closes_a_partial_group_without_waiting_for_the_deadline() {
+        let mut writer = Writer::spawn(
+            MemoryStorage::default(),
+            16.try_into().unwrap(),
+            8.try_into().unwrap(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        for index in 1..=2 {
+            writer
+                .submit(Write::Append(
+                    LogRevision::INITIAL,
+                    Entry {
+                        index,
+                        term: 1,
+                        command: Bytes::new(),
+                    },
+                ))
+                .unwrap();
+        }
+        let state = HardState {
+            current_term: 2,
+            voted_for: None,
+        };
+        writer.submit(Write::HardState(state)).unwrap();
+        assert!(!writer.ready());
+
+        let timeout = Duration::from_secs(5);
+        let completion = writer.poll(timeout).unwrap().unwrap();
+        assert_eq!(completion.writes, 2);
+        assert_eq!(
+            completion.event,
+            Event::LogDurable {
+                revision: LogRevision::INITIAL,
+                through: 2,
+            }
+        );
+        assert!(!writer.ready());
+        let completion = writer.poll(timeout).unwrap().unwrap();
+        assert_eq!(completion.event, Event::HardStatePersisted(state));
+        assert!(writer.ready());
+    }
 }

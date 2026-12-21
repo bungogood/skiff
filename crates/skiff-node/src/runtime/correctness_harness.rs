@@ -680,9 +680,8 @@ fn log_sync_failure_prevents_dependent_append_messages() {
 
 #[test]
 fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
-    use super::persistence::MAX_IN_FLIGHT;
-
     const GROUP_ENTRIES: usize = 8;
+    const QUEUE_ENTRIES: usize = 128;
     for fail_sync in [false, true] {
         let network = SimulatedNetwork::default();
         let inline = failing_runtime(&network, false);
@@ -696,7 +695,13 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         let mut runtime = Runtime::new(
             inline.node,
             inline.transport,
-            Writer::spawn(storage, GROUP_ENTRIES.try_into().unwrap()).unwrap(),
+            Writer::spawn(
+                storage,
+                QUEUE_ENTRIES.try_into().unwrap(),
+                GROUP_ENTRIES.try_into().unwrap(),
+                Duration::ZERO,
+            )
+            .unwrap(),
             inline.peers,
             runtime_config(),
             Telemetry::default(),
@@ -721,14 +726,14 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         let command = Bytes::from_static(b"pending");
         assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
         started.recv_timeout(timeout).unwrap();
-        for _ in 1..MAX_IN_FLIGHT {
+        for _ in 1..QUEUE_ENTRIES {
             assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
         }
         assert_eq!(
             runtime.submit_proposal(command.clone()).unwrap(),
             Some(command)
         );
-        assert_eq!(runtime.node.log().len(), MAX_IN_FLIGHT);
+        assert_eq!(runtime.node.log().len(), QUEUE_ENTRIES);
         assert_eq!(runtime.node.durable_index(), 0);
 
         runtime.heartbeat_deadline = Instant::now();
@@ -763,9 +768,9 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         } else {
             assert!(runtime.poll_storage(timeout).unwrap());
             assert_eq!(runtime.node.durable_index(), 1);
-            for through in (1 + GROUP_ENTRIES..MAX_IN_FLIGHT)
+            for through in (1 + GROUP_ENTRIES..QUEUE_ENTRIES)
                 .step_by(GROUP_ENTRIES)
-                .chain([MAX_IN_FLIGHT])
+                .chain([QUEUE_ENTRIES])
             {
                 assert!(runtime.poll_storage(timeout).unwrap());
                 assert_eq!(runtime.node.durable_index(), through as u64);

@@ -14,9 +14,9 @@ under the same quorum and durability rules.
   failures through the worker and stop before sending dependent replies.
 - [x] Batch consecutive queued appends and report one cumulative durable index
   per sync. Test delayed completions, queue saturation, and failed syncs.
-- [ ] Coalesce ready follower ACKs within one leader and term without
-  acknowledging beyond the matched durable prefix. Test writer ordering across
-  leader changes and replacement during catch-up.
+- [x] Coalesce ready follower ACKs within one leader and term without
+  acknowledging beyond the matched durable prefix.
+- [ ] Test writer ordering across leader changes and replacement during catch-up.
 - [x] Pipeline replication with a bounded per-peer window. Track sent
   positions separately from confirmed matches, and test that loss and reordering
   cannot either strand a follower or turn a retry into durability evidence.
