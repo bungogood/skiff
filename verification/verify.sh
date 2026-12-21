@@ -11,6 +11,7 @@ roots='crate::node::recovery::validate_recovered_entry,crate::node::recovery::va
 roots+=',crate::node::progress::follower_commit_index'
 roots+=',crate::node::progress::leader_commit_candidate'
 roots+=',crate::node::append_ack::append_ack'
+roots+=',crate::node::receipt::advance_received,crate::node::receipt::retry_after'
 "$CHARON" cargo --preset=aeneas \
     --start-from "$roots" \
     --dest-file "$PWD/target/generated.llbc" -- --locked -p skiff-core --lib

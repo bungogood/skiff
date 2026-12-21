@@ -74,6 +74,11 @@ pub enum Message {
         match_index: LogIndex,
         retry_index: LogIndex,
     },
+    /// A matching prefix retained in memory. This is not a durable ACK.
+    AppendReceipt {
+        term: Term,
+        through: LogIndex,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +86,8 @@ pub enum Event {
     Campaign,
     ElectionTimeout,
     HeartbeatTimeout,
+    /// Flushes an advisory receipt after processing a receive batch.
+    ReportReceipts,
     Received {
         from: NodeId,
         message: Message,

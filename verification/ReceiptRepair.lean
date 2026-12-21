@@ -1,11 +1,35 @@
 module
 
-public import Mathlib.Data.Nat.Basic
+public import Generated
 import Mathlib.Util.AssertNoSorry
 
 @[expose] public section
 
 namespace Skiff.ReceiptRepair
+
+open Aeneas Aeneas.Std
+
+-- These specifications check the extracted Rust helpers. The peer model
+-- below additionally explores explicit clock deadlines and incarnation changes.
+theorem rust_received_spec (previous sent through : U64) :
+    ∃ next,
+      Skiff.node.receipt.advance_received previous sent through = .ok next ∧
+      next.val = (if through.val ≤ sent.val then max previous.val through.val else previous.val) := by
+  by_cases unsent : sent.val < through.val
+  · exact ⟨previous, by simp [Skiff.node.receipt.advance_received, unsent],
+      by simp [Nat.not_le.mpr unsent]⟩
+  · let next := core.cmp.impls.OrdU64.max previous through
+    exact ⟨next, by simp [Skiff.node.receipt.advance_received, unsent, next],
+      by simp [Nat.le_of_not_gt unsent, next]⟩
+
+theorem rust_retry_spec (durable received : U64) (fresh : Bool) :
+    ∃ after,
+      Skiff.node.receipt.retry_after durable received fresh = .ok after ∧
+      after.val = if fresh then max durable.val received.val else durable.val := by
+  cases fresh
+  · exact ⟨durable, by simp [Skiff.node.receipt.retry_after], by simp⟩
+  · let after := core.cmp.impls.OrdU64.max durable received
+    exact ⟨after, by simp [Skiff.node.receipt.retry_after, after], by simp [after]⟩
 
 /-- Sender-side progress for one peer in one leader's log stream. `incarnation`
 changes on receiver restart. A different leader or log stream starts a new `Peer`. -/
@@ -178,6 +202,8 @@ example :
   decide
 
 assert_no_sorry initial_valid
+assert_no_sorry rust_received_spec
+assert_no_sorry rust_retry_spec
 assert_no_sorry step_preserves_valid
 assert_no_sorry receipt_never_advances_durability
 assert_no_sorry durability_never_regresses

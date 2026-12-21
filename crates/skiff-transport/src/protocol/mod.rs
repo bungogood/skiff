@@ -24,12 +24,13 @@ pub const MAX_ENTRIES: usize = 1;
 
 const HEADER_BYTES_U16: u16 = 64;
 const MAGIC: [u8; 4] = *b"SKIF";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 const REQUEST_VOTE_KIND: u8 = 1;
 const VOTE_RESPONSE_KIND: u8 = 2;
 const APPEND_ENTRIES_KIND: u8 = 3;
 const APPEND_RESPONSE_KIND: u8 = 4;
+const APPEND_RECEIPT_KIND: u8 = 5;
 const CHECKSUM_OFFSET: usize = 56;
 
 #[repr(C)]
@@ -170,6 +171,11 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
             header.field_0 = U64::new(*match_index);
             header.field_1 = U64::new(*retry_index);
         }
+        Message::AppendReceipt { term, through } => {
+            header.kind = APPEND_RECEIPT_KIND;
+            header.term = U64::new(*term);
+            header.field_0 = U64::new(*through);
+        }
     }
 
     bytes[..HEADER_BYTES].copy_from_slice(header.as_bytes());
@@ -261,9 +267,20 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
                 retry_index: field_1,
             })
         }
-        REQUEST_VOTE_KIND | VOTE_RESPONSE_KIND | APPEND_ENTRIES_KIND | APPEND_RESPONSE_KIND => {
-            Err(Error::InvalidFields)
+        APPEND_RECEIPT_KIND
+            if flags == 0
+                && entry_count == 0
+                && field_1 == 0
+                && field_2 == 0
+                && bytes.len() == HEADER_BYTES =>
+        {
+            Ok(Message::AppendReceipt {
+                term,
+                through: field_0,
+            })
         }
+        REQUEST_VOTE_KIND | VOTE_RESPONSE_KIND | APPEND_ENTRIES_KIND | APPEND_RESPONSE_KIND
+        | APPEND_RECEIPT_KIND => Err(Error::InvalidFields),
         _ => Err(Error::UnknownKind),
     }
 }

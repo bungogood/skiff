@@ -114,6 +114,22 @@ fn append_responses_round_trip_all_progress_fields() {
 }
 
 #[test]
+fn append_receipt_is_a_distinct_header_only_frame() {
+    let message = Message::AppendReceipt {
+        term: 12,
+        through: 87,
+    };
+    let encoded = encode(&message).unwrap();
+    assert_eq!(encoded.len(), HEADER_BYTES);
+    assert_eq!(decode(encoded.clone()), Ok(message));
+    let malformed = edit(encoded, |bytes| {
+        bytes[12] = 1;
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode(malformed), Err(Error::InvalidFields));
+}
+
+#[test]
 fn largest_single_entry_command_fills_the_datagram() {
     let message = Message::AppendEntries {
         term: 9,

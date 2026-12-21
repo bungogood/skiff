@@ -244,6 +244,7 @@ write limit). Defaults:
 ```toml
 [performance]
 replicate_before_sync = false
+append_receipts = false
 replication_window = 8
 wal_queue_entries = 64
 wal_group_entries = 64
@@ -263,6 +264,8 @@ udp_socket_buffer_bytes = 4194304
 
 Set `replicate_before_sync = true` to test overlapping network replication with
 the leader's local sync, using the same window, WAL groups, and commit contract.
+Set `append_receipts = true` on followers (or all voters) to test sending
+volatile receive watermarks alongside durable acknowledgements.
 
 `wal_group_delay_us` bounds how long the writer waits for another entry after
 starting a group, up to 10 ms. The optional socket buffer setting requests
@@ -295,6 +298,17 @@ median throughput from **0.546 to 0.616 Gbps** and reduced admission-to-commit
 p50 from **521 to 443 ms** and p99 from **817 to 763 ms**. These were three
 Mac loopback runs per format with the same transport and queue settings.
 
+An instrumented three-node run of the single-sync bulk profile compared
+receipts off and on (three 65,536-entry bursts per setting, 1,368-byte
+commands, 100 ms heartbeat). Median leader data sends above the 131,072 required
+unicast deliveries fell from **57,178 to 43,008**. The two followers together
+sent a median **2,262 receipts**, while successful durable responses dropped
+from **57,448 to 42,625**. No append was rejected and all nodes applied the
+full log in all six runs. Median committed goodput was **0.612 vs 0.678 Gbps**,
+and admission-to-apply p99 was **761 vs 580 ms**. One enabled run fell to
+**0.259 Gbps** and **1,812 ms p99** with more retries than any disabled run.
+This short loopback result leaves receipts opt-in pending a sustained test.
+
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:
 
@@ -323,6 +337,7 @@ Implemented:
 - durable term and vote transitions before dependent sends;
 - elections and role changes in the same state machine as replication;
 - durable follower acknowledgements;
+- cumulative volatile receipts to suppress retries for one heartbeat tick;
 - durable replacement of conflicting uncommitted suffixes;
 - current-term quorum commit;
 - explicit application completion;
@@ -451,16 +466,22 @@ or mismatched bytes. In particular, later media damage to the newest batch can
 be indistinguishable from an interrupted sync. The model does not prove the
 Rust parser, filesystem behavior, segment rotation, or term/vote persistence.
 
-[`ReceiptRepair.lean`](../verification/ReceiptRepair.lean) is a separate executable
-model for a proposed UDP repair policy. A receipt names a validated prefix
-retained in memory and temporarily suppresses retries; only a matched durable
-Raft ACK advances the durable position. Lean checks the watermark ordering,
-rejects stale or unsent feedback, and proves that duplicate receipts cannot
-extend the retry deadline. When receipts expire or the receiver restarts,
-repair can begin immediately after the durable position. The model assumes
-that the runtime identifies the active log stream and receiver incarnation,
-and uses a local monotonic clock. It is not yet connected to the Rust
-transport or a proof of delivery under packet loss.
+UDP wire version 3 adds a 64-byte `AppendReceipt` frame. A follower can send
+one cumulative receipt after a receive batch when its matched prefix advances
+ahead of disk. An in-term receipt within the leader's sent window can suppress
+retransmission of that prefix for one retry tick. A duplicate cannot rearm
+that hint. A delayed pre-restart receipt can still suppress a tick; without
+fresh progress, the retry after that starts at the durable match. Only a
+successful durable Raft ACK advances that match or frees replication credits.
+Wire versions 2 and 3 cannot be mixed.
+
+[`ReceiptRepair.lean`](../verification/ReceiptRepair.lean) checks the extracted
+Rust watermark update and retry cutoff. It also models a broader policy with
+explicit receiver incarnations and deadlines, proving that only a durable ACK
+advances durability, duplicate receipts cannot extend the deadline, and
+expired hints cannot suppress repair. The Rust policy uses the next retry tick
+instead of a wall-clock deadline. These checks do not prove end-to-end
+delivery under loss.
 
 `Node::step` and `Node::recover` remain the public boundary. Aeneas translates
 private functions, and Lean's history stays outside runtime state. The

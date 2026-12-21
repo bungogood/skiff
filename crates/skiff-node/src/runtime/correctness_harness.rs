@@ -9,7 +9,9 @@ use bytes::Bytes;
 use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role, Term};
 use skiff_storage::{MemoryStorage, Storage};
 use skiff_transport::protocol;
-use skiff_transport::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
+use skiff_transport::{
+    Datagram, DatagramTransport, PendingDatagram, SimulatedNetwork, SimulatedTransport,
+};
 
 use super::{Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer};
 use crate::telemetry::Telemetry;
@@ -276,6 +278,7 @@ fn runtime_config() -> RuntimeConfig {
         heartbeat_interval: Duration::from_millis(25),
         transport_profile: TransportProfile::UdpUnicast,
         replicate_before_sync: false,
+        append_receipts: false,
     }
 }
 
@@ -677,6 +680,97 @@ fn log_sync_failure_prevents_dependent_append_messages() {
     assert!(network.pending().is_empty());
     assert_eq!(runtime.node.durable_index(), 0);
     assert_eq!(runtime.node.log().len(), 1);
+}
+
+#[test]
+fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
+    let network = SimulatedNetwork::default();
+    let inline = failing_runtime(&network, false);
+    let (sync_started, started) = mpsc::channel();
+    let (release, sync_release) = mpsc::channel();
+    let storage = FailingStorage {
+        first_sync: Some((sync_started, sync_release)),
+        ..inline.storage
+    };
+    let follower = "127.0.0.1:19201".parse().unwrap();
+    let mut leader = network.bind(inline.peers[&2]).unwrap();
+    let mut runtime = Runtime::new(
+        inline.node,
+        inline.transport,
+        Writer::spawn(
+            storage,
+            8_usize.try_into().unwrap(),
+            8_usize.try_into().unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap(),
+        inline.peers,
+        RuntimeConfig {
+            append_receipts: true,
+            ..runtime_config()
+        },
+        Telemetry::default(),
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let append = |index: LogIndex| Message::AppendEntries {
+        term: 1,
+        prev_log_index: index.saturating_sub(1),
+        prev_log_term: u64::from(index > 1),
+        leader_commit: 0,
+        entry: (index != 0).then(|| Entry {
+            index,
+            term: 1,
+            command: Bytes::from_static(b"command"),
+        }),
+    };
+    runtime
+        .deliver(Event::Received {
+            from: 2,
+            message: append(0),
+        })
+        .unwrap();
+    assert!(runtime.poll_storage(timeout).unwrap());
+    for packet in network.pending() {
+        network.drop_datagram(packet.id).unwrap();
+    }
+
+    let frames = [1, 2].map(|index| protocol::encode(&append(index)).unwrap());
+    let datagrams = frames.each_ref().map(|frame| Datagram {
+        destination: follower,
+        bytes: frame,
+    });
+    assert_eq!(leader.try_send(&datagrams).unwrap(), 2);
+    for packet in network.pending() {
+        network.deliver(packet.id).unwrap();
+    }
+
+    runtime.receive().unwrap();
+    started.recv_timeout(timeout).unwrap();
+    assert_eq!(runtime.node.durable_index(), 0);
+    let pending = network.pending();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        protocol::decode(pending[0].bytes.clone()).unwrap(),
+        Message::AppendReceipt {
+            term: 1,
+            through: 2
+        }
+    );
+
+    release.send(()).unwrap();
+    while runtime.node.durable_index() < 2 {
+        assert!(runtime.poll_storage(timeout).unwrap());
+    }
+    assert!(network.pending().into_iter().any(|packet| {
+        protocol::decode(packet.bytes).unwrap()
+            == Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 2,
+                retry_index: 3,
+            }
+    }));
 }
 
 #[test]

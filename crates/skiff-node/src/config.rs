@@ -81,6 +81,7 @@ impl Default for Timing {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
+    pub(crate) append_receipts: bool,
     pub(crate) replication_window: NonZeroU16,
     pub(crate) wal_queue_entries: NonZeroUsize,
     pub(crate) wal_group_entries: NonZeroUsize,
@@ -92,6 +93,7 @@ impl Default for Performance {
     fn default() -> Self {
         Self {
             replicate_before_sync: false,
+            append_receipts: false,
             replication_window: Node::DEFAULT_REPLICATION_WINDOW,
             wal_queue_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
             wal_group_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
@@ -301,11 +303,12 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 1024\nwal_queue_entries = 4096\nwal_group_entries = 512\nwal_group_delay_us = 1000"
+            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nappend_receipts = true\nreplication_window = 1024\nwal_queue_entries = 4096\nwal_group_entries = 512\nwal_group_delay_us = 1000"
         ))
         .unwrap();
         config.validate().unwrap();
         assert!(config.performance.replicate_before_sync);
+        assert!(config.performance.append_receipts);
         assert_eq!(config.performance.replication_window.get(), 1024);
         assert_eq!(config.performance.wal_queue_entries.get(), 4096);
         assert_eq!(config.performance.wal_group_entries.get(), 512);

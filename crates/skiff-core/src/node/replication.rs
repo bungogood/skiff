@@ -9,12 +9,15 @@ use super::{
     LogState, Node, PendingWrite, RoleState,
     append_ack::{AppendAck, MatchedAppend, append_ack},
     election::AfterHardStatePersisted,
+    receipt::{advance_received, retry_after},
 };
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
     pub(super) match_index: LogIndex,
     sent_through: LogIndex,
+    received_through: LogIndex,
+    receipt_fresh: bool,
     // Before the common prefix is known, probe one position at a time.
     probe_previous: Option<LogIndex>,
 }
@@ -32,6 +35,7 @@ pub(super) struct FollowerProgress {
     pub(super) matched_index: LogIndex,
     pub(super) requested_commit: LogIndex,
     pub(super) pending_ack_indexes: Vec<LogIndex>,
+    reported_receipt: LogIndex,
 }
 
 impl FollowerProgress {
@@ -41,6 +45,7 @@ impl FollowerProgress {
             matched_index: 0,
             requested_commit: 0,
             pending_ack_indexes: Vec::new(),
+            reported_receipt: 0,
         }
     }
 }
@@ -177,6 +182,7 @@ impl Node {
         progress.matched_index = 0;
         progress.requested_commit = 0;
         progress.pending_ack_indexes.clear();
+        progress.reported_receipt = 0;
         self.finish_append(index, pending.leader_commit, None)
     }
 
@@ -220,6 +226,46 @@ impl Node {
             AppendAck::Discard => {}
         }
         effects
+    }
+
+    pub(super) fn report_receipt(&mut self) -> Vec<Effect> {
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            return Vec::new();
+        };
+        let through = progress.matched_index;
+        if through <= self.log.durable_index || through <= progress.reported_receipt {
+            return Vec::new();
+        }
+        progress.reported_receipt = through;
+        vec![Effect::Send {
+            recipient: progress.leader,
+            message: Message::AppendReceipt {
+                term: self.hard_state.current_term,
+                through,
+            },
+        }]
+    }
+
+    pub(super) fn append_receipt(
+        &mut self,
+        follower: NodeId,
+        term: Term,
+        through: LogIndex,
+    ) -> Vec<Effect> {
+        if term == self.hard_state.current_term
+            && let RoleState::Leader(peers) = &mut self.role
+            && let Some(progress) = peers.get_mut(&follower)
+            && progress.probe_previous.is_none()
+            && through > progress.match_index
+        {
+            let received =
+                advance_received(progress.received_through, progress.sent_through, through);
+            if received > progress.received_through {
+                progress.received_through = received;
+                progress.receipt_fresh = true;
+            }
+        }
+        Vec::new()
     }
 
     pub(super) fn append_response(
@@ -327,6 +373,8 @@ impl Node {
                     PeerProgress {
                         match_index: 0,
                         sent_through: 0,
+                        received_through: 0,
+                        receipt_fresh: false,
                         probe_previous: (durable != 0).then_some(durable),
                     },
                 )
@@ -440,7 +488,13 @@ impl Node {
         }
 
         let after = if mode == Replicate::Retry {
-            progress.match_index
+            // Consume the hint once so loss, a stalled writer, or a follower
+            // restart cannot keep an undurable prefix out of repair forever.
+            retry_after(
+                progress.match_index,
+                progress.received_through,
+                core::mem::take(&mut progress.receipt_fresh),
+            )
         } else {
             progress.sent_through
         };

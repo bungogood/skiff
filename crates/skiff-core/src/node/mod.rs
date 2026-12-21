@@ -1,6 +1,7 @@
 mod append_ack;
 mod election;
 mod progress;
+mod receipt;
 mod recovery;
 mod replication;
 
@@ -161,6 +162,7 @@ impl Node {
             }
             (None, Event::Campaign | Event::ElectionTimeout) => self.start_campaign(),
             (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(),
+            (None, Event::ReportReceipts) => self.report_receipt(),
             (None, Event::Received { from, message }) => self.receive(from, message),
             (None, Event::LogSubmitted { revision, through }) => {
                 self.log_submitted(revision, through)
@@ -191,6 +193,7 @@ impl Node {
                 match_index,
                 retry_index,
             } => self.append_response(from, term, accepted, match_index, retry_index),
+            Message::AppendReceipt { term, through } => self.append_receipt(from, term, through),
         }
     }
 

@@ -284,6 +284,56 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 }
 
 #[test]
+fn a_receipt_only_skips_a_prefix_for_one_retry() {
+    let mut node = leader();
+    for _ in 0..3 {
+        node.propose(Bytes::from_static(b"command")).unwrap();
+    }
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 3,
+    });
+
+    for (term, through) in [(1, 2), (1, 4), (2, 3)] {
+        assert!(
+            node.step(Event::Received {
+                from: 2,
+                message: Message::AppendReceipt { term, through },
+            })
+            .is_empty()
+        );
+    }
+    assert_eq!(node.role(), Role::Leader);
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
+
+    let retry = node.step(Event::HeartbeatTimeout);
+    assert!(
+        appends(&retry)
+            .filter(|(peer, _, _)| *peer == 2)
+            .map(|(_, _, entry)| entry.unwrap().index)
+            .eq([3])
+    );
+
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendReceipt {
+            term: 1,
+            through: 2,
+        },
+    });
+    let retry = node.step(Event::HeartbeatTimeout);
+    assert!(
+        appends(&retry)
+            .filter(|(peer, _, _)| *peer == 2)
+            .map(|(_, _, entry)| entry.unwrap().index)
+            .eq(1..=3)
+    );
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
+}
+
+#[test]
 fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
     let mut node = leader();
     for _ in 0..20 {

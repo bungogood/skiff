@@ -235,6 +235,39 @@ fn durability_after_a_term_change_only_acknowledges_new_matches() {
 }
 
 #[test]
+fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
+    let mut node = follower();
+    for through in 1..=3 {
+        receive(&mut node, append(Some(entry(through)), 0));
+    }
+    assert_eq!(
+        node.step(Event::ReportReceipts),
+        [Effect::Send {
+            recipient: 1,
+            message: Message::AppendReceipt {
+                term: 1,
+                through: 3
+            },
+        }]
+    );
+    assert!(node.step(Event::ReportReceipts).is_empty());
+    assert_eq!(node.durable_index(), 0);
+    assert_eq!(
+        node.step(initial_durable(2)),
+        [Effect::Send {
+            recipient: 1,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 2,
+                retry_index: 3,
+            },
+        }]
+    );
+    assert!(node.step(Event::ReportReceipts).is_empty());
+}
+
+#[test]
 fn durable_commit_requests_apply_without_advancing_applied_index() {
     let mut node = follower();
     receive(&mut node, append(Some(entry(1)), 3));

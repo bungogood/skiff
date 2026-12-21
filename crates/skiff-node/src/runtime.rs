@@ -36,6 +36,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) heartbeat_interval: Duration,
     pub(crate) transport_profile: TransportProfile,
     pub(crate) replicate_before_sync: bool,
+    pub(crate) append_receipts: bool,
 }
 
 impl TransportProfile {
@@ -161,6 +162,7 @@ pub(crate) struct Runtime<
     inbound: VecDeque<ReceivedDatagram>,
     submitted_log: Option<Event>,
     replicate_before_sync: bool,
+    append_receipts: bool,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -242,6 +244,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             inbound: VecDeque::new(),
             submitted_log: None,
             replicate_before_sync: config.replicate_before_sync,
+            append_receipts: config.append_receipts,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -364,6 +367,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             };
         }
         let full = self.inbound.len() == RECEIVE_BATCH;
+        let mut saw_append = false;
         while self.storage.ready()
             && let Some(datagram) = self.inbound.pop_front()
         {
@@ -380,7 +384,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 continue;
             };
             self.telemetry.message_received();
+            if self.append_receipts
+                && let Message::AppendEntries { .. } = message
+            {
+                saw_append = true;
+            }
             self.deliver(Event::Received { from, message })?;
+        }
+        if saw_append {
+            self.deliver(Event::ReportReceipts)?;
         }
         Ok(full)
     }
@@ -748,6 +760,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
+                append_receipts: false,
             },
             Telemetry::default(),
         )
@@ -773,6 +786,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
+                append_receipts: false,
             },
             Telemetry::default(),
         )
@@ -927,6 +941,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: profile,
                 replicate_before_sync: false,
+                append_receipts: false,
             },
             Telemetry::default(),
         )
