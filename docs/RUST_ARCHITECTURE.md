@@ -60,11 +60,17 @@ reads. `FileStorage` combines the segmented WAL and hard-state file and publishe
 a synchronized initialization manifest so missing WAL segments are fatal rather
 than interpreted as a fresh node.
 
-The segmented WAL uses checksummed records and alternating durable header
-generations. Record bytes are synchronized before the header generation that
-publishes their durable prefix. Recovery rejects corruption inside that prefix
-and ignores bytes beyond it. Linux uses `posix_fallocate`; macOS attempts
-`F_PREALLOCATE` before setting the segment length.
+One sync flushes both the WAL records and the alternate header. The header
+names the durable prefix and includes a checksum of the ordered record
+checksums appended since the previous checkpoint. Recovery validates each
+record and the batch checksum. If the newest header of the active segment
+reached disk alongside an incomplete batch, recovery can fall back to the
+verified previous header at the start of that batch.
+
+Before reusing space, recovery syncs the chosen checkpoint, invalidates the
+other slot, and syncs that invalidation. Existing version 1 data directories
+are rejected; use fresh directories. Linux uses `posix_fallocate`; macOS
+attempts `F_PREALLOCATE` before setting segment length.
 
 For a conflict above the known commit index, the follower fences its previous
 appends and requests a durable suffix replacement. The WAL publishes a
@@ -264,12 +270,11 @@ that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
 
-For WAL tuning, `skiff.wal.sync.duration` reports the data and publication-header
-syncs separately (`phase=data` or `phase=header`). It measures the final
-checkpoint of each append group; the group-duration metric also includes
-encoding, writing, and any segment rotation.
+For WAL tuning, `skiff.wal.sync.duration` reports the final checkpoint sync of
+each append group. The group-duration metric also includes encoding, writing,
+and any segment rotation.
 
-A local three-node UDP loopback sweep with 65,536 queued 1,368-byte proposals
+A local three-node UDP loopback sweep of the previous two-sync WAL with 65,536 queued 1,368-byte proposals
 and a fixed 8,192-write queue measured these medians over three runs per profile:
 
 | WAL group cap | Per-peer window | Committed Gbps | Admission-to-commit p99 |
@@ -284,6 +289,11 @@ in the startup input queue. This is a saturated burst on a single filesystem,
 not interactive latency or a prediction for separate RK1 disks. The 2,048
 profile averaged about 6.4 ms in the leader's data sync and 6.5 ms in its header
 sync.
+
+In a paired repeat with the 2,048-entry cap, the single-sync format raised
+median throughput from **0.546 to 0.616 Gbps** and reduced admission-to-commit
+p50 from **521 to 443 ms** and p99 from **817 to 763 ms**. These were three
+Mac loopback runs per format with the same transport and queue settings.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:
@@ -429,17 +439,17 @@ Concrete WAL recovery and socket behavior are checked separately.
 
 `MemoryStorage` models a restart that retains its synced prefix in memory;
 it cannot survive a process exit. The executable uses `FileStorage`.
-`WalPublication.lean` models an append-only WAL segment: until the new header
-is valid, recovery uses the old prefix even when the new record bytes have
-been synced. A newly valid header may expose the batch before `sync` returns.
-Once `sync` returns successfully, the model proves later append checkpoints
-and interruptions preserve the published entries. An explicit Raft suffix
-replacement can remove previously durable entries above the commit index.
-The model assumes prior synced
-bytes survive and recovery selects the newest valid header. Rust tests cover
-reopening a real segment with synced records beyond the published header.
-Header decoding, segment rotation, and term/vote persistence are outside
-this storage proof.
+`WalPublication.lean` models an append where the new header and record bytes
+may reach disk independently. An interrupted checkpoint can expose the
+complete validated batch or leave the old prefix; a successful sync publishes
+the whole batch. A replacement header cannot publish the obsolete suffix when
+the bytes do not match its batch. Rust tests exercise torn headers, partial
+records, stale suffix bytes, rotation, and interrupted truncation.
+
+The model assumes previously synced bytes survive and checksums reject damaged
+or mismatched bytes. In particular, later media damage to the newest batch can
+be indistinguishable from an interrupted sync. The model does not prove the
+Rust parser, filesystem behavior, segment rotation, or term/vote persistence.
 
 `Node::step` and `Node::recover` remain the public boundary. Aeneas translates
 private functions, and Lean's history stays outside runtime state. The

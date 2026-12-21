@@ -8,7 +8,6 @@ use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{Aggregation, PeriodicReader, SdkMeterProvider, Stream};
 use skiff_core::{LogIndex, Node, Role};
-use skiff_storage::CheckpointTiming;
 
 const EXPORT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -156,7 +155,7 @@ impl Telemetry {
             wal_sync_duration_ns: duration_histogram(
                 &meter,
                 "skiff.wal.sync.duration",
-                "Time spent synchronizing WAL data or its published header",
+                "Time spent synchronizing WAL data and its published checkpoint",
             ),
             local_durable_index: index_gauge(
                 &meter,
@@ -262,14 +261,9 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn wal_checkpoint(&self, timing: CheckpointTiming) {
+    pub(crate) fn wal_checkpoint(&self, sync_ns: u64) {
         if let Some(inner) = &self.inner {
-            inner
-                .wal_sync_duration_ns
-                .record(timing.data_sync_ns, &[KeyValue::new("phase", "data")]);
-            inner
-                .wal_sync_duration_ns
-                .record(timing.header_sync_ns, &[KeyValue::new("phase", "header")]);
+            inner.wal_sync_duration_ns.record(sync_ns, &[]);
         }
     }
 

@@ -147,6 +147,10 @@ fn detects_committed_record_corruption() {
         let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
         wal.append_batch(&[entry(1, 100)]).unwrap();
         wal.sync().unwrap();
+        // Make entry 1 part of both headers' prefixes. Corruption of that
+        // prefix must fail even if the most recent batch can be discarded.
+        wal.append_batch(&[entry(2, 100)]).unwrap();
+        wal.sync().unwrap();
     }
     let path = directory.path().join("segment-00000000000000000000.wal");
     let mut file = OpenOptions::new().write(true).open(path).unwrap();

@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crc32c::crc32c_append;
 use skiff_core::{Entry, LogIndex};
 
 use crate::fs::{acquire_lock, duration_ns, sync_directory, sync_with_timing};
-use crate::{CheckpointTiming, Config, Error, Stats};
+use crate::{Config, Error, Stats};
 
 use format::{HEADER_SLOT_BYTES, SegmentHeader, encode_header_slot, encode_record, record_len};
 use segment::{ActiveSegment, PreparedSegment};
@@ -29,7 +30,9 @@ pub struct SegmentedWal {
     durable_index: LogIndex,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
     write_buffer: Vec<u8>,
-    last_checkpoint_timing: Option<CheckpointTiming>,
+    batch_start: u64,
+    batch_crc: u32,
+    last_checkpoint_sync_ns: Option<u64>,
     poisoned: bool,
     stats: Stats,
 }
@@ -59,7 +62,8 @@ impl SegmentedWal {
         } else {
             let mut last = None;
             for (position, (id, path)) in segment_paths.iter().enumerate() {
-                let (header, entries, write_offset) = segment::recover(path)?;
+                let active = position + 1 == segment_paths.len();
+                let (header, entries) = segment::recover(path, active)?;
                 if header.id != *id {
                     return Err(Error::corruption(
                         path,
@@ -83,12 +87,14 @@ impl SegmentedWal {
                     ));
                 }
                 recovered.extend(entries);
-                if position + 1 == segment_paths.len() {
+                if active {
+                    let mut file = segment::reopen(path)?;
+                    segment::stabilize(&mut file, header)?;
                     last = Some(ActiveSegment {
                         id: header.id,
                         first_index: header.first_index,
-                        file: segment::reopen(path)?,
-                        write_offset,
+                        file,
+                        write_offset: header.write_offset,
                         generation: header.generation,
                     });
                 }
@@ -103,12 +109,14 @@ impl SegmentedWal {
             _lock_file: lock_file,
             directory,
             config,
+            batch_start: active.write_offset,
             active,
             last_index,
             durable_index: last_index,
             preparation: None,
             write_buffer: Vec::new(),
-            last_checkpoint_timing: None,
+            batch_crc: 0,
+            last_checkpoint_sync_ns: None,
             poisoned: false,
             stats: Stats::default(),
         };
@@ -131,8 +139,8 @@ impl SegmentedWal {
         self.stats
     }
 
-    pub(crate) fn last_checkpoint_timing(&self) -> Option<CheckpointTiming> {
-        self.last_checkpoint_timing
+    pub(crate) fn last_checkpoint_sync_ns(&self) -> Option<u64> {
+        self.last_checkpoint_sync_ns
     }
 
     /// Appends a contiguous batch without making it durable.
@@ -208,6 +216,8 @@ impl SegmentedWal {
             write_offset: header.write_offset,
             generation: header.generation,
         };
+        self.batch_start = header.write_offset;
+        self.batch_crc = 0;
         self.last_index = header.durable_index;
         self.durable_index = header.durable_index;
         self.append_validated(std::slice::from_ref(entry), u64::from(length))?;
@@ -232,7 +242,8 @@ impl SegmentedWal {
                 if self.write_buffer.len() as u64 + u64::from(length) > available {
                     break;
                 }
-                encode_record(entry, length, &mut self.write_buffer);
+                let checksum = encode_record(entry, length, &mut self.write_buffer);
+                self.batch_crc = crc32c_append(self.batch_crc, &checksum.to_be_bytes());
                 accepted += 1;
             }
 
@@ -294,6 +305,8 @@ impl SegmentedWal {
             self.config.segment_bytes,
         )?;
         self.active = active;
+        self.batch_start = self.active.write_offset;
+        self.batch_crc = 0;
         self.record_fdatasync(activation_sync_ns);
         self.stats.rotations += 1;
         let elapsed = duration_ns(started);
@@ -302,7 +315,7 @@ impl SegmentedWal {
         Ok(())
     }
 
-    fn checkpoint_active(&mut self) -> Result<(), Error> {
+    fn next_checkpoint_header(&self) -> Result<SegmentHeader, Error> {
         let generation = self.active.generation.checked_add(1).ok_or_else(|| {
             Error::corruption(
                 &segment::path(&self.directory, self.active.id),
@@ -310,28 +323,31 @@ impl SegmentedWal {
                 "segment header generation is exhausted",
             )
         })?;
-        let data_sync_ns = sync_with_timing(&self.active.file)?;
-        self.record_fdatasync(data_sync_ns);
-        let header = encode_header_slot(SegmentHeader {
+        Ok(SegmentHeader {
             id: self.active.id,
             first_index: self.active.first_index,
             capacity: self.config.segment_bytes,
             durable_index: self.last_index,
             write_offset: self.active.write_offset,
             generation,
-        });
-        let slot_offset = generation % 2 * HEADER_SLOT_BYTES as u64;
+            batch_start: self.batch_start,
+            batch_crc: self.batch_crc,
+        })
+    }
+
+    fn checkpoint_active(&mut self) -> Result<(), Error> {
+        let header = self.next_checkpoint_header()?;
+        let slot_offset = header.generation % 2 * HEADER_SLOT_BYTES as u64;
         self.active.file.seek(SeekFrom::Start(slot_offset))?;
-        self.active.file.write_all(&header)?;
-        let header_sync_ns = sync_with_timing(&self.active.file)?;
-        self.record_fdatasync(header_sync_ns);
-        self.active.generation = generation;
+        self.active.file.write_all(&encode_header_slot(header))?;
+        let sync_ns = sync_with_timing(&self.active.file)?;
+        self.record_fdatasync(sync_ns);
+        self.active.generation = header.generation;
         self.durable_index = self.last_index;
+        self.batch_start = self.active.write_offset;
+        self.batch_crc = 0;
         self.stats.syncs += 1;
-        self.last_checkpoint_timing = Some(CheckpointTiming {
-            data_sync_ns,
-            header_sync_ns,
-        });
+        self.last_checkpoint_sync_ns = Some(sync_ns);
         Ok(())
     }
 
@@ -363,5 +379,125 @@ impl Drop for SegmentedWal {
         if let Some(preparation) = self.preparation.take() {
             let _ = preparation.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            segment_bytes: 16 * 1024,
+            ..Config::default()
+        }
+    }
+
+    fn entry(index: LogIndex, term: u64) -> Entry {
+        Entry {
+            index,
+            term,
+            command: vec![u8::try_from(term).unwrap(); 32].into(),
+        }
+    }
+
+    // Materialize a crash image in which the new header reached storage.
+    // The test controls which bytes of the batch reached storage with it.
+    fn persist_image_header(wal: &mut SegmentedWal, header: SegmentHeader) {
+        let slot = header.generation % 2 * HEADER_SLOT_BYTES as u64;
+        wal.active.file.seek(SeekFrom::Start(slot)).unwrap();
+        wal.active
+            .file
+            .write_all(&encode_header_slot(header))
+            .unwrap();
+        wal.active.file.sync_data().unwrap();
+    }
+
+    #[test]
+    fn one_sync_checkpoint_recovers_only_a_complete_verified_batch() {
+        for written in 0_u8..8 {
+            let dir = tempdir().unwrap();
+            let prefix = [entry(1, 1)];
+            let batch = [entry(2, 1), entry(3, 1)];
+            let (mut wal, _) = SegmentedWal::open(dir.path(), config()).unwrap();
+            wal.append_batch(&prefix).unwrap();
+            wal.sync().unwrap();
+            assert_eq!(wal.stats().fdatasyncs, 1);
+
+            wal.append_batch(&batch).unwrap();
+            let header = wal.next_checkpoint_header().unwrap();
+            let mut offset = header.batch_start;
+            for (i, record) in batch.iter().enumerate() {
+                if written & (1 << i) == 0 {
+                    wal.active.file.seek(SeekFrom::Start(offset + 8)).unwrap();
+                    wal.active.file.write_all(&[0; 8]).unwrap();
+                }
+                offset += u64::from(record_len(record).unwrap());
+            }
+            persist_image_header(&mut wal, header);
+            if written & 4 == 0 {
+                let slot = header.generation % 2 * HEADER_SLOT_BYTES as u64;
+                wal.active.file.seek(SeekFrom::Start(slot)).unwrap();
+                wal.active.file.write_all(&[0]).unwrap();
+                wal.active.file.sync_data().unwrap();
+            }
+            drop(wal);
+
+            let (mut wal, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+            if written == 7 {
+                assert_eq!(recovered, [&prefix[..], &batch[..]].concat());
+            } else {
+                assert_eq!(recovered, prefix);
+                // Reuse the offsets after fallback, then confirm the old
+                // unpublished tail is absent on the next restart.
+                wal.append_batch(&[entry(2, 2)]).unwrap();
+                wal.sync().unwrap();
+                drop(wal);
+                let (_, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+                assert_eq!(recovered, [entry(1, 1), entry(2, 2)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_torn_replacement_cannot_republish_valid_records_from_the_old_suffix() {
+        let dir = tempdir().unwrap();
+        let old = [entry(1, 1), entry(2, 1)];
+        let (mut wal, _) = SegmentedWal::open(dir.path(), config()).unwrap();
+        wal.append_batch(&old).unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+
+        let cut = truncate::plan(dir.path(), &old[..1]).unwrap();
+        truncate::publish(dir.path(), cut).unwrap();
+        let (mut wal, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+        assert_eq!(recovered, old[..1]);
+
+        let replacement = entry(2, 2);
+        wal.append_batch(std::slice::from_ref(&replacement))
+            .unwrap();
+        let header = wal.next_checkpoint_header().unwrap();
+        // Simulate the new header reaching disk while the corresponding record
+        // write did not. The bytes from the old suffix pass per-record checks.
+        let mut stale = Vec::new();
+        encode_record(&old[1], record_len(&old[1]).unwrap(), &mut stale);
+        wal.active
+            .file
+            .seek(SeekFrom::Start(header.batch_start))
+            .unwrap();
+        wal.active.file.write_all(&stale).unwrap();
+        persist_image_header(&mut wal, header);
+        drop(wal);
+
+        let (mut wal, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+        assert_eq!(recovered, old[..1]);
+        wal.append_batch(std::slice::from_ref(&replacement))
+            .unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+        let (_, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+        assert_eq!(recovered, [old[0].clone(), replacement]);
     }
 }

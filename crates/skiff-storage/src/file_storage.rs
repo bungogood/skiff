@@ -6,11 +6,11 @@ use std::path::Path;
 use skiff_core::{Entry, HardState, LogIndex, RecoveredState};
 
 use crate::fs::sync_directory;
-use crate::{CheckpointTiming, Config, Error, HardStateStore, SegmentedWal, Storage, read_range};
+use crate::{Config, Error, HardStateStore, SegmentedWal, Storage, read_range};
 
 const MANIFEST_FILE_NAME: &str = "storage.manifest";
 const MANIFEST_PREP_FILE_NAME: &str = "storage.manifest.prep";
-const MANIFEST: &[u8] = b"SKIFFSTORAGE\x01";
+const MANIFEST: &[u8] = b"SKIFFSTORAGE\x02";
 
 /// File-backed node storage composed from the segmented WAL and hard-state file.
 pub struct FileStorage {
@@ -58,7 +58,11 @@ fn read_manifest(directory: &Path) -> Result<bool, Error> {
         Err(error) => return Err(error.into()),
     };
     if bytes != MANIFEST {
-        return Err(Error::corruption(&path, 0, "invalid storage manifest"));
+        return Err(Error::corruption(
+            &path,
+            0,
+            "expected a version 2 storage manifest",
+        ));
     }
     Ok(true)
 }
@@ -108,8 +112,8 @@ impl Storage for FileStorage {
         Ok(durable_index)
     }
 
-    fn last_checkpoint_timing(&self) -> Option<CheckpointTiming> {
-        self.wal.last_checkpoint_timing()
+    fn last_checkpoint_sync_ns(&self) -> Option<u64> {
+        self.wal.last_checkpoint_sync_ns()
     }
 
     fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {

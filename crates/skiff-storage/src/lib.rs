@@ -20,13 +20,6 @@ use wal::format::{MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES};
 
 pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 
-/// Time spent in each sync of a successful WAL checkpoint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CheckpointTiming {
-    pub data_sync_ns: u64,
-    pub header_sync_ns: u64,
-}
-
 /// Durable state used to execute [`skiff_core::Node`] persistence effects.
 ///
 /// Log appends are contiguous and become part of recovery only after
@@ -53,8 +46,8 @@ pub trait Storage {
     ///
     /// Returns an implementation-specific storage error.
     fn sync_log(&mut self) -> Result<LogIndex, Self::Error>;
-    /// Returns the phase timings of the latest successful WAL checkpoint, if available.
-    fn last_checkpoint_timing(&self) -> Option<CheckpointTiming> {
+    /// Returns the sync duration of the latest successful WAL checkpoint, if available.
+    fn last_checkpoint_sync_ns(&self) -> Option<u64> {
         None
     }
 

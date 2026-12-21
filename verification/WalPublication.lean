@@ -7,79 +7,75 @@ import Mathlib.Util.AssertNoSorry
 
 namespace Skiff.WalPublication
 
-/-- One active append-only segment, abstracting validated headers to the record count
-of the newest valid generation. The data may contain records beyond that count. -/
-structure Image (Entry : Type) where
-  records : List Entry
-  headerCount : Nat
-
-def recover (image : Image Entry) : List Entry :=
-  image.records.take image.headerCount
-
-private theorem recover_all (records : List Entry) :
-    recover ⟨records, records.length⟩ = records := by
-  change records.take records.length = records
-  exact List.take_length
-
-private theorem recover_at_header (committed tail : List Entry) :
-    recover ⟨committed ++ tail, committed.length⟩ = committed := by
-  change (committed ++ tail).take committed.length = committed
-  simp
-
 inductive Outcome where
   | interrupted
   | returned
 
-/-- The old valid header survives a write to the other slot. A new valid header can
-be visible before the second sync returns, but it is written only after the data
-sync. This abstracts away torn record bytes, assuming torn headers are rejected
-and prior synced bytes survive. The next attempt may overwrite the unpublished tail. -/
-inductive Checkpoint {Entry : Type} (before : Image Entry) (batch : List Entry) :
-    Outcome → Image Entry → Prop where
-  | oldHeader (written : List Entry) (batch_prefix : written <+: batch) :
-      Checkpoint before batch .interrupted
-        ⟨recover before ++ written, (recover before).length⟩
-  | newHeader :
-      Checkpoint before batch .interrupted
-        ⟨recover before ++ batch, (recover before ++ batch).length⟩
-  | returned :
-      Checkpoint before batch .returned
-        ⟨recover before ++ batch, (recover before ++ batch).length⟩
+/-- The candidate header and the new record bytes can reach storage independently.
+The older checkpoint remains valid. Header and batch validation are abstracted
+as a header naming its exact expected records and a comparison with the observed
+ones. This assumes successful syncs survive and damaged or mismatched batches
+do not pass checksum validation. -/
+structure Image (Entry : Type) where
+  stable : List Entry
+  header : Option (List Entry)
+  tail : List Entry
 
-theorem checkpoint_preserves_prefix {before after : Image Entry} {batch : List Entry}
-    {outcome : Outcome} (step : Checkpoint before batch outcome after) :
-    recover before <+: recover after ∧ recover after <+: recover before ++ batch := by
+def recover [DecidableEq Entry] (image : Image Entry) : List Entry :=
+  if image.header = some image.tail then image.stable ++ image.tail else image.stable
+
+inductive Checkpoint (stable batch : List Entry) : Outcome → Image Entry → Prop where
+  | interrupted (header : Bool) (observed : List Entry) :
+      Checkpoint stable batch .interrupted
+        ⟨stable, if header then some batch else none, observed⟩
+  | returned : Checkpoint stable batch .returned ⟨stable, some batch, batch⟩
+
+theorem recovery_preserves_stable_prefix [DecidableEq Entry]
+    {stable batch : List Entry} {outcome : Outcome} {image : Image Entry}
+    (step : Checkpoint stable batch outcome image) :
+    stable <+: recover image ∧ recover image <+: stable ++ batch := by
   cases step with
-  | oldHeader written _ =>
-    rw [recover_at_header]
-    exact ⟨by simp, ⟨batch, rfl⟩⟩
-  | newHeader | returned =>
-    rw [recover_all]
-    exact ⟨⟨batch, rfl⟩, by simp⟩
+  | interrupted header observed =>
+    cases header <;> simp [recover]
+    split
+    · rename_i consistent
+      subst observed
+      simp
+    · simp
+  | returned => simp [recover]
 
-theorem returned_publishes_exact_batch {before after : Image Entry} {batch : List Entry}
-    (step : Checkpoint before batch .returned after) :
-    recover after = recover before ++ batch := by
+theorem returned_publishes_batch [DecidableEq Entry]
+    {stable batch : List Entry} {image : Image Entry}
+    (step : Checkpoint stable batch .returned image) :
+    recover image = stable ++ batch := by
   cases step
-  exact recover_all _
+  simp [recover]
 
-inductive Later {Entry : Type} (start : Image Entry) : Image Entry → Prop where
+inductive Later {Entry : Type} [DecidableEq Entry] (start : Image Entry) : Image Entry → Prop where
   | same : Later start start
   | checkpoint {before after : Image Entry} {batch : List Entry} {outcome : Outcome}
-      (history : Later start before) (step : Checkpoint before batch outcome after) :
+      (history : Later start before) (step : Checkpoint (recover before) batch outcome after) :
       Later start after
 
-theorem recovery_preserves_returned_prefix {before published final : Image Entry}
-    {batch : List Entry} (step : Checkpoint before batch .returned published)
-    (history : Later published final) :
-    recover before ++ batch <+: recover final := by
-  rw [← returned_publishes_exact_batch step]
+theorem recovery_preserves_returned_prefix [DecidableEq Entry]
+    {stable batch : List Entry} {published final : Image Entry}
+    (step : Checkpoint stable batch .returned published) (history : Later published final) :
+    stable ++ batch <+: recover final := by
+  rw [← returned_publishes_batch step]
   induction history with
   | same => simp
-  | checkpoint _ checkpoint ih => exact ih.trans (checkpoint_preserves_prefix checkpoint).1
+  | checkpoint _ checkpoint ih => exact ih.trans (recovery_preserves_stable_prefix checkpoint).1
 
-assert_no_sorry checkpoint_preserves_prefix
-assert_no_sorry returned_publishes_exact_batch
+/-- After a durable cut, a replacement header cannot publish the obsolete tail
+even if every old record passes its own record checksum. -/
+theorem obsolete_suffix_is_not_published [DecidableEq Entry]
+    {retained replacement obsolete : List Entry} (different : replacement ≠ obsolete) :
+    recover ⟨retained, some replacement, obsolete⟩ = retained := by
+  simp [recover, different]
+
+assert_no_sorry recovery_preserves_stable_prefix
+assert_no_sorry returned_publishes_batch
 assert_no_sorry recovery_preserves_returned_prefix
+assert_no_sorry obsolete_suffix_is_not_published
 
 end Skiff.WalPublication

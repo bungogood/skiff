@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use skiff_core::{Entry, Event, HardState, LogIndex, LogRevision};
-use skiff_storage::{CheckpointTiming, Storage};
+use skiff_storage::Storage;
 
 use super::RuntimeError;
 use crate::telemetry::Telemetry;
@@ -34,15 +34,15 @@ pub(crate) struct Completion {
     elapsed: Duration,
     durable: Option<LogIndex>,
     writes: usize,
-    checkpoint: Option<CheckpointTiming>,
+    checkpoint_sync_ns: Option<u64>,
 }
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
         if let Some(index) = self.durable {
             telemetry.log_persisted(self.elapsed, index, self.writes as u64);
-            if let Some(checkpoint) = self.checkpoint {
-                telemetry.wal_checkpoint(checkpoint);
+            if let Some(sync_ns) = self.checkpoint_sync_ns {
+                telemetry.wal_checkpoint(sync_ns);
             }
         } else {
             telemetry.hard_state_persisted(self.elapsed);
@@ -222,7 +222,7 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
         elapsed: started.elapsed(),
         durable,
         writes: 1,
-        checkpoint: None,
+        checkpoint_sync_ns: None,
     })
 }
 
@@ -243,7 +243,7 @@ fn persist_appends(
         elapsed: started.elapsed(),
         durable: Some(through),
         writes: batch.len(),
-        checkpoint: storage.last_checkpoint_timing(),
+        checkpoint_sync_ns: storage.last_checkpoint_sync_ns(),
     })
 }
 

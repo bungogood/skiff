@@ -2,14 +2,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crc32c::crc32c_append;
 use skiff_core::{Entry, LogIndex};
 
 use crate::Error;
 use crate::fs::{preallocate, sync_directory, sync_with_timing};
 
 use super::format::{
-    MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader, decode_record,
-    decode_record_len, decode_segment_header, encode_header_slot,
+    HEADER_SLOT_BYTES, MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader,
+    decode_record, decode_record_len, decode_segment_header, decode_segment_headers,
+    encode_header_slot,
 };
 
 pub(super) struct ActiveSegment {
@@ -59,6 +61,8 @@ pub(super) fn activate(
         durable_index: first_index - 1,
         write_offset: SEGMENT_HEADER_BYTES,
         generation: 0,
+        batch_start: SEGMENT_HEADER_BYTES,
+        batch_crc: 0,
     });
     prepared.file.seek(SeekFrom::Start(0))?;
     prepared.file.write_all(&header)?;
@@ -78,18 +82,54 @@ pub(super) fn activate(
     ))
 }
 
-pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), Error> {
+pub(super) fn recover(path: &Path, active: bool) -> Result<(SegmentHeader, Vec<Entry>), Error> {
     let mut file = File::open(path)?;
-    let header = read_header(&mut file, path)?;
+    let mut bytes = [0; SEGMENT_HEADER_LEN];
+    file.read_exact(&mut bytes)?;
+    let (latest, previous) = decode_segment_headers(path, &bytes)?;
+    let error = match read_prefix(&mut file, path, latest) {
+        Ok(entries) => return Ok((latest, entries)),
+        Err(error) => error,
+    };
+    if let Error::Corruption { .. } = error
+        && active
+        && let Some(previous) = previous
+        && previous.generation.checked_add(1) == Some(latest.generation)
+        && previous.id == latest.id
+        && previous.first_index == latest.first_index
+        && previous.capacity == latest.capacity
+        && previous.write_offset == latest.batch_start
+        && previous.durable_index < latest.durable_index
+    {
+        // The header and its new bytes were submitted to the same sync.
+        // Only a verified previous boundary can replace a torn candidate.
+        return Ok((previous, read_prefix(&mut file, path, previous)?));
+    }
+    Err(error)
+}
+
+fn read_prefix(file: &mut File, path: &Path, header: SegmentHeader) -> Result<Vec<Entry>, Error> {
     let mut entries = Vec::new();
-    if header.write_offset < SEGMENT_HEADER_BYTES || header.write_offset > header.capacity {
+    if header.first_index == 0
+        || header.write_offset < SEGMENT_HEADER_BYTES
+        || header.write_offset > header.capacity
+        || header.write_offset > file.metadata()?.len()
+    {
         return Err(Error::corruption(
             path,
             0,
             "durable write offset is out of bounds",
         ));
     }
+    if !(SEGMENT_HEADER_BYTES..=header.write_offset).contains(&header.batch_start) {
+        return Err(Error::corruption(
+            path,
+            0,
+            "checkpoint batch start is out of bounds",
+        ));
+    }
     let mut offset = SEGMENT_HEADER_BYTES;
+    let mut batch_crc = 0;
 
     while offset < header.write_offset {
         file.seek(SeekFrom::Start(offset))?;
@@ -107,7 +147,17 @@ pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), E
         let mut record = vec![0_u8; total];
         record[..8].copy_from_slice(&prefix);
         file.read_exact(&mut record[8..])?;
-        let entry = decode_record(path, offset, record)?;
+        let end = offset + total as u64;
+        let (entry, checksum) = decode_record(path, offset, record)?;
+        if offset >= header.batch_start {
+            batch_crc = crc32c_append(batch_crc, &checksum.to_be_bytes());
+        } else if end > header.batch_start {
+            return Err(Error::corruption(
+                path,
+                offset,
+                "checkpoint splits a record",
+            ));
+        }
         let expected = entries
             .last()
             .map_or(header.first_index, |entry: &Entry| entry.index + 1);
@@ -119,7 +169,7 @@ pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), E
             ));
         }
         entries.push(entry);
-        offset += total as u64;
+        offset = end;
     }
     let recovered_index = entries
         .last()
@@ -131,7 +181,26 @@ pub(super) fn recover(path: &Path) -> Result<(SegmentHeader, Vec<Entry>, u64), E
             "durable header does not match record prefix",
         ));
     }
-    Ok((header, entries, offset))
+    if batch_crc != header.batch_crc {
+        return Err(Error::corruption(
+            path,
+            header.batch_start,
+            "checkpoint batch checksum mismatch",
+        ));
+    }
+    Ok(entries)
+}
+
+pub(super) fn stabilize(file: &mut File, recovered: SegmentHeader) -> Result<(), Error> {
+    // A process restart can see dirty kernel pages. Sync the chosen prefix
+    // before invalidating the other slot, which may be the only stable one.
+    file.sync_data()?;
+    // Do not leave a discarded checkpoint available when reusing its offsets.
+    let other_slot = (1 - recovered.generation % 2) * HEADER_SLOT_BYTES as u64;
+    file.seek(SeekFrom::Start(other_slot))?;
+    file.write_all(&[0; HEADER_SLOT_BYTES])?;
+    file.sync_data()?;
+    Ok(())
 }
 
 pub(super) fn path(directory: &Path, id: u64) -> PathBuf {

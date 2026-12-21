@@ -52,6 +52,8 @@ pub(super) fn plan(directory: &Path, retained: &[Entry]) -> Result<SegmentHeader
         return Ok(SegmentHeader {
             durable_index: keep,
             write_offset,
+            batch_start: write_offset,
+            batch_crc: 0,
             generation: header.generation.checked_add(1).ok_or_else(|| {
                 Error::corruption(&path, 0, "segment header generation is exhausted")
             })?,
