@@ -28,6 +28,7 @@ const IDLE_SLEEP: Duration = Duration::from_millis(1);
 pub(crate) enum TransportProfile {
     UdpUnicast,
     UdpMulticast { group: SocketAddr },
+    Tcp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +44,7 @@ impl TransportProfile {
         match self {
             Self::UdpUnicast => "udp-unicast",
             Self::UdpMulticast { .. } => "udp-multicast",
+            Self::Tcp => "tcp",
         }
     }
 }
@@ -234,7 +236,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
         let node = match config.transport_profile {
             TransportProfile::UdpMulticast { .. } => node.with_multicast_stream(),
-            TransportProfile::UdpUnicast => node,
+            TransportProfile::UdpUnicast | TransportProfile::Tcp => node,
         };
         let now = Instant::now();
         let election_span_ms = (election_max - election_min).as_millis().saturating_add(1);

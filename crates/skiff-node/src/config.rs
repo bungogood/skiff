@@ -36,6 +36,7 @@ pub(crate) struct NodeConfig {
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Transport {
     UdpUnicast {},
+    Tcp {},
     UdpMulticast {
         group: SocketAddrV4,
         interface: Ipv4Addr,
@@ -144,6 +145,11 @@ impl NodeConfig {
                 "performance.wal_group_delay_us must be at most {MAX_WAL_GROUP_DELAY_US}"
             ));
         }
+        if let Transport::Tcp {} = self.transport
+            && self.performance.udp_socket_buffer_bytes.is_some()
+        {
+            return Err("performance.udp_socket_buffer_bytes is only valid for UDP".into());
+        }
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
         }
@@ -179,7 +185,7 @@ impl NodeConfig {
             return Err("bind must use a local or wildcard address and a nonzero port".into());
         }
         let (local_endpoint, repair_endpoint) = match self.transport {
-            Transport::UdpUnicast {} => (self.bind, None),
+            Transport::UdpUnicast {} | Transport::Tcp {} => (self.bind, None),
             Transport::UdpMulticast {
                 group,
                 interface,
@@ -230,6 +236,14 @@ impl NodeConfig {
             }
             if !is_unicast(peer.address.ip()) || peer.address.port() == 0 {
                 return Err(format!("peer {} must use a unicast endpoint", peer.id));
+            }
+            if let Transport::Tcp {} = self.transport
+                && peer.address.is_ipv4() != self.bind.is_ipv4()
+            {
+                return Err(format!(
+                    "peer {} must use the TCP listener's address family",
+                    peer.id
+                ));
             }
             if let Transport::UdpMulticast { group, .. } = self.transport
                 && (!peer.address.is_ipv4() || peer.address.port() != group.port())
@@ -323,6 +337,16 @@ mod tests {
         let (min, max) = config.election_timeout_range();
         assert_eq!((min.as_millis(), max.as_millis()), (300, 600));
         assert_eq!(config.heartbeat_interval().as_millis(), 100);
+    }
+
+    #[test]
+    fn loads_the_tcp_transport_profile() {
+        let config: NodeConfig =
+            toml::from_str(&format!("{UNICAST}\n[transport]\nmode = \"tcp\"")).unwrap();
+        config.validate().unwrap();
+        let Transport::Tcp {} = config.transport else {
+            panic!("expected TCP");
+        };
     }
 
     #[test]

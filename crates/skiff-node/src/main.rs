@@ -3,6 +3,7 @@ mod runtime;
 mod telemetry;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use config::{NodeConfig, Transport};
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer};
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, Storage};
-use skiff_transport::UdpTransport;
+use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
 
 #[derive(Parser)]
@@ -32,33 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
-    let (profile, transport, repair_group) = match config.transport {
-        Transport::UdpUnicast {} => (
-            TransportProfile::UdpUnicast,
-            UdpTransport::bind(config.bind)?,
-            None,
-        ),
-        Transport::UdpMulticast {
-            group,
-            interface,
-            repair,
-        } => {
-            let mut transport = UdpTransport::bind_multicast_v4(config.bind, group, interface)?;
-            if let Some(repair) = repair {
-                transport = transport.with_repair_multicast(repair.group, repair.interface)?;
-            }
-            (
-                TransportProfile::UdpMulticast {
-                    group: group.into(),
-                },
-                transport,
-                repair.map(|repair| repair.group.into()),
-            )
-        }
-    };
-    if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
-        transport.set_buffer_sizes(bytes.get())?;
-    }
+    let (profile, transport) = open_transport(&config, peers.values().copied())?;
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
     let recovered = Storage::recovered_state(&storage);
     let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?
@@ -83,13 +58,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         telemetry.clone(),
     )?;
-    if let Some(group) = repair_group {
+    if let Transport::UdpMulticast {
+        repair: Some(repair),
+        ..
+    } = config.transport
+    {
         let sources = config
             .peers
             .iter()
             .filter_map(|peer| peer.repair_address.map(|address| (address.into(), peer.id)))
             .collect();
-        runtime = runtime.with_repair_group(group, sources);
+        runtime = runtime.with_repair_group(repair.group.into(), sources);
     }
     let proposals = config
         .proposals
@@ -119,4 +98,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime.application().applied_index(),
     );
     Ok(())
+}
+
+fn open_transport(
+    config: &NodeConfig,
+    peers: impl IntoIterator<Item = SocketAddr>,
+) -> Result<(TransportProfile, Box<dyn DatagramTransport>), skiff_transport::Error> {
+    let (profile, transport) = match config.transport {
+        Transport::Tcp {} => {
+            return Ok((
+                TransportProfile::Tcp,
+                Box::new(TcpTransport::bind(config.bind, peers)?),
+            ));
+        }
+        Transport::UdpUnicast {} => (
+            TransportProfile::UdpUnicast,
+            UdpTransport::bind(config.bind)?,
+        ),
+        Transport::UdpMulticast {
+            group,
+            interface,
+            repair,
+        } => {
+            let mut transport = UdpTransport::bind_multicast_v4(config.bind, group, interface)?;
+            if let Some(repair) = repair {
+                transport = transport.with_repair_multicast(repair.group, repair.interface)?;
+            }
+            (
+                TransportProfile::UdpMulticast {
+                    group: group.into(),
+                },
+                transport,
+            )
+        }
+    };
+    if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
+        transport.set_buffer_sizes(bytes.get())?;
+    }
+    Ok((profile, Box::new(transport)))
 }

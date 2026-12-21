@@ -126,7 +126,9 @@ under the same quorum and durability rules.
   Then prototype a shared immutable wire/WAL entry record with the mutable RPC
   fields in a separate envelope. Compare copy counts, recovery, and suffix
   replacement against the current single-copy WAL encoder.
-- [ ] Compare TCP with the same core, workload, and durability rules.
+- [x] Provide a point-to-point TCP transport with the same core and WAL.
+- [ ] Compare TCP, UDP unicast, and multicast under the same workload and
+  durability rules.
 
 ## Working baseline
 

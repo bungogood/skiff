@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
 crc32c.workspace = true
+libc.workspace = true
 skiff-core = { path = "../skiff-core" }
 socket2.workspace = true
 thiserror.workspace = true

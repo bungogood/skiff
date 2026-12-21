@@ -1,7 +1,7 @@
 //! Wire encoding and transport implementations used by Skiff nodes.
 //!
-//! The crate exposes one datagram interface implemented by portable UDP and the
-//! deterministic [`SimulatedNetwork`] used in tests.
+//! The crate exposes one message interface implemented by UDP, framed TCP, and
+//! the deterministic [`SimulatedNetwork`] used in tests.
 //!
 //! Portable receive copies once from the kernel into its receive allocation,
 //! which is transferred into a [`Frame`] without another payload copy. Frame
@@ -9,6 +9,7 @@
 
 pub mod protocol;
 mod simulated;
+mod tcp;
 mod udp;
 
 use std::io;
@@ -18,6 +19,7 @@ use std::ops::Range;
 use bytes::Bytes;
 
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
+pub use tcp::TcpTransport;
 pub use udp::UdpTransport;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -146,6 +148,20 @@ pub trait DatagramTransport {
         max_datagrams: usize,
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error>;
+}
+
+impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+        (**self).try_send(datagrams)
+    }
+
+    fn try_receive(
+        &mut self,
+        max_datagrams: usize,
+        max_datagram_bytes: usize,
+    ) -> Result<Vec<ReceivedDatagram>, Error> {
+        (**self).try_receive(max_datagrams, max_datagram_bytes)
+    }
 }
 
 fn validate_receive_limits(max_datagrams: usize, max_datagram_bytes: usize) -> Result<(), Error> {

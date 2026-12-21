@@ -934,6 +934,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "libc",
  "skiff-core",
  "socket2",
  "thiserror",

@@ -1,9 +1,9 @@
 # Skiff
 
-Skiff is a durable Raft log in Rust. It uses UDP for replication and supports
-IPv4 multicast for live entries and repair, with an optional separate repair
-group and interface. Votes and acknowledgements stay point-to-point. Only
-durable acknowledgements count toward commit.
+Skiff is a durable Raft log in Rust. It supports TCP, UDP unicast, and IPv4
+multicast. Multicast carries live entries and repair, with an optional separate
+repair group and interface. Votes and acknowledgements stay point-to-point.
+Only durable acknowledgements count toward commit.
 
 ## Run a local cluster
 

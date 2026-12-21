@@ -1,8 +1,98 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_transport::{Datagram, DatagramTransport, Error, Frame, SimulatedNetwork, UdpTransport};
+use skiff_transport::{
+    Datagram, DatagramTransport, Error, Frame, SimulatedNetwork, TcpTransport, UdpTransport,
+};
+
+#[test]
+fn tcp_retains_frames_across_partial_reads_and_reconnects() {
+    let source = localhost(19_301);
+    let mut receiver = TcpTransport::bind(localhost(0), [source]).unwrap();
+    let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+    stream.write_all(b"SK").unwrap();
+    assert!(receiver.try_receive(4, 64).is_err());
+    stream.write_all(b"TC").unwrap();
+    stream.write_all(&source.port().to_be_bytes()).unwrap();
+    stream.write_all(b"\0\x05ab").unwrap();
+    assert!(receiver.try_receive(4, 64).is_err());
+    stream.write_all(b"cde\0\x01f").unwrap();
+    let frames = wait_for_tcp(&mut receiver, 2);
+    assert_eq!(
+        frames,
+        [(source, b"abcde".to_vec()), (source, b"f".to_vec())]
+    );
+
+    stream.write_all(b"\0\x06pa").unwrap();
+    drop(stream);
+    let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+    stream.write_all(b"SKTC").unwrap();
+    stream.write_all(&source.port().to_be_bytes()).unwrap();
+    stream.write_all(b"\0\x01g").unwrap();
+    assert_eq!(wait_for_tcp(&mut receiver, 1), [(source, b"g".to_vec())]);
+}
+
+#[test]
+fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
+    let sender_port = TcpListener::bind(localhost(0)).unwrap();
+    let address = sender_port.local_addr().unwrap();
+    let offline_port = TcpListener::bind(localhost(0)).unwrap();
+    let offline = offline_port.local_addr().unwrap();
+    let mut receiver = TcpTransport::bind(localhost(0), [address]).unwrap();
+    let destination = receiver.local_addr();
+    drop(sender_port);
+    drop(offline_port);
+    let mut sender = TcpTransport::bind(address, [offline, destination]).unwrap();
+    let frame = Frame::copy_from_slice(b"command");
+    assert_eq!(
+        sender
+            .try_send(&[
+                Datagram {
+                    destination: offline,
+                    bytes: &frame
+                },
+                Datagram {
+                    destination,
+                    bytes: &frame
+                },
+            ])
+            .unwrap(),
+        2
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let _ = sender.try_receive(4, 64);
+        if let Ok(received) = receiver.try_receive(4, 64) {
+            assert_eq!(received[0].source, address);
+            assert_eq!(received[0].bytes, frame);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "healthy TCP peer did not get its frame"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut frames = Vec::new();
+    while frames.len() < count {
+        match receiver.try_receive(count, 64) {
+            Ok(batch) => frames.extend(batch.into_iter().map(|frame| {
+                assert!(!frame.truncated);
+                (frame.source, frame.bytes.as_ref().to_vec())
+            })),
+            Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+            Err(error) => panic!("TCP receive failed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "TCP frames did not arrive");
+    }
+    frames
+}
 
 #[test]
 fn simulated_network_controls_delivery_order_and_truncation() {

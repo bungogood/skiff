@@ -114,11 +114,14 @@ remain storage concerns. This would require a new on-disk and wire version.
 profile. Multicast listeners bind the wildcard address on the group port, join
 an explicit interface, select that interface for sends, use TTL 1, and disable
 local loopback. The same socket continues to carry unicast control and response
-traffic. TCP remains a separate future profile and is not composed with UDP.
+traffic. The TCP profile uses the same message codec and durability path over
+point-to-point streams. Each frame has a two-byte length prefix. A connection
+announces its listening port so the runtime can map the source IP and port to
+the configured peer; this is an endpoint check, not peer authentication.
 
 ## Runtime
 
-`skiff-node` selects exactly one UDP profile per run. It recovers `Node` from
+`skiff-node` selects exactly one transport profile per run. It recovers `Node` from
 `Storage`, checks datagram sources against configured peer addresses,
 executes persistence/send/timer/application effects,
 and feeds completions back into core. A single writer thread owns `FileStorage`.
@@ -194,8 +197,8 @@ packet demand, not throughput or latency:
 A single follower requesting an entry still costs the leader one send in
 either mode, but multicast also delivers that repair to the other followers.
 Benchmark physical link bytes, committed goodput, and p99 on real nodes
-before interpreting these counts as speedup. TCP is planned as a separate
-point-to-point baseline using the same durability, payloads, and offered load.
+before interpreting these counts as speedup. TCP is a separate point-to-point
+baseline using the same durability and payload limits.
 
 Outbound traffic is bounded by physical datagram count and exact encoded bytes.
 Each queue item also records its logical recipient deliveries, so one multicast
@@ -340,6 +343,13 @@ address = "192.0.2.3:9000"
 A relative `data_dir` is resolved from the directory containing the TOML file.
 Unknown keys and invalid settings fail startup before Skiff opens its data
 directory.
+
+For TCP, add `[transport]` with `mode = "tcp"` on all voters. The bind and
+peer addresses are TCP listening endpoints; use the same address family.
+Outgoing connections and queues are bounded per peer. A disconnect or a full
+peer queue can lose Raft frames without blocking the other peers; Raft's
+ordinary retries remain responsible for recovery. TCP does not use
+`udp_socket_buffer_bytes`.
 
 `run_duration_ms` and `proposals` are optional top-level keys. Put them before
 any table headers. Without them the node runs until stopped and has no startup
