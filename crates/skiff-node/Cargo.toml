@@ -11,9 +11,11 @@ clap.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
+serde = { version = "1", features = ["derive"] }
 skiff-core = { path = "../skiff-core" }
 skiff-storage = { path = "../skiff-storage" }
 skiff-transport = { path = "../skiff-transport" }
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [lints]
 workspace = true

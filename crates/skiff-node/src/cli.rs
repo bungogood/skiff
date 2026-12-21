@@ -1,46 +1,120 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, ValueEnum};
+use serde::Deserialize;
 use skiff_core::NodeId;
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 #[derive(Debug, Parser)]
 #[command(about = "Run one Skiff consensus node")]
 pub(crate) struct Cli {
-    #[arg(long)]
-    pub(crate) node_id: NodeId,
-    #[arg(long)]
-    pub(crate) bind: SocketAddr,
-    #[arg(long, value_enum, default_value_t = TransportArg::UdpUnicast)]
-    pub(crate) transport: TransportArg,
-    #[arg(long, requires = "multicast_interface")]
-    pub(crate) multicast_group: Option<SocketAddrV4>,
-    #[arg(long, requires = "multicast_group")]
-    pub(crate) multicast_interface: Option<Ipv4Addr>,
-    #[arg(long = "peer", required = true)]
-    pub(crate) peers: Vec<PeerArg>,
-    #[arg(long)]
-    pub(crate) data_dir: PathBuf,
-    #[arg(long, default_value_t = 300)]
-    election_timeout_min_ms: u64,
-    #[arg(long, default_value_t = 600)]
-    election_timeout_max_ms: u64,
-    #[arg(long, default_value_t = 100)]
-    heartbeat_interval_ms: u64,
-    #[arg(long)]
-    run_duration_ms: Option<u64>,
-    #[arg(long = "propose")]
-    pub(crate) proposals: Vec<String>,
+    /// Load node settings from a TOML file instead of command-line flags.
+    #[arg(long, value_name = "FILE", exclusive = true)]
+    config: Option<PathBuf>,
+    #[command(flatten)]
+    settings: Settings,
 }
 
 impl Cli {
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub(crate) fn load(self) -> Result<NodeConfig, String> {
+        let Some(path) = self.config else {
+            return self.settings.resolve();
+        };
+
+        let source = fs::read_to_string(&path)
+            .map_err(|err| format!("cannot read config {}: {err}", path.display()))?;
+        let settings: Settings = toml::from_str(&source)
+            .map_err(|err| format!("cannot parse config {}: {err}", path.display()))?;
+        let mut config = settings
+            .resolve()
+            .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            config.data_dir = parent.join(config.data_dir);
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Args, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    #[arg(long, required_unless_present = "config")]
+    node_id: Option<NodeId>,
+    #[arg(long, required_unless_present = "config")]
+    bind: Option<SocketAddr>,
+    #[arg(long, value_enum)]
+    transport: Option<TransportArg>,
+    #[arg(long)]
+    multicast_group: Option<SocketAddrV4>,
+    #[arg(long)]
+    multicast_interface: Option<Ipv4Addr>,
+    #[arg(long = "peer", required_unless_present = "config")]
+    #[serde(default)]
+    peers: Vec<PeerArg>,
+    #[arg(long, required_unless_present = "config")]
+    data_dir: Option<PathBuf>,
+    #[arg(long)]
+    election_timeout_min_ms: Option<u64>,
+    #[arg(long)]
+    election_timeout_max_ms: Option<u64>,
+    #[arg(long)]
+    heartbeat_interval_ms: Option<u64>,
+    #[arg(long)]
+    run_duration_ms: Option<u64>,
+    #[arg(long = "propose")]
+    #[serde(default)]
+    proposals: Vec<String>,
+}
+
+impl Settings {
+    fn resolve(self) -> Result<NodeConfig, String> {
+        let config = NodeConfig {
+            node_id: self.node_id.ok_or("node_id is required")?,
+            bind: self.bind.ok_or("bind is required")?,
+            transport: self.transport.unwrap_or_default(),
+            multicast_group: self.multicast_group,
+            multicast_interface: self.multicast_interface,
+            peers: self.peers,
+            data_dir: self.data_dir.ok_or("data_dir is required")?,
+            election_timeout_min_ms: self.election_timeout_min_ms.unwrap_or(300),
+            election_timeout_max_ms: self.election_timeout_max_ms.unwrap_or(600),
+            heartbeat_interval_ms: self.heartbeat_interval_ms.unwrap_or(100),
+            run_duration_ms: self.run_duration_ms,
+            proposals: self.proposals,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct NodeConfig {
+    pub(crate) node_id: NodeId,
+    pub(crate) bind: SocketAddr,
+    pub(crate) transport: TransportArg,
+    pub(crate) multicast_group: Option<SocketAddrV4>,
+    pub(crate) multicast_interface: Option<Ipv4Addr>,
+    pub(crate) peers: Vec<PeerArg>,
+    pub(crate) data_dir: PathBuf,
+    election_timeout_min_ms: u64,
+    election_timeout_max_ms: u64,
+    heartbeat_interval_ms: u64,
+    run_duration_ms: Option<u64>,
+    pub(crate) proposals: Vec<String>,
+}
+
+impl NodeConfig {
+    fn validate(&self) -> Result<(), String> {
         if self.node_id == 0 {
             return Err("node ID must be nonzero".into());
+        }
+        if self.peers.is_empty() {
+            return Err("at least one peer is required".into());
         }
         if self.election_timeout_min_ms == 0
             || self.election_timeout_min_ms > self.election_timeout_max_ms
@@ -59,7 +133,7 @@ impl Cli {
         match self.transport {
             TransportArg::UdpUnicast => {
                 if self.multicast_group.is_some() || self.multicast_interface.is_some() {
-                    return Err("multicast options require --transport udp-multicast".into());
+                    return Err("multicast options require the udp-multicast transport".into());
                 }
             }
             TransportArg::UdpMulticast => self.validate_multicast()?,
@@ -96,10 +170,10 @@ impl Cli {
     fn validate_multicast(&self) -> Result<(), String> {
         let group = self
             .multicast_group
-            .ok_or("udp-multicast requires --multicast-group")?;
+            .ok_or("udp-multicast requires a multicast group")?;
         let interface = self
             .multicast_interface
-            .ok_or("udp-multicast requires --multicast-interface")?;
+            .ok_or("udp-multicast requires a multicast interface")?;
         if !matches!(self.bind.ip(), IpAddr::V4(ip) if ip.is_unspecified()) {
             return Err("udp-multicast requires an IPv4 wildcard bind such as 0.0.0.0:9000".into());
         }
@@ -139,14 +213,16 @@ impl Cli {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum TransportArg {
     #[default]
     UdpUnicast,
     UdpMulticast,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PeerArg {
     pub(crate) id: NodeId,
     pub(crate) address: SocketAddr,
@@ -176,7 +252,7 @@ mod tests {
     use clap::Parser;
     use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
-    use super::{Cli, PeerArg, TransportArg};
+    use super::{Cli, PeerArg, Settings, TransportArg};
 
     #[test]
     fn parses_ipv4_and_ipv6_peers() {
@@ -202,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_unique_peers_and_timeouts() {
+    fn rejects_duplicate_peers() {
         let cli = Cli::try_parse_from([
             "skiff-node",
             "--node-id",
@@ -218,14 +294,14 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            cli.validate().unwrap_err(),
+            cli.load().unwrap_err(),
             "peer IDs and addresses must be unique"
         );
     }
 
     #[test]
     fn defaults_to_udp_unicast() {
-        let cli = Cli::try_parse_from([
+        let config = Cli::try_parse_from([
             "skiff-node",
             "--node-id",
             "1",
@@ -236,10 +312,11 @@ mod tests {
             "--data-dir",
             "/tmp/skiff-test",
         ])
+        .unwrap()
+        .load()
         .unwrap();
 
-        assert_eq!(cli.transport, TransportArg::UdpUnicast);
-        cli.validate().unwrap();
+        assert_eq!(config.transport, TransportArg::UdpUnicast);
     }
 
     #[test]
@@ -263,7 +340,7 @@ mod tests {
         ])
         .unwrap();
 
-        cli.validate().unwrap();
+        cli.load().unwrap();
     }
 
     #[test]
@@ -287,7 +364,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert!(cli.validate().is_err());
+        assert!(cli.load().is_err());
     }
 
     #[test]
@@ -309,11 +386,66 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            cli.validate().unwrap_err(),
+            cli.load().unwrap_err(),
             format!(
                 "proposal 1 is {} bytes; maximum is {MAX_COMMAND_BYTES} bytes",
                 MAX_COMMAND_BYTES + 1
             )
+        );
+    }
+
+    #[test]
+    fn loads_multicast_settings_from_toml() {
+        let settings: Settings = toml::from_str(
+            r#"
+            node_id = 1
+            bind = "0.0.0.0:9400"
+            data_dir = "data"
+            transport = "udp-multicast"
+            multicast_group = "239.192.0.1:9400"
+            multicast_interface = "10.20.0.1"
+            election_timeout_min_ms = 900
+            election_timeout_max_ms = 1800
+            run_duration_ms = 10_000
+            proposals = ["vlan20-smoke"]
+
+            [[peers]]
+            id = 2
+            address = "10.20.0.2:9400"
+            "#,
+        )
+        .unwrap();
+        let config = settings.resolve().unwrap();
+
+        assert_eq!(config.transport, TransportArg::UdpMulticast);
+        assert_eq!(config.peers[0].address, "10.20.0.2:9400".parse().unwrap());
+        let (min, max) = config.election_timeout_range();
+        assert_eq!((min.as_millis(), max.as_millis()), (900, 1800));
+        assert_eq!(config.heartbeat_interval().as_millis(), 100);
+        assert_eq!(config.run_duration().unwrap().as_millis(), 10_000);
+        assert_eq!(config.proposals, ["vlan20-smoke"]);
+    }
+
+    #[test]
+    fn rejects_unknown_settings_and_empty_peer_lists() {
+        let source = r#"
+            node_id = 1
+            bind = "127.0.0.1:9001"
+            data_dir = "data"
+        "#;
+        let settings: Settings = toml::from_str(source).unwrap();
+        assert_eq!(
+            settings.resolve().unwrap_err(),
+            "at least one peer is required"
+        );
+        assert!(toml::from_str::<Settings>(&format!("{source}\npeer = []")).is_err());
+    }
+
+    #[test]
+    fn config_flag_replaces_inline_settings() {
+        assert!(Cli::try_parse_from(["skiff-node", "--config", "node.toml"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["skiff-node", "--config", "node.toml", "--node-id", "1"]).is_err()
         );
     }
 }

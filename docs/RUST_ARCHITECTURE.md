@@ -117,33 +117,53 @@ metrics endpoint environment variable is present; otherwise telemetry is a
 zero-cost optional path with no exporter. Timed completion and runtime failures
 both publish shutdown status and synchronously flush the provider.
 
-## UDP Profiles
+## Node Configuration
 
-Unicast is the default:
-
-```sh
-cargo run -p skiff-node -- \
-  --node-id 1 --bind 192.0.2.1:9000 \
-  --peer 2@192.0.2.2:9000 --peer 3@192.0.2.3:9000 \
-  --data-dir data/node-1
-```
-
-Multicast requires a wildcard IPv4 listener, a multicast group using the same
-nonzero port, and an explicit local unicast IPv4 interface. Every peer endpoint
-must also be an IPv4 unicast address on that port:
+Save one TOML file per node and start it with:
 
 ```sh
-cargo run -p skiff-node -- \
-  --node-id 1 --bind 0.0.0.0:9000 \
-  --transport udp-multicast \
-  --multicast-group 239.192.0.1:9000 \
-  --multicast-interface 192.0.2.1 \
-  --peer 2@192.0.2.2:9000 --peer 3@192.0.2.3:9000 \
-  --data-dir data/node-1
+cargo run -p skiff-node -- --config node-1.toml
 ```
+
+For example, `node-1.toml` for UDP unicast (the default):
+
+```toml
+node_id = 1
+bind = "192.0.2.1:9000"
+data_dir = "data/node-1"
+
+[[peers]]
+id = 2
+address = "192.0.2.2:9000"
+
+[[peers]]
+id = 3
+address = "192.0.2.3:9000"
+```
+
+A relative `data_dir` is resolved from the directory containing the TOML file.
+The existing CLI flags still work without `--config`.
+
+Optional top-level settings go above the first `[[peers]]` entry:
+`election_timeout_min_ms` (300), `election_timeout_max_ms` (600),
+`heartbeat_interval_ms` (100), `run_duration_ms` (unset), and `proposals`
+(an empty array of strings by default).
+
+For multicast, replace `bind` and add these top-level settings:
+
+```toml
+bind = "0.0.0.0:9000"
+transport = "udp-multicast"
+multicast_group = "239.192.0.1:9000"
+multicast_interface = "192.0.2.1"
+```
+
+The multicast listener requires the IPv4 wildcard address. The interface is
+the node's local unicast IPv4 address, and the listener, group, and all IPv4
+unicast peer addresses must use the same nonzero port.
 
 For the Turing Pi 2 private VLAN, see the
-[BMC firmware patch and setup notes](../firmware/turing-pi-2/README.md).
+[BMC VLAN setup notes](../firmware/turing-pi-2/README.md).
 
 Commands currently have no application semantics. The runtime uses an explicit
 contiguous application boundary so completion is honest, but a real state

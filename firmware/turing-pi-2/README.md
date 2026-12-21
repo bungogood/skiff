@@ -1,41 +1,45 @@
 # Turing Pi 2 multicast
 
 Skiff can use UDP multicast on any shared network that delivers the group
-traffic. The BMC patch is for **hardware-enforced VLAN 20 isolation** on the
-Turing Pi 2's RTL8370MB-CG switch. If multicast already works on the network
-you intend to use, or VLAN 20 is already configured and passes the checks
-below, skip the flash.
+traffic. This setup uses **private VLAN 20** on the Turing Pi 2's RTL8370MB-CG
+switch to keep the traffic on the four RK1 ports.
 
-## Firmware patch
+## Driver support and VLAN configuration
 
-[`bmc-rtl8370-vlan.patch`](bmc-rtl8370-vlan.patch) is one
-source patch for the [BMC firmware](https://github.com/turing-machines/BMC-Firmware).
-It enables Linux bridge VLAN filtering and 802.1Q, adds the switch driver's
-VLAN support, keeps the single-register RTK-I2C table transfers required by
-the board, and installs `/etc/init.d/S41vlan`. The boot script adds tagged
-VID 20 on `node1` through `node4` only, then enables filtering on `br0`.
-`ge0` and `ge1` remain outside VLAN 20.
+[Turing Machines BMC firmware PR #257](https://github.com/turing-machines/BMC-Firmware/pull/257)
+proposes generic 802.1Q hardware offload. It leaves VLAN membership to the
+administrator. Use a BMC build with working VLAN offload for this setup.
+The PR is still open, and the VLAN 20 setup below has not been verified with
+its firmware.
 
-The original six-patch series, including diagnostics, historical reboot and
-containment results, and tuning notes, is preserved in Skiff commit `eb7aad8`.
-The slim patch was applied to the base below, and its kernel patches were
-applied after the stock Realtek patch to Linux 6.8.12. The original firmware
-was reboot-tested on a board; the slim variant still needs a firmware build
-and on-board verification.
+On the BMC console, with the stock `br0` and its ports already up, add tagged
+VID 20 to `node1`–`node4`. Leave `ge0`, `ge1`, and the existing management VLAN
+memberships alone. If VLAN 20 is already configured, check membership before
+running these commands.
 
 ```sh
-git clone https://github.com/turing-machines/BMC-Firmware.git
-cd BMC-Firmware
-git switch -c skiff-rtl8370-vlan dfb2a99e4f684486a1f32ad972c3242a575fdc52
-git -c am.keepcr=false am --whitespace=nowarn \
-  /path/to/skiff/firmware/turing-pi-2/bmc-rtl8370-vlan.patch
+(
+    set -e
+    for port in node1 node2 node3 node4; do
+        bridge vlan add dev "$port" vid 20
+    done
+    ip link set br0 type bridge vlan_filtering 1
+)
+bridge vlan show
 ```
 
-Follow that checkout's README to build the BMC firmware with Buildroot and
-install the OTA image. Before installing a custom image, have the official SD
-recovery image and BMC serial console available. To roll back the live VLAN
-configuration from the BMC console, run `/etc/init.d/S41vlan stop`; this does
-not persist across a reboot.
+This is temporary. After verifying the setup, you can include the standalone
+[`S41vlan`](S41vlan) script in your BMC build at
+`tp2bmc/board/tp2bmc/overlay/etc/init.d/S41vlan` with mode `0755`. The script
+is for this dedicated lab bridge: its stop path disables filtering on the
+entire `br0`. Persist each RK1's VLAN interface separately, for example with
+Netplan.
+
+The previous BMC source backport is still available via
+`git show b76b45c:firmware/turing-pi-2/bmc-rtl8370-vlan.patch`. It targets
+BMC firmware commit `dfb2a99e4f684486a1f32ad972c3242a575fdc52` and is an
+alternative to PR #257. The original diagnostics, reboot checks, and
+containment results are in Skiff commit `eb7aad8`.
 
 ## Verify on the board
 
@@ -46,8 +50,11 @@ not persist across a reboot.
 2. On each RK1, configure a VLAN interface on the actual connected NIC
    (for example, with Netplan). The previous setup used `end0.20` on `tpn1`
    and `end1.20` on `tpn2`–`tpn4`, with `10.20.0.1/24` through
-   `10.20.0.4/24` respectively, and no gateway on VLAN 20. Confirm unicast
-   connectivity between all nodes using their VLAN addresses.
+   `10.20.0.4/24` respectively, and no gateway on VLAN 20. For a temporary
+   setup on `tpn1`, run `sudo ip link add link end0 name end0.20 type vlan id 20`,
+   `sudo ip addr add 10.20.0.1/24 dev end0.20`, and
+   `sudo ip link set end0.20 up`. Confirm unicast connectivity between all
+   nodes using their VLAN addresses.
 3. Join `239.192.0.1` on the VLAN address on each receiving node, then send
    the probe below. Check that each receiver gets the same payload from the
    expected VLAN source address. Repeat with a different sender. To test
@@ -91,17 +98,37 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
 PY
 ```
 
-For step 4, run this on `tpn1` and the equivalent command on each other
-node, changing the local ID, interface address, and peer list. Start the
-processes together. Omit `--propose` on nodes 2–4 and give those nodes longer
-election timeouts (for example, min 3000 ms and max 5000 ms) so node 1 can
-propose promptly. For the unicast baseline, bind each node's VLAN address
-instead of `0.0.0.0`, select `udp-unicast`, and omit both multicast options.
+For step 4, save this as `node-1.toml` on `tpn1`. Make equivalent files on the
+other nodes with their own ID, interface address, and peer list. Omit
+`proposals` on nodes 2–4 and set their `election_timeout_min_ms` to 3000 and
+`election_timeout_max_ms` to 5000 so node 1 can propose promptly. Start the
+processes together. For the unicast baseline, bind each node's VLAN address
+instead of `0.0.0.0`, select `udp-unicast`, and omit `multicast_group` and
+`multicast_interface`. Use a fresh `data_dir` for each run.
+
+```toml
+node_id = 1
+bind = "0.0.0.0:9400"
+transport = "udp-multicast"
+multicast_group = "239.192.0.1:9400"
+multicast_interface = "10.20.0.1"
+data_dir = "data/multicast-smoke"
+run_duration_ms = 10000
+proposals = ["vlan20-smoke"]
+
+[[peers]]
+id = 2
+address = "10.20.0.2:9400"
+
+[[peers]]
+id = 3
+address = "10.20.0.3:9400"
+
+[[peers]]
+id = 4
+address = "10.20.0.4:9400"
+```
 
 ```sh
-./skiff-node --node-id 1 --bind 0.0.0.0:9400 \
-  --transport udp-multicast --multicast-group 239.192.0.1:9400 \
-  --multicast-interface 10.20.0.1 \
-  --peer 2@10.20.0.2:9400 --peer 3@10.20.0.3:9400 --peer 4@10.20.0.4:9400 \
-  --data-dir "$(mktemp -d)" --run-duration-ms 10000 --propose vlan20-smoke
+./skiff-node --config node-1.toml
 ```
