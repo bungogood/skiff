@@ -180,6 +180,75 @@ metrics endpoint environment variable is present; otherwise telemetry is a
 zero-cost optional path with no exporter. Timed completion and runtime failures
 both publish shutdown status and synchronously flush the provider.
 
+## Proposed split multicast mode
+
+[HovercRaft §3.2 and §6.3](https://marioskogias.github.io/docs/hovercraft.pdf)
+separates payload distribution from Raft ordering. Compare two multicast
+replication modes with the same quorum, commit window, and storage settings:
+
+| Mode | New entries | Recovery |
+| --- | --- | --- |
+| Full-entry multicast (current) | The leader multicasts the order and command bytes in one append. | Unicast full entries by log position. |
+| Split multicast (candidate) | A gateway multicasts command bodies, including to the leader. The leader multicasts ordered references in batches. | The leader can supply a full append at the missing position over unicast. |
+
+An ordering stream cannot replace the body stream. Sending bodies by unicast
+to every follower would reintroduce fan-out; sending both streams from the
+leader would add packets without removing its payload sends.
+
+### Where it fits
+
+- **Ingress.** [`main.rs`](../crates/skiff-node/src/main.rs) currently loads
+  startup proposals from TOML; there is no network client interface. Start
+  with a benchmark gateway and a bounded body cache in the runtime. A
+  namespace, sender incarnation, and sequence number identify a proposal;
+  retransmission reuses that ID. A reference binds the ID to the expected
+  body length and digest. Treat gateway traffic separately from the
+  configured-voter traffic checked by the Raft socket.
+- **Leader.** [`submit_proposal`](../crates/skiff-node/src/runtime.rs#L405)
+  receives bytes and gets an assigned log index in the persistence effect.
+  Record an index-to-reference association for the current leader term
+  before executing that effect: an inline completion can already emit a send.
+  At [`MulticastAppend`](../crates/skiff-node/src/runtime.rs#L471), encode
+  consecutive eligible appends as references when that association exists.
+  Keep full appends available for inherited entries, missing associations,
+  and repair. The existing send eligibility and commit window still apply.
+- **Follower.** The runtime joins orders and bodies before delivering a
+  normal `AppendEntries` to core. Stage bodies by proposal ID and orders by
+  leader, term, and index; bound both by bytes as well as entries. Feed only
+  contiguous, fully resolved appends through the existing predecessor and
+  conflict checks. Keep votes, heartbeats, and higher-term handling moving
+  while a body or ordering packet is missing. Drop stale staged orders on a
+  leader change; a new leader can always repair with full entries.
+- **Storage and consensus.** [`Entry`](../crates/skiff-core/src/model.rs#L28)
+  continues to contain command bytes. The writer already syncs complete
+  entries before reporting revision-tagged durability. The lookup cache
+  is disposable after restart. A body or order by itself cannot advance the
+  receipt or durable match; the follower first needs a validated matching
+  prefix. Keep the wire change explicit and enable split mode only when all
+  voters can decode references.
+
+### What would justify the mode?
+
+For a 1,368-byte command, full-entry multicast uses 1,452 bytes of UDP payload.
+An illustrative ordering packet with a 64-byte header and 16 references of
+32 bytes uses 576 bytes, or 36 bytes per command **on the leader's outbound
+stream**. That is a byte budget, not a committed throughput estimate. The
+gateway still sends the body, every keeping-up voter still receives it and
+writes the same WAL bytes, and each follower also receives order packets.
+Body lookup, short batches, cache eviction, and the tail of missing-body
+repair can erase the gain. Test batched full-entry appends as the small-command
+baseline, where removing payload fan-out saves less.
+
+First add exact-range repair and bounded reordering to the current stream so
+both modes can share a recovery path. Then A/B with the same gateway, arrivals,
+three voters, WAL policy, and commit window. Count leader, gateway, and follower
+wire bytes and packets separately. Measure sustained committed goodput,
+arrival-to-commit p99, and time spent waiting on missing bodies or orders.
+Exercise independent loss on each stream, a slow follower, and a leader change
+between body and order. Keep full-entry multicast as the baseline; add split
+mode only if the leader bandwidth saving translates into a useful improvement
+at the same durability and tail-latency budget.
+
 ## Node Configuration
 
 ### Run a three-node cluster locally

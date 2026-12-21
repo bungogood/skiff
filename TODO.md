@@ -107,6 +107,9 @@ under the same quorum and durability rules.
 
 ## Wire and disk format experiments
 
+- [ ] Evaluate [split multicast](docs/RUST_ARCHITECTURE.md#proposed-split-multicast-mode)
+  after exact-gap repair: compare gateway-multicast bodies and leader-multicast
+  order references against full-entry multicast at the same durability.
 - [ ] Benchmark compact typed headers and multiple contiguous entries per
   datagram for small commands. Evaluate MoldUDP64-style packet batching and
   sequence-based gap repair without changing Raft's durable ACK rules.
