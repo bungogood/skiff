@@ -36,10 +36,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::with_profile(TransportProfile::UdpUnicast)
+        Self::with_profile(TransportProfile::UdpUnicast, None)
     }
 
-    fn with_profile(profile: TransportProfile) -> Self {
+    fn with_profile(profile: TransportProfile, repair: Option<SocketAddr>) -> Self {
         let network = SimulatedNetwork::default();
         let addresses = BTreeMap::from([
             (1, "127.0.0.1:19101".parse().unwrap()),
@@ -60,6 +60,9 @@ impl Harness {
                 if let TransportProfile::UdpMulticast { group } = profile {
                     transport.join_multicast(group).unwrap();
                 }
+                if let Some(group) = repair {
+                    transport.join_multicast(group).unwrap();
+                }
                 let runtime = Runtime::new(
                     node,
                     transport,
@@ -72,6 +75,11 @@ impl Harness {
                     Telemetry::default(),
                 )
                 .unwrap();
+                let runtime = if let Some(group) = repair {
+                    runtime.with_repair_group(group, BTreeMap::new())
+                } else {
+                    runtime
+                };
                 (id, runtime)
             })
             .collect();
@@ -383,9 +391,11 @@ fn restarted_leader_commits_a_prior_term_entry_only_after_a_current_term_entry()
 }
 
 #[test]
-fn complete_multicast_loss_still_allows_unicast_repair_and_commit() {
+fn losing_the_live_group_still_allows_repair_group_commit() {
     let group = "239.192.0.1:19100".parse().unwrap();
-    let mut harness = Harness::with_profile(TransportProfile::UdpMulticast { group });
+    let repair_group = "239.192.0.2:19104".parse().unwrap();
+    let mut harness =
+        Harness::with_profile(TransportProfile::UdpMulticast { group }, Some(repair_group));
     harness.elect_one().unwrap();
     harness.propose(1, b"lost on the live stream").unwrap();
 
@@ -397,9 +407,12 @@ fn complete_multicast_loss_still_allows_unicast_repair_and_commit() {
 
     harness.heartbeat(1).unwrap();
     let repair = harness.network.pending();
-    assert_eq!(repair.len(), 2);
-    assert!(repair.iter().all(|packet| packet.destination != group));
-    assert!(repair.iter().all(|packet| packet.bytes == live[0].bytes));
+    assert_eq!(repair.len(), 1);
+    assert_eq!(repair[0].destination, repair_group);
+    assert_eq!(repair[0].bytes, live[0].bytes);
+    harness.network.deliver(repair[0].id).unwrap();
+    harness.poll(2).unwrap();
+    harness.poll(3).unwrap();
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.applied_index(), 1);

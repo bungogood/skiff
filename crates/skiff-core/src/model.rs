@@ -94,6 +94,8 @@ pub enum Event {
     HeartbeatTimeout,
     /// Flushes advisory receipts and gap requests after a receive batch.
     ReportAppendProgress,
+    /// Routes the validated repair requests collected in one receive batch.
+    FlushRepairs,
     Received {
         from: NodeId,
         message: Message,
@@ -142,6 +144,8 @@ pub enum Effect {
     },
     /// Publish one new append to the multicast group.
     MulticastAppend(Message),
+    /// Send one repair append to the group, independently of the live stream.
+    MulticastRepair(Message),
     ResetTimer(Timer),
     Apply(Vec<Entry>),
 }

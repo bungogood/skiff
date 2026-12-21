@@ -34,6 +34,18 @@ fn live_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
     })
 }
 
+fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
+    effects.iter().filter_map(|effect| {
+        let Effect::MulticastRepair(Message::AppendEntries {
+            entry: Some(entry), ..
+        }) = effect
+        else {
+            return None;
+        };
+        Some(entry.index)
+    })
+}
+
 fn leader() -> Node {
     elect(Node::new(1, [2, 3]).unwrap())
 }
@@ -45,13 +57,24 @@ fn elect(mut node: Node) -> Node {
     };
     node.step(Event::Campaign);
     node.step(Event::HardStatePersisted(state));
-    node.step(Event::Received {
-        from: 2,
-        message: Message::VoteResponse {
-            term: state.current_term,
-            granted: true,
-        },
-    });
+    let peers = node
+        .voters()
+        .iter()
+        .copied()
+        .filter(|&id| id != 1)
+        .collect::<Vec<_>>();
+    for from in peers {
+        node.step(Event::Received {
+            from,
+            message: Message::VoteResponse {
+                term: state.current_term,
+                granted: true,
+            },
+        });
+        if node.role() == Role::Leader {
+            break;
+        }
+    }
     assert_eq!(node.role(), Role::Leader);
     node
 }
@@ -350,6 +373,7 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(live_indexes(&retry).next().is_none());
     assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|entry| entry.index <= 6)));
+    assert!(repair_indexes(&retry).all(|index| index <= 6));
     assert_eq!(node.commit_index(), 4);
 
     // Now the slower follower finishes one entry at a time. The leader
@@ -386,24 +410,77 @@ fn gap_repair_is_bounded_and_does_not_advance_commit() {
     assert!(node.step(gap(2, 1, 32)).is_empty());
     assert!(node.step(gap(1, 0, 32)).is_empty());
     assert!(node.step(gap(1, 2, 33)).is_empty());
-    assert!(
-        appends(&node.step(gap(1, 2, 32)))
-            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
-            .eq((2..=17).map(|index| (2, index)))
-    );
+    assert!(node.step(gap(1, 2, 32)).is_empty());
     assert!(node.step(gap(1, 18, 32)).is_empty());
+    assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq(2..=17));
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 
     // Losing the repair still leaves the regular heartbeat fallback.
     let fallback = node.step(Event::HeartbeatTimeout);
-    assert!(
-        appends(&fallback)
-            .filter(|(peer, _, _)| *peer == 2)
-            .map(|(_, _, entry)| entry.unwrap().index)
-            .eq(1..=32)
-    );
-    assert!(!node.step(gap(1, 18, 32)).is_empty());
+    assert!(repair_indexes(&fallback).eq(1..=32));
+    assert!(node.step(gap(1, 18, 32)).is_empty());
+    assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq(18..=32));
+}
+
+#[test]
+fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
+    for multicast in [false, true] {
+        let node = Node::new(1, 2..=9).unwrap();
+        let mut node = elect(if multicast {
+            node.with_multicast_stream()
+        } else {
+            node
+        });
+        for _ in 0..4 {
+            node.propose(Bytes::new()).unwrap();
+        }
+        let live = node.step(Event::LogDurable {
+            revision: LogRevision::INITIAL,
+            through: 4,
+        });
+        let mut repairs = Vec::new();
+        for from in 2..=9 {
+            repairs.extend(node.step(Event::Received {
+                from,
+                message: Message::AppendGap {
+                    term: 1,
+                    first: 2,
+                    through: 3,
+                },
+            }));
+        }
+        repairs.extend(node.step(Event::FlushRepairs));
+        let fallback = node.step(Event::HeartbeatTimeout);
+        if multicast {
+            assert!(live_indexes(&live).eq(1..=4));
+            assert!(repair_indexes(&repairs).eq(2..=3));
+            assert!(repair_indexes(&fallback).eq(1..=4));
+            for effects in [&live, &repairs, &fallback] {
+                assert!(appends(effects).all(|(_, _, entry)| entry.is_none()));
+            }
+        } else {
+            assert_eq!(
+                appends(&live)
+                    .filter(|(_, _, entry)| entry.is_some())
+                    .count(),
+                32
+            );
+            assert_eq!(
+                appends(&repairs)
+                    .filter(|(_, _, entry)| entry.is_some())
+                    .count(),
+                16
+            );
+            assert_eq!(
+                appends(&fallback)
+                    .filter(|(_, _, entry)| entry.is_some())
+                    .count(),
+                32
+            );
+        }
+        assert_eq!(node.commit_index(), 0);
+    }
 }
 
 #[test]

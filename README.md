@@ -1,8 +1,9 @@
 # Skiff
 
 Skiff is a durable Raft log in Rust. It uses UDP for replication and supports
-an IPv4 multicast stream for new entries, with unicast repair for followers
-that fall behind. Only durable acknowledgements count toward commit.
+IPv4 multicast for live entries and repair, with an optional separate repair
+group and interface. Votes and acknowledgements stay point-to-point. Only
+durable acknowledgements count toward commit.
 
 ## Run a local cluster
 
@@ -31,3 +32,7 @@ current work.
   EuroSys 2020. HovercRaft multicasts client payloads before the Raft leader
   orders them, and followers can request missing payloads by ID. HovercRaft++
   also uses a live multicast append stream with point-to-point catch-up.
+- Hugh Holbrook, Sandeep Singhal, and David Cheriton,
+  [*Log-Based Receiver-Reliable Multicast for Distributed Interactive Simulation*](https://conferences.sigcomm.org/sigcomm/1995/papers/holbrook.pdf),
+  SIGCOMM 1995. The paper describes shared-loss remulticast and proposes a
+  separate multicast repair channel.

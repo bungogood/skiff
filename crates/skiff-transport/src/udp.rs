@@ -11,6 +11,7 @@ use crate::{Datagram, DatagramTransport, Error, ReceivedDatagram, validate_recei
 /// A nonblocking datagram transport backed by [`UdpSocket`].
 pub struct UdpTransport {
     socket: UdpSocket,
+    repair: Option<(SocketAddr, UdpSocket)>,
 }
 
 impl UdpTransport {
@@ -50,6 +51,7 @@ impl UdpTransport {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket: socket.into(),
+            repair: None,
         })
     }
 
@@ -60,7 +62,32 @@ impl UdpTransport {
     /// Returns an error when nonblocking mode cannot be enabled.
     pub fn from_socket(socket: UdpSocket) -> Result<Self, Error> {
         socket.set_nonblocking(true)?;
-        Ok(Self { socket })
+        Ok(Self {
+            socket,
+            repair: None,
+        })
+    }
+
+    /// Joins a repair multicast group on a separate socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the repair group uses the primary port or when
+    /// the new multicast socket cannot be configured.
+    pub fn with_repair_multicast(
+        mut self,
+        group: SocketAddrV4,
+        interface: Ipv4Addr,
+    ) -> Result<Self, Error> {
+        if group.port() == self.socket.local_addr()?.port() {
+            return Err(Error::InvalidInput(
+                "repair multicast needs a separate port",
+            ));
+        }
+        let bind = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, group.port());
+        let repair = Self::bind_multicast_v4(bind.into(), group, interface)?;
+        self.repair = Some((group.into(), repair.socket));
+        Ok(self)
     }
 
     #[must_use]
@@ -75,9 +102,13 @@ impl UdpTransport {
     ///
     /// Returns an operating-system error if a buffer cannot be configured.
     pub fn set_buffer_sizes(&self, bytes: usize) -> Result<(), Error> {
-        let socket = SockRef::from(&self.socket);
-        socket.set_send_buffer_size(bytes)?;
-        socket.set_recv_buffer_size(bytes)?;
+        for socket in
+            std::iter::once(&self.socket).chain(self.repair.iter().map(|(_, socket)| socket))
+        {
+            let socket = SockRef::from(socket);
+            socket.set_send_buffer_size(bytes)?;
+            socket.set_recv_buffer_size(bytes)?;
+        }
         Ok(())
     }
 
@@ -134,11 +165,13 @@ impl DatagramTransport for UdpTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
         let mut sent = 0;
         for datagram in datagrams {
+            let repair = self
+                .repair
+                .as_ref()
+                .filter(|(group, _)| *group == datagram.destination);
+            let socket = repair.map_or(&self.socket, |(_, socket)| socket);
             loop {
-                match self
-                    .socket
-                    .send_to(datagram.bytes.as_ref(), datagram.destination)
-                {
+                match socket.send_to(datagram.bytes.as_ref(), datagram.destination) {
                     Ok(length) if length == datagram.bytes.len() => {
                         sent += 1;
                         break;
@@ -163,30 +196,52 @@ impl DatagramTransport for UdpTransport {
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error> {
         validate_receive_limits(max_datagrams, max_datagram_bytes)?;
-
+        let capacity = max_datagram_bytes
+            .checked_add(1)
+            .ok_or(Error::InvalidInput("maximum datagram size is too large"))?;
         let mut received = Vec::with_capacity(max_datagrams);
-        while received.len() < max_datagrams {
-            let capacity = max_datagram_bytes
-                .checked_add(1)
-                .ok_or(Error::InvalidInput("maximum datagram size is too large"))?;
-            let mut bytes = vec![0; capacity];
-            match self.socket.recv_from(&mut bytes) {
-                Ok((length, source)) => {
-                    let truncated = length > max_datagram_bytes;
-                    bytes.truncate(length.min(max_datagram_bytes));
-                    received.push(ReceivedDatagram {
-                        source,
-                        bytes: bytes.into(),
-                        truncated,
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && !received.is_empty() => {
-                    return Ok(received);
-                }
-                Err(error) => return Err(error.into()),
+        if let Some((_, repair)) = &self.repair {
+            let primary_limit = max_datagrams.div_ceil(2);
+            receive_from(&self.socket, &mut received, primary_limit, capacity)?;
+            let primary_full = received.len() == primary_limit;
+            receive_from(repair, &mut received, max_datagrams, capacity)?;
+            if primary_full {
+                receive_from(&self.socket, &mut received, max_datagrams, capacity)?;
             }
+        } else {
+            receive_from(&self.socket, &mut received, max_datagrams, capacity)?;
         }
-        Ok(received)
+        if received.is_empty() {
+            Err(Error::WouldBlock)
+        } else {
+            Ok(received)
+        }
     }
+}
+
+fn receive_from(
+    socket: &UdpSocket,
+    received: &mut Vec<ReceivedDatagram>,
+    limit: usize,
+    capacity: usize,
+) -> Result<(), Error> {
+    let max_datagram_bytes = capacity - 1;
+    while received.len() < limit {
+        let mut bytes = vec![0; capacity];
+        match socket.recv_from(&mut bytes) {
+            Ok((length, source)) => {
+                let truncated = length > max_datagram_bytes;
+                bytes.truncate(length.min(max_datagram_bytes));
+                received.push(ReceivedDatagram {
+                    source,
+                    bytes: bytes.into(),
+                    truncated,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }

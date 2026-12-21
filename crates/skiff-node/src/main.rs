@@ -32,17 +32,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
-    let (profile, transport) = match config.transport {
+    let (profile, transport, repair_group) = match config.transport {
         Transport::UdpUnicast {} => (
             TransportProfile::UdpUnicast,
             UdpTransport::bind(config.bind)?,
+            None,
         ),
-        Transport::UdpMulticast { group, interface } => (
-            TransportProfile::UdpMulticast {
-                group: group.into(),
-            },
-            UdpTransport::bind_multicast_v4(config.bind, group, interface)?,
-        ),
+        Transport::UdpMulticast {
+            group,
+            interface,
+            repair,
+        } => {
+            let mut transport = UdpTransport::bind_multicast_v4(config.bind, group, interface)?;
+            if let Some(repair) = repair {
+                transport = transport.with_repair_multicast(repair.group, repair.interface)?;
+            }
+            (
+                TransportProfile::UdpMulticast {
+                    group: group.into(),
+                },
+                transport,
+                repair.map(|repair| repair.group.into()),
+            )
+        }
     };
     if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
         transport.set_buffer_sizes(bytes.get())?;
@@ -71,6 +83,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         telemetry.clone(),
     )?;
+    if let Some(group) = repair_group {
+        let sources = config
+            .peers
+            .iter()
+            .filter_map(|peer| peer.repair_address.map(|address| (address.into(), peer.id)))
+            .collect();
+        runtime = runtime.with_repair_group(group, sources);
+    }
     let proposals = config
         .proposals
         .iter()

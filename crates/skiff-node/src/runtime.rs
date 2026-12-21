@@ -157,6 +157,8 @@ pub(crate) struct Runtime<
     storage: S,
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
+    repair_sources: BTreeMap<SocketAddr, NodeId>,
+    repair_group: Option<SocketAddr>,
     application: A,
     inbound: VecDeque<ReceivedDatagram>,
     submitted_log: Option<Event>,
@@ -242,6 +244,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             storage,
             peers,
             sources,
+            repair_sources: BTreeMap::new(),
+            repair_group: None,
             application,
             inbound: VecDeque::new(),
             submitted_log: None,
@@ -264,6 +268,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             .node_state(&runtime.node, runtime.node.applied_index());
         runtime.telemetry.outbound_queue(0, 0, 0);
         Ok(runtime)
+    }
+
+    pub(crate) fn with_repair_group(
+        mut self,
+        group: SocketAddr,
+        sources: BTreeMap<SocketAddr, NodeId>,
+    ) -> Self {
+        self.repair_group = Some(group);
+        self.repair_sources = sources;
+        self
     }
 
     pub(crate) fn run(
@@ -369,6 +383,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         let full = self.inbound.len() == RECEIVE_BATCH;
         let mut saw_append = false;
+        let mut saw_gap = false;
         let mut processed = 0;
         while self.storage.ready() && processed < RECEIVE_BATCH {
             if let Some(effects) = self.node.resume_append() {
@@ -386,7 +401,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.malformed_datagram();
                 continue;
             }
-            let Some(&from) = self.sources.get(&datagram.source) else {
+            let primary_source = self.sources.get(&datagram.source);
+            let Some(&from) = primary_source.or_else(|| self.repair_sources.get(&datagram.source))
+            else {
                 self.telemetry.unauthenticated_datagram();
                 continue;
             };
@@ -394,14 +411,26 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.malformed_datagram();
                 continue;
             };
+            if primary_source.is_none() {
+                let Message::AppendEntries { entry: Some(_), .. } = &message else {
+                    self.telemetry.malformed_datagram();
+                    continue;
+                };
+            }
             self.telemetry.message_received();
             if let Message::AppendEntries { .. } = message {
                 saw_append = true;
+            }
+            if let Message::AppendGap { .. } = message {
+                saw_gap = true;
             }
             self.deliver(Event::Received { from, message })?;
         }
         if saw_append {
             self.deliver(Event::ReportAppendProgress)?;
+        }
+        if saw_gap {
+            self.deliver(Event::FlushRepairs)?;
         }
         Ok(full || processed == RECEIVE_BATCH)
     }
@@ -478,13 +507,20 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     }
                     continue;
                 }
-                Effect::MulticastAppend(message) => {
+                Effect::MulticastAppend(_) | Effect::MulticastRepair(_) => {
                     let TransportProfile::UdpMulticast { group } = self.profile else {
                         return Err(RuntimeError::new(
                             "multicast append requires a multicast group",
                         ));
                     };
-                    self.enqueue_outbound(group, encode(&message)?, false, self.peers.len())?;
+                    let (destination, message) = match effect {
+                        Effect::MulticastAppend(message) => (group, message),
+                        Effect::MulticastRepair(message) => {
+                            (self.repair_group.unwrap_or(group), message)
+                        }
+                        _ => unreachable!("matched a multicast effect"),
+                    };
+                    self.enqueue_outbound(destination, encode(&message)?, false, self.peers.len())?;
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -1013,41 +1049,23 @@ mod tests {
     }
 
     #[test]
-    fn udp_multicast_keeps_repairs_unicast_even_when_all_peers_need_the_same_entry() {
+    fn udp_multicast_uses_the_separate_group_for_repairs() {
         let group = "239.192.0.1:9100".parse().unwrap();
-        let mut divergent = comparison_runtime(TransportProfile::UdpMulticast { group });
-        divergent
-            .execute_effects(sends(&[2, 3], &[append(1), append(2)]))
+        let repair = "239.192.0.2:9101".parse().unwrap();
+        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group })
+            .with_repair_group(repair, BTreeMap::new());
+        runtime
+            .execute_effects(VecDeque::from([
+                Effect::MulticastAppend(append(1)),
+                Effect::MulticastRepair(append(1)),
+            ]))
             .unwrap();
-        assert_eq!(divergent.outbound.len(), 2);
         assert!(
-            divergent
+            runtime
                 .outbound
                 .iter()
-                .all(|item| !item.destination.ip().is_multicast())
-        );
-
-        let message = append(1);
-        let mut aligned = comparison_runtime(TransportProfile::UdpMulticast { group });
-        aligned
-            .execute_effects(sends(
-                &[2, 3, 4],
-                &[message.clone(), message.clone(), message],
-            ))
-            .unwrap();
-        assert_eq!(aligned.outbound.len(), 3);
-        let mut items = aligned.outbound.iter();
-        let first = items.next().unwrap();
-        let second = items.next().unwrap();
-        assert_eq!(
-            first.frame.as_ref().as_ptr(),
-            second.frame.as_ref().as_ptr()
-        );
-        assert!(
-            aligned
-                .outbound
-                .iter()
-                .all(|item| !item.destination.ip().is_multicast())
+                .map(|item| item.destination)
+                .eq([group, repair])
         );
     }
 

@@ -154,17 +154,19 @@ The leader probes for a common prefix on election when it has a retained log.
   when an older uncommitted suffix is longer than a window. A slow follower
   cannot hold back the live stream while another durable majority advances
   commit. A receipt does not release window space.
-- Probes, votes, responses, standalone commit updates, and retries are unicast.
-  Heartbeat ticks still retry the unacknowledged per-peer range, subject to
-  fresh receipts. Rejections can move a probe back, but do not rewind an active
-  window. The retry path can recover even when no follower receives group
-  packets. Followers retain out-of-order entries within a bounded distance
+- Votes, responses, gap requests, and empty appends stay point-to-point.
+  Heartbeat ticks still consider each peer's unacknowledged range, subject to
+  fresh receipts. In multicast mode, data-bearing probes and retries to the
+  same log index are sent only once to the group. Rejections can move a probe
+  back, but do not rewind an active window. Followers retain out-of-order entries within a bounded distance
   (the window or 256 entries, whichever is smaller) and at most 256 KiB of
   command bytes. They resume these appends through the normal predecessor and
   persistence checks once the gap closes.
 - After a receive batch, a follower can request the missing range before its
-  first buffered entry. The leader repairs it by unicast, at most 16 entries
-  and one request per peer between heartbeat ticks. The range must be in the
+  first buffered entry. The leader serves at most 16 entries and one request
+  per peer between heartbeat ticks. In multicast mode, it unions requests from
+  the same receive batch and sends each requested index to the group once.
+  In unicast mode, it sends repairs only to the requester. The range must be in the
   active term, strictly above the peer's durable match, and already sent.
   The normal heartbeat retry still covers lost repair traffic and losses
   with no later buffered entry to reveal the gap.
@@ -174,6 +176,26 @@ is a precedent for this split: HovercRaft++ uses a programmable switch to
 multicast append metadata and repairs lagging followers point to point before
 they rejoin the live stream. Skiff multicasts complete entries and requires
 disk-durable ACKs at the Raft boundary.
+[Log-Based Receiver-Reliable Multicast (SIGCOMM 1995)](https://conferences.sigcomm.org/sigcomm/1995/papers/holbrook.pdf)
+is a precedent for remulticasting shared losses and using a separate repair
+group. Skiff uses explicit gap requests instead of inferring loss from
+missing ACKs.
+
+A deterministic nine-voter comparison counts the data datagrams emitted by
+the leader for the same schedule. It drops no control traffic and measures
+packet demand, not throughput or latency:
+
+| Scenario, eight followers | UDP unicast | UDP multicast |
+| --- | ---: | ---: |
+| Send four new entries | 32 | 4 |
+| All followers request the same two entries in one batch | 16 | 2 |
+| Heartbeat retries the same four outstanding entries | 32 | 4 |
+
+A single follower requesting an entry still costs the leader one send in
+either mode, but multicast also delivers that repair to the other followers.
+Benchmark physical link bytes, committed goodput, and p99 on real nodes
+before interpreting these counts as speedup. TCP is planned as a separate
+point-to-point baseline using the same durability, payloads, and offered load.
 
 Outbound traffic is bounded by physical datagram count and exact encoded bytes.
 Each queue item also records its logical recipient deliveries, so one multicast
@@ -425,6 +447,21 @@ interface = "192.0.2.1"
 The multicast listener requires the IPv4 wildcard address. The interface is
 the node's local unicast IPv4 address, and the listener, group, and all IPv4
 unicast peer addresses must use the same nonzero port.
+
+Repair data uses the live group unless a separate group is configured:
+
+```toml
+[transport.repair]
+group = "239.192.0.2:9001"
+interface = "192.0.2.101"
+```
+
+Set a matching `repair_address` (for example, `"192.0.2.102:9001"`) on every
+`[[peers]]` entry. The repair socket uses the configured interface and its own
+group port. Choose a second NIC and switch path for independent data delivery.
+Both sockets still share the runtime, and point-to-point control uses the
+primary peer addresses. Losing the live group alone can be repaired on the
+second group as long as control has connectivity.
 
 For the Turing Pi 2 private VLAN, see the
 [BMC VLAN setup notes](../firmware/turing-pi-2/README.md).

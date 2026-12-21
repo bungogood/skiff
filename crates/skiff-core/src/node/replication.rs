@@ -1,4 +1,8 @@
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec,
+    vec::Vec,
+};
 use bytes::Bytes;
 
 use crate::{
@@ -23,6 +27,7 @@ pub(super) struct PeerProgress {
     received_through: LogIndex,
     receipt_fresh: bool,
     repaired_gap_this_tick: bool,
+    pending_gap: Option<(LogIndex, LogIndex)>,
     // Before the common prefix is known, probe one position at a time.
     probe_previous: Option<LogIndex>,
 }
@@ -43,6 +48,13 @@ pub(super) struct LiveStream {
     // a current-term entry even if its inherited suffix exceeds a window.
     start: LogIndex,
     sent: LogIndex,
+    repaired_through: LogIndex,
+}
+
+impl LiveStream {
+    fn sent_through(&self) -> LogIndex {
+        self.sent.max(self.repaired_through)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -365,7 +377,7 @@ impl Node {
         if term != self.hard_state.current_term || first > through {
             return Vec::new();
         }
-        let multicast_sent = self.multicast.as_ref().map_or(0, |live| live.sent);
+        let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -381,8 +393,45 @@ impl Node {
         }
         progress.repaired_gap_this_tick = true;
         let capped = through.min(first.saturating_add(MAX_GAP_REPAIR_ENTRIES - 1));
+        if self.multicast.is_some() {
+            progress.pending_gap = Some((first, capped));
+            return Vec::new();
+        }
         (first..=capped)
             .map(|index| Self::append_effect(&self.log, term, follower, index - 1, Some(index)))
+            .collect()
+    }
+
+    pub(super) fn flush_append_repairs(&mut self) -> Vec<Effect> {
+        let RoleState::Leader(peers) = &mut self.role else {
+            return Vec::new();
+        };
+        let Some(live) = &mut self.multicast else {
+            return Vec::new();
+        };
+        let mut indexes = BTreeSet::new();
+        for progress in peers.values_mut() {
+            if let Some((first, through)) = progress.pending_gap.take()
+                && through > progress.match_index
+            {
+                let first = first.max(progress.match_index + 1);
+                indexes.extend(first..=through);
+            }
+        }
+        if let Some(&through) = indexes.last() {
+            live.repaired_through = live.repaired_through.max(through);
+        }
+        let term = self.hard_state.current_term;
+        indexes
+            .into_iter()
+            .map(|index| {
+                Effect::MulticastRepair(Self::append_message(
+                    &self.log,
+                    term,
+                    index - 1,
+                    Some(index),
+                ))
+            })
             .collect()
     }
 
@@ -392,7 +441,7 @@ impl Node {
         term: Term,
         through: LogIndex,
     ) -> Vec<Effect> {
-        let multicast_sent = self.multicast.as_ref().map_or(0, |live| live.sent);
+        let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
         if term == self.hard_state.current_term
             && let RoleState::Leader(peers) = &mut self.role
             && let Some(progress) = peers.get_mut(&follower)
@@ -433,7 +482,7 @@ impl Node {
         {
             return Vec::new();
         }
-        let multicast_sent = self.multicast.as_ref().map_or(0, |live| live.sent);
+        let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -510,7 +559,7 @@ impl Node {
         if let Some(live) = &mut self.multicast {
             *live = LiveStream {
                 start: durable,
-                sent: 0,
+                ..LiveStream::default()
             };
         }
         let peers = self
@@ -524,6 +573,7 @@ impl Node {
                         received_through: 0,
                         receipt_fresh: false,
                         repaired_gap_this_tick: false,
+                        pending_gap: None,
                         probe_previous: (durable != 0).then_some(durable),
                     },
                 )
@@ -626,6 +676,9 @@ impl Node {
             };
             (*prev_log_index, entry.is_none(), *recipient)
         });
+        if mode == Replicate::Retry {
+            self.multicast_repairs(effects, start);
+        }
     }
 
     fn replicate_peer(&mut self, peer: NodeId, mode: Replicate, effects: &mut Vec<Effect>) {
@@ -639,6 +692,7 @@ impl Node {
             }
             available = available.min(live.start.max(live.sent));
         }
+        let start = effects.len();
         if let Some(progress) = peers.get_mut(&peer) {
             Self::emit_appends(
                 &self.log,
@@ -650,6 +704,39 @@ impl Node {
                 effects,
             );
         }
+        if mode == Replicate::Retry {
+            self.multicast_repairs(effects, start);
+        }
+    }
+
+    fn multicast_repairs(&mut self, effects: &mut Vec<Effect>, start: usize) {
+        let Some(live) = &mut self.multicast else {
+            return;
+        };
+        let mut last = 0;
+        let mut position = 0;
+        effects.retain_mut(|effect| {
+            position += 1;
+            if position <= start {
+                return true;
+            }
+            let Effect::Send { message, .. } = effect else {
+                return true;
+            };
+            let Message::AppendEntries {
+                entry: Some(entry), ..
+            } = message
+            else {
+                return true;
+            };
+            if entry.index == last {
+                return false;
+            }
+            last = entry.index;
+            live.repaired_through = live.repaired_through.max(last);
+            *effect = Effect::MulticastRepair(message.clone());
+            true
+        });
     }
 
     fn emit_appends(

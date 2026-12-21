@@ -22,6 +22,11 @@ under the same quorum and durability rules.
 - [x] Request the exact gap ahead of buffered entries and serve it with bounded
   unicast repair. Retain heartbeat fallback for losses the follower cannot
   report or repair traffic that never arrives.
+- [x] Multicast all log data in multicast mode, including repair ranges and
+  heartbeat replay. Union overlapping repairs and support a second group and
+  interface. Compare physical send counts against UDP unicast with nine voters.
+- [ ] Advertise the live sent position independently of the commit watermark
+  so a follower can request a missing final entry without waiting for replay.
 - [ ] Reduce whole-window retries when targeted repair is in flight. Carry
   explicit receiver incarnation if hints need to survive beyond one retry
   tick. Coalesce replies without losing recovery from a dropped ACK.
