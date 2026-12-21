@@ -1,0 +1,18 @@
+node_id = 1
+bind = "127.0.0.1:9401"
+data_dir = "data/node-1"
+run_duration_ms = 6000
+proposals = ["set x=1", "set y=2", "set z=3"]
+
+[timing]
+election_min_ms = 400
+election_max_ms = 600
+heartbeat_ms = 100
+
+[[peers]]
+id = 2
+address = "127.0.0.1:9402"
+
+[[peers]]
+id = 3
+address = "127.0.0.1:9403"

@@ -156,6 +156,28 @@ both publish shutdown status and synchronously flush the provider.
 
 ## Node Configuration
 
+### Run a three-node cluster locally
+
+From the repository root, build once and start all three [example nodes](../examples/three-nodes/):
+
+```sh
+cargo build -p skiff-node
+target/debug/skiff-node -c examples/three-nodes/node-1.toml &
+target/debug/skiff-node -c examples/three-nodes/node-2.toml &
+target/debug/skiff-node -c examples/three-nodes/node-3.toml &
+wait
+```
+
+The nodes use UDP unicast on loopback. Node 1 has the shortest election timeout
+and submits three commands after becoming leader. After six seconds, each
+process prints its role, term, commit index, and applied index. On a fresh run,
+all three should report `commit_index=3 applied_index=3`. The commands are
+opaque demo payloads. Each node keeps its log under `examples/three-nodes/data/`;
+rerunning against that directory recovers the previous log and submits the
+three proposals again.
+
+### Configure an individual node
+
 Skiff reads `skiff.toml` from its working directory by default. Save one file
 per node and use `--config` (or `-c`) to select a different path:
 
