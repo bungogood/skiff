@@ -4,7 +4,46 @@ Keep one deterministic, `no_std` consensus core. The runtime owns storage,
 transport, timers, and application execution. Compare performance changes
 under the same quorum and durability rules.
 
-## Storage and replication
+## Next: repair and backpressure
+
+- [ ] Replace whole-window retries with paced gap repair. Distinguish a missing
+  entry from a follower that has received it and is still syncing. Keep
+  durable ACKs as the only evidence of follower durability; coalesce replies
+  to duplicates without losing recovery from a dropped ACK.
+- [ ] Fall back to explicit unicast when multicast makes no progress. Test
+  group-only loss while unicast stays healthy, including election stability
+  and catch-up.
+- [ ] Keep higher-term traffic, votes, and ACKs moving under WAL and send
+  backpressure. Bound work per turn, reserve control capacity, and make a
+  full outbound queue nonfatal. Make deferred replication retryable and
+  retire stale queued sends after a term change.
+- [ ] Bound admitted-but-uncommitted work by entries and bytes, separately from
+  writer capacity and the per-peer replication window. Report admitted,
+  committed, and applied work at timed shutdown.
+- [ ] Add a current-term no-op on leadership acquisition so an idle cluster can
+  relearn commit progress after restart. Test idle restart and writer ordering
+  across leader changes and suffix replacement.
+
+## Measure before optimizing further
+
+- [ ] Split traffic metrics into new appends, retries, durable ACKs,
+  rejections, and heartbeats. Track actual UDP bytes, syscall counts,
+  socket drops, per-peer lag, queue age, and time at capacity.
+- [ ] On the RK1s, measure raw UDP, the core/codec without disk, and durable WAL
+  independently. Then compare unicast and multicast at equal offered load and
+  durability. Report committed goodput and p50/p99 from scheduled arrival and
+  leader admission, alongside backlog, actual WAL group sizes, and syncs.
+  Keep the local burst as a regression case, not a steady-state capacity test.
+- [ ] Reuse receive and send scratch buffers. Avoid pinning an MTU-sized
+  allocation for a short command; compare compact ownership against copying.
+  Flush outbound once per bounded turn and compare portable UDP with Linux
+  `recvmmsg`/`sendmmsg` at the same packet rate.
+- [ ] Compare Mio socket readiness and writer wakeups with 1 ms polling.
+  Measure idle CPU, timer lateness, and ACK tail latency.
+- [ ] Skip clean WAL checkpoints, use positional writes, and profile sequential
+  recovery reads and rotation separately from the ordinary append path.
+
+## Storage and replication baseline
 
 - [x] Tag log writes and completions with their revision so stale completions
   cannot certify different entries at the same index. Report local proposal
@@ -16,16 +55,14 @@ under the same quorum and durability rules.
   per sync. Test delayed completions, queue saturation, and failed syncs.
 - [x] Coalesce ready follower ACKs within one leader and term without
   acknowledging beyond the matched durable prefix.
-- [ ] Test writer ordering across leader changes and replacement during catch-up.
 - [x] Pipeline replication with a bounded per-peer window. Track sent
-  positions separately from confirmed matches, and test that loss and reordering
-  cannot either strand a follower or turn a retry into durability evidence.
-- [ ] Benchmark unicast versus multicast and synchronous versus batched writes
-  on the RK1s. Measure commit latency, throughput, datagrams, syncs, and queue
-  depth under equivalent durability settings.
-- [ ] Prototype a shared immutable wire/WAL entry record. Compare direct record
-  writes against the current single-copy WAL encoder, including recovery and
-  suffix replacement.
+  positions separately from confirmed matches. Test recovery of a lost
+  middle append and rejection of ACKs beyond the sent range.
+- [x] Publish ordinary WAL batches with one sync and validate the checkpoint
+  against its records on recovery. Require fresh data directories for the new
+  format; test torn batches and stale suffix bytes.
+- [x] Sync recovered term/vote state before using it. Reject an initialized
+  directory missing its hard-state file.
 
 ## Correctness and usability
 
@@ -36,9 +73,12 @@ under the same quorum and durability rules.
 - [ ] Extend deterministic fault schedules beyond the existing scenarios,
   including a four-voter cluster and losing a reply around a crash.
 - [ ] Define a real application state machine and its recovery contract:
-  durable applied progress or replay with idempotent effects. Keep application
-  work out of the network loop when it becomes expensive.
-- [ ] Add snapshots and log compaction. Handle membership changes separately.
+  durable applied progress or replay with idempotent effects. Make apply
+  completion exact or explicitly retry partial batches, and keep expensive
+  application work out of the network loop.
+- [ ] Bound retained history with snapshots and log compaction. Avoid keeping
+  two full in-memory entry arrays just for application and storage reads.
+  Handle membership changes separately.
 - [ ] Validate constructible messages against codec limits at the input
   boundary. Document the trusted-network assumption: source endpoint checks
   are in place; peer authentication is not.
@@ -52,17 +92,16 @@ under the same quorum and durability rules.
 - [ ] Add a concise root README describing what runs today and the scope of the
   Lean proofs.
 
-## Later, guided by benchmarks
+## Wire and disk format experiments
 
-- [ ] Reuse receive buffers and reduce WAL/codec copies. Keep platform-specific
-  batching and CPU affinity private to the runtime and adapters.
-- [ ] Evaluate Mio readiness polling for sockets, timers, and storage wakeups
-  against the current 1 ms polling loop. Measure idle CPU and ACK tail latency.
-- [ ] Compare TCP with the same core and durability rules.
-- [ ] Evaluate MoldUDP64-style packet batching, sequence numbers, and gap
-  repair for UDP transport while preserving Raft's durable acknowledgments.
-- [ ] Profile segment rotation, allocation rates, and durable/commit/apply lag.
-  Evaluate a fixed-width WAL index and LZ4 if those measurements justify them.
+- [ ] Benchmark compact typed headers and multiple contiguous entries per
+  datagram for small commands. Evaluate MoldUDP64-style packet batching and
+  sequence-based gap repair without changing Raft's durable ACK rules.
+- [ ] For large commands, measure scatter/gather before changing both formats.
+  Then prototype a shared immutable wire/WAL entry record with the mutable RPC
+  fields in a separate envelope. Compare copy counts, recovery, and suffix
+  replacement against the current single-copy WAL encoder.
+- [ ] Compare TCP with the same core, workload, and durability rules.
 
 ## Working baseline
 
@@ -77,6 +116,6 @@ under the same quorum and durability rules.
   peer-specific control/retries, and OTLP runtime metrics.
 - [x] Deterministic runtime, codec, and storage fault tests for election,
   replication, conflicting-suffix repair, recovery, and application failure.
-- [x] Lean checks for selected Rust recovery, follower commit, and
-  append-response functions, plus an abstract WAL publication proof. See the
-  [verification scope](docs/RUST_ARCHITECTURE.md#lean-verification).
+- [x] Lean checks for selected Rust recovery, commit bounds, and
+  append-response functions, plus an abstract single-sync WAL publication
+  proof. See the [verification scope](docs/RUST_ARCHITECTURE.md#lean-verification).
