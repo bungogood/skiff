@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use bytes::Bytes;
 
 pub type NodeId = u32;

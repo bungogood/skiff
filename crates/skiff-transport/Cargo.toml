@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bytes.workspace = true
+bytes = { workspace = true, features = ["std"] }
 crc32c.workspace = true
 skiff-core = { path = "../skiff-core" }
 socket2.workspace = true

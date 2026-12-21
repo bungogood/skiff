@@ -7,7 +7,7 @@ impl Node {
         self.record_durable(index);
         let mut effects = Vec::new();
         let mut waiting = Vec::with_capacity(self.pending_acks.len());
-        for ack in std::mem::take(&mut self.pending_acks) {
+        for ack in mem::take(&mut self.pending_acks) {
             if ack.through <= index
                 && self.role == Role::Follower
                 && self.leader_id == Some(ack.leader)
@@ -72,7 +72,7 @@ impl Node {
             .peer_progress
             .values()
             .map(|progress| progress.match_index)
-            .chain(std::iter::once(self.durable_index))
+            .chain(iter::once(self.durable_index))
             .collect::<Vec<_>>();
         matches.sort_unstable();
         let candidate = matches[matches.len() - self.quorum()];
@@ -95,3 +95,5 @@ impl Node {
         vec![Effect::Apply(entries)]
     }
 }
+use alloc::{vec, vec::Vec};
+use core::{iter, mem};

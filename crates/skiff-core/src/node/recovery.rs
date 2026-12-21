@@ -1,6 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+use core::{error::Error, fmt};
 
-use crate::{LogIndex, NodeId, RecoveredState, Role, Term};
+use crate::{HardState, LogIndex, NodeId, RecoveredState, Role, Term};
 
 use super::Node;
 
@@ -23,13 +27,13 @@ pub enum RecoveryError {
     },
 }
 
-impl std::fmt::Display for RecoveryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for RecoveryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "invalid recovered Raft state: {self:?}")
     }
 }
 
-impl std::error::Error for RecoveryError {}
+impl Error for RecoveryError {}
 
 impl Node {
     #[must_use]
@@ -102,32 +106,54 @@ fn validate_recovered_state(
     voters: &BTreeSet<NodeId>,
     recovered: &RecoveredState,
 ) -> Result<(), RecoveryError> {
-    if recovered.hard_state.current_term == 0 && recovered.hard_state.voted_for.is_some() {
-        return Err(RecoveryError::VoteInTermZero);
-    }
-    if let Some(voted_for) = recovered.hard_state.voted_for {
-        if !voters.contains(&voted_for) {
-            return Err(RecoveryError::VoteOutsideVoters(voted_for));
-        }
-    }
+    let vote_is_member = recovered
+        .hard_state
+        .voted_for
+        .is_none_or(|voter| voters.contains(&voter));
+    validate_recovered_vote(recovered.hard_state, vote_is_member)?;
     for (offset, entry) in recovered.log.iter().enumerate() {
         let expected = offset as LogIndex + 1;
-        if entry.index != expected {
-            return Err(RecoveryError::NonContiguousLog {
-                expected,
-                actual: entry.index,
-            });
-        }
-        if entry.term == 0 {
-            return Err(RecoveryError::EntryInTermZero(entry.index));
-        }
-        if entry.term > recovered.hard_state.current_term {
-            return Err(RecoveryError::EntryTermAfterHardState {
-                index: entry.index,
-                entry_term: entry.term,
-                current_term: recovered.hard_state.current_term,
-            });
-        }
+        validate_recovered_entry(
+            expected,
+            entry.index,
+            entry.term,
+            recovered.hard_state.current_term,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_recovered_vote(state: HardState, vote_is_member: bool) -> Result<(), RecoveryError> {
+    let Some(voter) = state.voted_for else {
+        return Ok(());
+    };
+    if state.current_term == 0 {
+        return Err(RecoveryError::VoteInTermZero);
+    }
+    if !vote_is_member {
+        return Err(RecoveryError::VoteOutsideVoters(voter));
+    }
+    Ok(())
+}
+
+fn validate_recovered_entry(
+    expected: LogIndex,
+    actual: LogIndex,
+    entry_term: Term,
+    current_term: Term,
+) -> Result<(), RecoveryError> {
+    if actual != expected {
+        return Err(RecoveryError::NonContiguousLog { expected, actual });
+    }
+    if entry_term == 0 {
+        return Err(RecoveryError::EntryInTermZero(actual));
+    }
+    if entry_term > current_term {
+        return Err(RecoveryError::EntryTermAfterHardState {
+            index: actual,
+            entry_term,
+            current_term,
+        });
     }
     Ok(())
 }

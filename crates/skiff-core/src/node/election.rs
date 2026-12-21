@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use alloc::{collections::BTreeSet, vec, vec::Vec};
 
 use crate::{Effect, HardState, LogIndex, Message, NodeId, Role, Term, Timer};
 

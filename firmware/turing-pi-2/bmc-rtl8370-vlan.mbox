@@ -1,0 +1,3687 @@
+From fa65461cba12f15a3b1bd967e140c9bd556a5fd5 Mon Sep 17 00:00:00 2001
+From: Jonathan Good <github@bungogood.com>
+Date: Sun, 26 Jul 2026 23:36:01 +0100
+Subject: [PATCH 1/6] feat/rtl8370 vlan diagnostics
+
+---
+ docs/rtl8370-vlan-plan.md                     |  253 +++
+ tp2bmc/board/tp2bmc/linux_defconfig           |    2 +
+ tp2bmc/patches/linux/rtl8370-debugfs.patch    |  206 ++
+ .../patches/linux/rtl8370-vlan-support.patch  | 1946 +++++++++++++++++
+ .../linux/rtl8370-vlan-transport-fix.patch    |  138 ++
+ 5 files changed, 2545 insertions(+)
+ create mode 100644 docs/rtl8370-vlan-plan.md
+ create mode 100644 tp2bmc/patches/linux/rtl8370-debugfs.patch
+ create mode 100644 tp2bmc/patches/linux/rtl8370-vlan-support.patch
+ create mode 100644 tp2bmc/patches/linux/rtl8370-vlan-transport-fix.patch
+
+diff --git a/docs/rtl8370-vlan-plan.md b/docs/rtl8370-vlan-plan.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..124f1c1f6eccaa3eecdf56e13533fc89ecd4d5f9
+--- /dev/null
++++ b/docs/rtl8370-vlan-plan.md
+@@ -0,0 +1,253 @@
++# RTL8370 VLAN Enablement Plan
++
++## Goal
++
++Enable hardware-enforced 802.1Q VLAN membership and multicast containment on
++the Turing Pi 2 RTL8370MB-CG without disrupting BMC or RK1 management.
++
++## Current State
++
++The official Turing Pi 2 driver provides DSA port isolation and bridge offload
++but does not expose VLAN filtering, PVID, or VLAN membership callbacks. The
++patch series now adds those callbacks and the required table support. The
++switch is managed through Turing Pi's non-standard RTK-I2C transport, not
++ordinary I2C register reads.
++
++The upstream RTL8365MB VLAN code required a TP2-specific transport correction:
++RTK-I2C supports one 16-bit register per transaction and cannot use regmap bulk
++operations. The corrected image uses individual register operations for table
++and VLAN membership configuration entries.
++
++## Safety Rules
++
++- Keep the official BMC OTA image and SD recovery image available.
++- Use the BMC serial console for every custom firmware boot.
++- Do not modify forwarding, VLAN, or port-control registers until their reset
++  and post-init values have been captured. The chip-ID selector sequence is an
++  exception: it is already used by the production probe and is always cleared.
++- Do not add DSA VLAN callbacks until a single table entry can be written,
++  read back, and restored on target hardware.
++- Validate normal four-node bridging after every firmware boot.
++
++## Phase 1: Read-Only Diagnostics
++
++Add a debugfs report to the existing RTL8370 DSA driver. It must use the
++existing RTK-I2C regmap. Apart from the production driver's temporary chip-ID
++selector sequence, it must perform reads only.
++
++Capture the following state:
++
++- Chip ID, revision, and detected port topology.
++- Global VLAN control, ingress filtering, and accepted-frame registers.
++- All PVID selector registers.
++- VLAN membership configuration entries.
++- VLAN4K table entries for selected VIDs.
++- Port isolation and external-interface state.
++
++Record the output after official firmware initialization. Compare it with the
++RTL8370 vendor-family register references before writing any values.
++
++## Phase 2: Reversible Hardware Probe
++
++Identify an unused membership-table entry from the read-only dump. With serial
++recovery available:
++
++1. Save the entry and affected PVID registers.
++2. Write a test entry that does not affect any live port.
++3. Read it back through RTK-I2C.
++4. Restore the exact saved values.
++5. Confirm all RK1 management links remain reachable.
++
++This phase establishes whether the table layout and access semantics match the
++RTL8370 hardware on Turing Pi 2.
++
++## Phase 3: RTL8370-Specific VLAN Driver
++
++Implement a separate RTL8370 VLAN path rather than enabling RTL8365MB VLAN
++callbacks for chip ID 0x6368. The implementation must:
++
++- Preserve firmware-reserved membership entries.
++- Use validated PVID, membership, VLAN4K, ingress, and egress semantics.
++- Keep VLAN filtering disabled by default.
++- Program only VLAN 1 initially, then one tagged test VLAN.
++- Provide explicit rollback for every register changed.
++
++## Phase 4: Network Validation
++
++Validate in this order:
++
++1. Normal management bridge on all four RK1 nodes.
++2. One tagged unicast VLAN.
++3. Tagged broadcast containment.
++4. Low-rate multicast containment.
++5. Incremental multicast rate tests with router health and switch-port counters.
++
++High-rate multicast is out of scope until each preceding check succeeds.
++
++## Findings
++
++### 2026-07-26: Userspace RTK-I2C Probe
++
++The official BMC detects the switch twice during boot as
++`RTL8370MB-CG` at I2C address `0x5c` on `/dev/i2c-0`. The existing kernel
++driver is bound as `realtek-smi`.
++
++A read-only userspace probe reproduced the driver's three-message RTK-I2C read
++shape using `I2C_RDWR`: a zero-length read address, two no-start register
++bytes, then a no-start two-byte read. Reads of chip ID and revision returned
++`0x0000`, which conflicts with successful in-kernel detection.
++
++No switch registers were written and all node connectivity remained intact.
++The adapter capability report does not expose the required no-start behavior
++through standard userspace tooling. Therefore userspace I2C access is not a
++reliable diagnostic transport for this board.
++
++The next diagnostic must run inside the existing `realtek-smi` kernel driver
++and use its proven RTK-I2C regmap path. A read-only debugfs report is the
++appropriate implementation.
++
++### 2026-07-26: In-Kernel Diagnostic Build
++
++`tp2bmc/patches/linux/rtl8370-debugfs.patch` adds the debugfs file
++`/sys/kernel/debug/rtl8370_identity`. The corrected version performs the same
++bounded selector sequence as the production probe: write `0x0249` to `0x13c2`,
++read `0x1300` and `0x1301`, then clear `0x13c2`. It reports the values as
++`chip_id` and `chip_revision` and does not access forwarding or VLAN controls.
++
++The patched Linux 6.8.12 kernel built successfully with:
++
++```sh
++make O=/work/rtl8370-debug-output BR2_EXTERNAL=/mnt/tp2bmc linux
++```
++
++The diagnostic firmware was subsequently assembled, flashed, and run on the
++BMC. The validation command is:
++
++```sh
++cat /sys/kernel/debug/rtl8370_identity
++```
++
++### 2026-07-26: Live In-Kernel Probe
++
++The diagnostic image was built, checksum-verified, applied through `tpi
++firmware`, and activated with a BMC reboot. The BMC returned with build time
++`2026-07-26 17:40:05-00:00`; all four RK1 nodes again responded to ICMP.
++
++The first image exposed an invalid assumption about debugfs private data and
++caused a recoverable NULL-pointer oops in the reader process. It did not alter
++switch state or interrupt node connectivity. The replacement image uses an
++explicit TP2 switch context, validates its regmap before reading, and completed
++without an oops.
++
++The live read-only report was:
++
++```text
++chip_id=0x0000
++chip_revision=0x0000
++```
++
++During the same boot the driver independently reported `found an RTL8370MB-CG`
++twice. Review of `rtl8365mb_get_chip_id_and_ver()` explains the apparent
++conflict: the driver first writes `0x0249` to selector register `0x13c2`, reads
++`0x1300` and `0x1301`, and then clears `0x13c2`. The diagnostic omitted that
++sequence. The production chip table identifies RTL8370MB-CG as chip ID `0x6368`
++and revision `0x0010`. A corrected report must reuse the exact bounded sequence;
++the zero values do not invalidate the identity registers or RTK-I2C transport.
++
++### 2026-07-26: RTL8370MB-CG Datasheet
++
++`RTL8370MB.pdf` is the exact RTL8370MB draft datasheet, revision 0.2 dated
++2015-08-11, and its ordering table names the `RTL8370MB-CG` package. This is
++direct evidence for the target rather than an RTL8365 or RTL8370N family proxy.
++
++The datasheet verifies:
++
++- Eight integrated copper ports 0-7 and extension GMAC ports 8-9.
++- External register access via RTK-I2C when strap bits `SMI_SEL_1:0` are `11`.
++- A 16-bit register address and 16-bit register value over the management bus.
++- A 4096-entry VLAN table with per-VLAN membership and untag definitions.
++- Port-based and 802.1Q tag-aware VLAN classification, per-port PVID, tagged-only
++  admission, and member-set ingress filtering.
++- Independent controls to discard leaky VLAN frames and multicast VLAN frames
++  between VLAN domains.
++- IGMPv1/v2/v3 and MLDv1/v2 snooping, with the CPU responsible for installing
++  multicast lookup entries.
++
++The datasheet does not publish numeric addresses or bit layouts for VLAN,
++PVID, ingress-filtering, multicast-leakage, or table-access registers. Those
++values still require a matching public SDK source or carefully bounded live
++read validation. No VLAN register write is justified by the datasheet alone.
++
++### 2026-07-26: Public RTL8370MB SDK Sources
++
++Two public source trees contain Realtek SDK code selected or packaged for the
++RTL8370MB:
++
++- `MirrShad/RTL8370SmallDemo` has a complete `RTL8370MB/API` directory,
++  including the generated register map and VLAN implementation.
++- `kelemvor4/er8411` selects `CONFIG_RTL8370MB` and builds the same
++  `rtl8367c_*` API. Its configuration names this path `FORCE_PROBE_RTL8370B`,
++  and its switch probe maps chip ID `0x6368` to `CHIP_RTL8370B`.
++
++The generated maps in both trees agree on the following direct registers and
++the VLAN implementation uses them consistently:
++
++| Register range | SDK meaning |
++| --- | --- |
++| `0x0700-0x0705` | Two 5-bit VLAN member-configuration indexes per port |
++| `0x0728-0x07a7` | 32 VLAN member configurations, four words per entry |
++| `0x07a8` | Global CVLAN filtering enable, bit 0 |
++| `0x07a9` | Per-port ingress filtering enable, bits 0-10 |
++| `0x07aa-0x07ab` | Two-bit accepted-frame mode per port |
++| `0x0500` | Indirect table command and table type |
++| `0x0501` | Indirect table address |
++| `0x0502` | Indirect table status |
++| `0x0510-0x0519` | Indirect table write data |
++| `0x0520-0x0529` | Indirect table read data |
++
++The member-configuration reader performs ordinary reads across
++`0x0728 + index * 4` through `+3`. In contrast, reading a VLAN4K entry requires
++writes to the indirect address and command registers before reading its data.
++Therefore the next VLAN diagnostic may read only `0x0700-0x07ab`; indirect
++table access remains deferred until the corrected identity image has been
++validated and serial recovery is confirmed.
++
++These sources substantially improve confidence in the register addresses, but
++they do not eliminate the need for live read validation: both APIs retain the
++`rtl8367c` naming and classify `0x6368` internally as RTL8370B rather than
++providing a separately generated RTL8370MB register model.
++
++### 2026-07-26: Live Identity and Reversible VLAN4K Probe
++
++The corrected identity sequence returned chip ID `0x6368` and revision
++`0x0010`. Direct reset-state inspection found zeroed VLAN4K entries and VLAN
++membership configurations before DSA bridge setup. A reversible write to
++unused VID 4094 wrote `0000 4000 0000`, read it back, restored the original
++`0000 0000 0000`, and left all four nodes reachable.
++
++### 2026-07-26: VLAN Driver and RTK-I2C Transport Fix
++
++The VLAN implementation is based on the upstream RTL8365MB series and retains
++the TP2 RTK-I2C, CPU-tagging, and bridge-isolation changes. Linux 6.8
++compatibility required explicit mask/shift handling and a composite driver
++object. `CONFIG_VLAN_8021Q` and `CONFIG_BRIDGE_VLAN_FILTERING` are enabled.
++
++The first VLAN-enabled boot consistently failed to attach `node3` and `ge0`.
++VLANMC entry 1 contained malformed repeated words (`0007 0003 0003 0003`).
++The upstream implementation used `regmap_bulk_read()` and
++`regmap_bulk_write()`, but TP2's RTK-I2C transport accepts only one register per
++transaction. `rtl8370-vlan-transport-fix.patch` replaces all five bulk table
++and VLANMC accesses with individual reads and writes. The VLAN mutex is also
++initialized in the TP2 I2C probe.
++
++After deploying the transport fix, all `node1` through `node4`, `ge0`, and
++`ge1` ports attached to `br0` without errors. All four RK1 management addresses
++recovered within eight seconds. VLANMC entry 1 then read back correctly as
++`006f 0000 0000 0001`, representing VLAN 1 membership on all six external
++ports.
++
++Tagged VID 20 has been staged in the Linux bridge on all four node ports while
++bridge filtering remains disabled. A disconnected `ge0` test confirmed that
++the per-port ingress-filter bit changes correctly. Filtering will not be
++enabled on the live bridge until the extended diagnostic explicitly verifies
++the VID 1 and VID 20 VLAN4K entries.
+diff --git a/tp2bmc/board/tp2bmc/linux_defconfig b/tp2bmc/board/tp2bmc/linux_defconfig
+index 80daa659721e9b882eff22cb40696970672a5f4b..9caab5926e11a262ee942707f4f971efc81aa597 100644
+--- a/tp2bmc/board/tp2bmc/linux_defconfig
++++ b/tp2bmc/board/tp2bmc/linux_defconfig
+@@ -53,6 +53,8 @@ CONFIG_INET_IPCOMP=y
+ CONFIG_INET_UDP_DIAG=y
+ CONFIG_IPV6_TUNNEL=y
+ CONFIG_BRIDGE=y
++CONFIG_VLAN_8021Q=y
++CONFIG_BRIDGE_VLAN_FILTERING=y
+ CONFIG_NET_DSA=y
+ CONFIG_NET_DSA_TAG_RTL4_A=y
+ CONFIG_NETLINK_DIAG=y
+diff --git a/tp2bmc/patches/linux/rtl8370-debugfs.patch b/tp2bmc/patches/linux/rtl8370-debugfs.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..f115ceadcf05dbee7c3925844212a961067b8f28
+--- /dev/null
++++ b/tp2bmc/patches/linux/rtl8370-debugfs.patch
+@@ -0,0 +1,206 @@
++diff --git a/drivers/net/dsa/realtek/realtek-smi.c b/drivers/net/dsa/realtek/realtek-smi.c
++index fe7fa886436f..f123456789ab 100644
++--- a/drivers/net/dsa/realtek/realtek-smi.c
+++++ b/drivers/net/dsa/realtek/realtek-smi.c
++@@ -37,3 +37,5 @@
++ #include <linux/gpio/consumer.h>
++ #include <linux/platform_device.h>
+++#include <linux/debugfs.h>
+++#include <linux/seq_file.h>
++ #include <linux/i2c.h>
++@@ -196,3 +198,189 @@
+++static struct realtek_priv *realtek_smi_debugfs_priv;
+++
+++static int realtek_smi_vlan4k_read(struct realtek_priv *priv, unsigned int vid,
+++				   unsigned int table[3])
+++{
+++	unsigned int value;
+++	int ret, word;
+++
+++	ret = regmap_read_poll_timeout(priv->map, 0x0502, value,
+++				       !(value & 0x2000), 10, 10000);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_write(priv->map, 0x0501, vid);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_update_bits(priv->map, 0x0500, 0x000f, 0x0003);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_read_poll_timeout(priv->map, 0x0502, value,
+++				       !(value & 0x2000), 10, 10000);
+++	if (ret)
+++		return ret;
+++
+++	for (word = 0; word < 3; word++) {
+++		ret = regmap_read(priv->map, 0x0520 + word, &table[word]);
+++		if (ret)
+++			return ret;
+++	}
+++
+++	return 0;
+++}
+++
+++static int realtek_smi_vlan4k_write(struct realtek_priv *priv,
+++				    unsigned int vid,
+++				    const unsigned int table[3])
+++{
+++	unsigned int value;
+++	int ret, word;
+++
+++	for (word = 0; word < 3; word++) {
+++		ret = regmap_write(priv->map, 0x0510 + word, table[word]);
+++		if (ret)
+++			return ret;
+++	}
+++
+++	ret = regmap_write(priv->map, 0x0501, vid);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_update_bits(priv->map, 0x0500, 0x000f, 0x000b);
+++	if (ret)
+++		return ret;
+++
+++	return regmap_read_poll_timeout(priv->map, 0x0502, value,
+++					!(value & 0x2000), 10, 10000);
+++}
+++
+++static int realtek_smi_debugfs_show(struct seq_file *s, void *data)
+++{
+++	static const unsigned int vids[] = { 0, 1, 20, 100, 4094 };
+++	static const unsigned int probe[] = { 0, 0x4000, 0 };
+++	struct realtek_priv *priv = realtek_smi_debugfs_priv;
+++	unsigned int chip_id, chip_revision, value;
+++	unsigned int original[3], table[3];
+++	int restore_ret;
+++	int index, port, ret, vid, word;
+++
+++	if (!priv || !priv->map)
+++		return -ENODEV;
+++
+++	/* The ID window is readable only while the driver's selector is set. */
+++	ret = regmap_write(priv->map, 0x13c2, 0x0249);
+++	if (ret)
+++		return ret;
+++
+++	ret = regmap_read(priv->map, 0x1300, &chip_id);
+++	if (ret)
+++		goto clear_selector;
+++
+++	ret = regmap_read(priv->map, 0x1301, &chip_revision);
+++	if (ret)
+++		goto clear_selector;
+++
+++	ret = regmap_write(priv->map, 0x13c2, 0);
+++	if (ret)
+++		return ret;
+++
+++	seq_printf(s, "chip_id=0x%04x\n", chip_id);
+++	seq_printf(s, "chip_revision=0x%04x\n", chip_revision);
+++
+++	for (index = 0; index < 6; index++) {
+++		ret = regmap_read(priv->map, 0x0700 + index, &value);
+++		if (ret)
+++			return ret;
+++		seq_printf(s, "pvid_ctrl[%d]=0x%04x\n", index, value);
+++	}
+++
+++	for (index = 0; index < 32; index++) {
+++		seq_printf(s, "vlan_mc[%d]=", index);
+++		for (word = 0; word < 4; word++) {
+++			ret = regmap_read(priv->map,
+++					  0x0728 + index * 4 + word, &value);
+++			if (ret)
+++				return ret;
+++			seq_printf(s, "%s%04x", word ? " " : "", value);
+++		}
+++		seq_putc(s, '\n');
+++	}
+++
+++	for (index = 0; index < 4; index++) {
+++		ret = regmap_read(priv->map, 0x07a8 + index, &value);
+++		if (ret)
+++			return ret;
+++		seq_printf(s, "vlan_ctrl[0x%04x]=0x%04x\n",
+++			   0x07a8 + index, value);
+++	}
+++
+++	for (port = 0; port < 10; port++) {
+++		ret = regmap_read(priv->map, 0x000e + (port << 5), &value);
+++		if (ret)
+++			return ret;
+++		seq_printf(s, "port_misc[%d]=0x%04x\n", port, value);
+++	}
+++
+++	for (vid = 0; vid < ARRAY_SIZE(vids); vid++) {
+++		ret = realtek_smi_vlan4k_read(priv, vids[vid], table);
+++		if (ret)
+++			return ret;
+++
+++		seq_printf(s, "vlan4k[%u]=%04x %04x %04x\n", vids[vid],
+++			   table[0], table[1], table[2]);
+++	}
+++
+++	memcpy(original, table, sizeof(original));
+++	ret = realtek_smi_vlan4k_write(priv, 4094, probe);
+++	if (ret)
+++		return ret;
+++
+++	ret = realtek_smi_vlan4k_read(priv, 4094, table);
+++	if (!ret)
+++		seq_printf(s, "vlan4k_probe=written %04x %04x %04x\n",
+++			   table[0], table[1], table[2]);
+++
+++	restore_ret = realtek_smi_vlan4k_write(priv, 4094, original);
+++	if (restore_ret)
+++		return restore_ret;
+++	if (ret)
+++		return ret;
+++
+++	ret = realtek_smi_vlan4k_read(priv, 4094, table);
+++	if (ret)
+++		return ret;
+++	seq_printf(s, "vlan4k_probe=restored %04x %04x %04x\n",
+++		   table[0], table[1], table[2]);
+++	if (memcmp(original, table, sizeof(original)))
+++		return -EIO;
+++	return 0;
+++
+++clear_selector:
+++	regmap_write(priv->map, 0x13c2, 0);
+++	return ret;
+++}
+++
+++static int realtek_smi_debugfs_open(struct inode *inode, struct file *file)
+++{
+++	return single_open(file, realtek_smi_debugfs_show, inode->i_private);
+++}
+++
+++static const struct file_operations realtek_smi_debugfs_fops = {
+++	.owner = THIS_MODULE,
+++	.open = realtek_smi_debugfs_open,
+++	.read = seq_read,
+++	.llseek = seq_lseek,
+++	.release = single_release,
+++};
+++
+++static void realtek_smi_debugfs_init(struct realtek_priv *priv)
+++{
+++	realtek_smi_debugfs_priv = priv;
+++	debugfs_create_file("rtl8370_identity", 0400, NULL, priv,
+++			    &realtek_smi_debugfs_fops);
+++}
+++
++ static int realtek_smi_probe(struct i2c_client *client)
++ {
++ 	const struct realtek_variant *var;
++@@ -249,4 +437,5 @@ static int realtek_smi_probe(struct i2c_client *client)
++ 	i2c_set_clientdata(client, priv);
++ 	spin_lock_init(&priv->lock);
+++	realtek_smi_debugfs_init(priv);
++ 
++ 	/* TODO: if power is software controlled, set up any regulators here */
+diff --git a/tp2bmc/patches/linux/rtl8370-vlan-support.patch b/tp2bmc/patches/linux/rtl8370-vlan-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9ed859e87d05e34bc3f00ba0a061a0d6084906f
+--- /dev/null
++++ b/tp2bmc/patches/linux/rtl8370-vlan-support.patch
+@@ -0,0 +1,1946 @@
++diff --git a/drivers/net/dsa/realtek/Makefile b/drivers/net/dsa/realtek/Makefile
++index 0aab572..979146a 100644
++--- a/drivers/net/dsa/realtek/Makefile
+++++ b/drivers/net/dsa/realtek/Makefile
++@@ -3,4 +3,5 @@ obj-$(CONFIG_NET_DSA_REALTEK_MDIO) 	+= realtek-mdio.o
++ obj-$(CONFIG_NET_DSA_REALTEK_SMI) 	+= realtek-smi.o
++ obj-$(CONFIG_NET_DSA_REALTEK_RTL8366RB) += rtl8366.o
++ rtl8366-objs 				:= rtl8366-core.o rtl8366rb.o
++-obj-$(CONFIG_NET_DSA_REALTEK_RTL8365MB) += rtl8365mb.o
+++obj-$(CONFIG_NET_DSA_REALTEK_RTL8365MB) += rtl8365mb-driver.o
+++rtl8365mb-driver-objs := rtl8365mb.o rtl8365mb_table.o rtl8365mb_vlan.o
++diff --git a/drivers/net/dsa/realtek/realtek.h b/drivers/net/dsa/realtek/realtek.h
++index f0d53de..d850f82 100644
++--- a/drivers/net/dsa/realtek/realtek.h
+++++ b/drivers/net/dsa/realtek/realtek.h
++@@ -52,6 +52,11 @@ struct realtek_priv {
++ 	struct regmap		*map;
++ 	struct regmap		*map_nolock;
++ 	struct mutex		map_lock;
+++	/* vlan_lock protects against concurrent Read-Modify-Write operations
+++	 * on the global VLAN 4K and VLANMC tables, such as when adding or
+++	 * deleting port VLAN memberships and PVID configurations.
+++	 */
+++	struct mutex		vlan_lock;
++ 	struct mii_bus		*user_mii_bus;
++ 	struct mii_bus		*bus;
++ 	int			mdio_addr;
++diff --git a/drivers/net/dsa/realtek/rtl8365mb.c b/drivers/net/dsa/realtek/rtl8365mb.c
++index 31e6099..914e3fb 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb.c
++@@ -101,6 +101,7 @@
++ #include <linux/if_vlan.h>
++ 
++ #include "realtek.h"
+++#include "rtl8365mb_vlan.h"
++ 
++ /* Family-specific data and limits */
++ #define RTL8365MB_PHYADDRMAX		7
++@@ -310,6 +311,57 @@
++ #define   RTL8365MB_MSTI_CTRL_PORT_STATE_MASK(_physport) \
++ 		(0x3 << RTL8365MB_MSTI_CTRL_PORT_STATE_OFFSET((_physport)))
++ 
+++/* Miscellaneous port configuration register, incl. VLAN egress mode */
+++#define RTL8365MB_PORT_MISC_CFG_REG_BASE			0x000E
+++#define RTL8365MB_PORT_MISC_CFG_REG(_p) \
+++		(RTL8365MB_PORT_MISC_CFG_REG_BASE + ((_p) << 5))
+++#define   RTL8365MB_PORT_MISC_CFG_SMALL_TAG_IPG_MASK		0x8000
+++#define   RTL8365MB_PORT_MISC_CFG_TX_ITFSP_MODE_MASK		0x4000
+++#define   RTL8365MB_PORT_MISC_CFG_FLOWCTRL_INDEP_MASK		0x2000
+++#define   RTL8365MB_PORT_MISC_CFG_DOT1Q_REMARK_ENABLE_MASK	0x1000
+++#define   RTL8365MB_PORT_MISC_CFG_INGRESSBW_FLOWCTRL_MASK	0x0800
+++#define   RTL8365MB_PORT_MISC_CFG_INGRESSBW_IFG_MASK		0x0400
+++#define   RTL8365MB_PORT_MISC_CFG_RX_SPC_MASK			0x0200
+++#define   RTL8365MB_PORT_MISC_CFG_CRC_SKIP_MASK			0x0100
+++#define   RTL8365MB_PORT_MISC_CFG_PKTGEN_TX_FIRST_MASK		0x0080
+++#define   RTL8365MB_PORT_MISC_CFG_MAC_LOOPBACK_MASK		0x0040
+++/* See &rtl8365mb_vlan_egress_mode */
+++#define   RTL8365MB_PORT_MISC_CFG_VLAN_EGRESS_MODE_MASK		0x0030
+++#define   RTL8365MB_PORT_MISC_CFG_CONGESTION_SUSTAIN_TIME_MASK	0x000F
+++
+++/**
+++ * enum rtl8365mb_vlan_egress_mode - port VLAN egress mode
+++ * @RTL8365MB_VLAN_EGRESS_MODE_ORIGINAL: follow untag mask in VLAN4k table entry
+++ * @RTL8365MB_VLAN_EGRESS_MODE_KEEP: the VLAN tag format of egressed packets
+++ * will remain the same as their ingressed format, but the priority and VID
+++ * fields may be altered
+++ * @RTL8365MB_VLAN_EGRESS_MODE_PRI_TAG: always egress with priority tag
+++ * @RTL8365MB_VLAN_EGRESS_MODE_REAL_KEEP: the VLAN tag format of egressed
+++ * packets will remain the same as their ingressed format, and neither the
+++ * priority nor VID fields can be altered
+++ */
+++enum rtl8365mb_vlan_egress_mode {
+++	RTL8365MB_VLAN_EGRESS_MODE_ORIGINAL = 0,
+++	RTL8365MB_VLAN_EGRESS_MODE_KEEP = 1,
+++	RTL8365MB_VLAN_EGRESS_MODE_PRI_TAG = 2,
+++	RTL8365MB_VLAN_EGRESS_MODE_REAL_KEEP = 3,
+++};
+++
+++/* VLAN control register */
+++#define RTL8365MB_VLAN_CTRL_REG			0x07A8
+++#define   RTL8365MB_VLAN_CTRL_EN_MASK		0x0001
+++
+++/* VLAN ingress filter register */
+++#define RTL8365MB_VLAN_INGRESS_REG				0x07A9
+++#define   RTL8365MB_VLAN_INGRESS_MASK				GENMASK(10, 0)
+++#define   RTL8365MB_VLAN_INGRESS_FILTER_PORT_EN_OFFSET(_p)	(_p)
+++#define   RTL8365MB_VLAN_INGRESS_FILTER_PORT_EN_MASK(_p)	BIT(_p)
+++
+++/* VLAN "transparent" setting registers */
+++#define RTL8365MB_VLAN_EGRESS_TRANSPARENT_REG_BASE	0x09D0
+++#define RTL8365MB_VLAN_EGRESS_TRANSPARENT_REG(_p) \
+++		(RTL8365MB_VLAN_EGRESS_TRANSPARENT_REG_BASE + (_p))
+++
++ /* MIB counter value registers */
++ #define RTL8365MB_MIB_COUNTER_BASE	0x1000
++ #define RTL8365MB_MIB_COUNTER_REG(_x)	(RTL8365MB_MIB_COUNTER_BASE + (_x))
++@@ -826,8 +878,8 @@ static int rtl8365mb_phy_read(struct realtek_priv *priv, int phy, int regnum)
++ 	ret = rtl8365mb_phy_ocp_read(priv, phy, ocp_addr, &val);
++ 	if (ret) {
++ 		dev_err(priv->dev,
++-			"failed to read PHY%d reg %02x @ %04x, ret %d\n", phy,
++-			regnum, ocp_addr, ret);
+++			"failed to read PHY%d reg %02x @ %04x, ret %pe\n", phy,
+++			regnum, ocp_addr, ERR_PTR(ret));
++ 		return ret;
++ 	}
++ 
++@@ -854,8 +906,8 @@ static int rtl8365mb_phy_write(struct realtek_priv *priv, int phy, int regnum,
++ 	ret = rtl8365mb_phy_ocp_write(priv, phy, ocp_addr, val);
++ 	if (ret) {
++ 		dev_err(priv->dev,
++-			"failed to write PHY%d reg %02x @ %04x, ret %d\n", phy,
++-			regnum, ocp_addr, ret);
+++			"failed to write PHY%d reg %02x @ %04x, ret %pe\n", phy,
+++			regnum, ocp_addr, ERR_PTR(ret));
++ 		return ret;
++ 	}
++ 
++@@ -1113,8 +1165,8 @@ static void rtl8365mb_phylink_mac_config(struct dsa_switch *ds, int port,
++ 		ret = rtl8365mb_ext_config_rgmii(priv, port, state->interface);
++ 		if (ret)
++ 			dev_err(priv->dev,
++-				"failed to configure RGMII mode on port %d: %d\n",
++-				port, ret);
+++				"failed to configure RGMII mode on port %d: %pe\n",
+++				port, ERR_PTR(ret));
++ 		return;
++ 	}
++ 
++@@ -1141,8 +1193,8 @@ static void rtl8365mb_phylink_mac_link_down(struct dsa_switch *ds, int port,
++ 						     false, false);
++ 		if (ret)
++ 			dev_err(priv->dev,
++-				"failed to reset forced mode on port %d: %d\n",
++-				port, ret);
+++				"failed to reset forced mode on port %d: %pe\n",
+++				port, ERR_PTR(ret));
++ 
++ 		return;
++ 	}
++@@ -1170,8 +1222,8 @@ static void rtl8365mb_phylink_mac_link_up(struct dsa_switch *ds, int port,
++ 						     rx_pause);
++ 		if (ret)
++ 			dev_err(priv->dev,
++-				"failed to force mode on port %d: %d\n", port,
++-				ret);
+++				"failed to force mode on port %d: %pe\n", port,
+++				ERR_PTR(ret));
++ 
++ 		return;
++ 	}
++@@ -1237,6 +1289,286 @@ static void rtl8365mb_port_stp_state_set(struct dsa_switch *ds, int port,
++ 			   val << RTL8365MB_MSTI_CTRL_PORT_STATE_OFFSET(port));
++ }
++ 
+++static int rtl8365mb_port_set_transparent(struct realtek_priv *priv,
+++					  int igr_port, int egr_port,
+++					  bool enable)
+++{
+++	dev_dbg(priv->dev, "%s transparent VLAN from %d to %d\n",
+++		enable ? "Enable" : "Disable", igr_port, egr_port);
+++
+++	/* "Transparent" between the two ports means that packets forwarded by
+++	 * igr_port and egressed on egr_port will not be filtered by the usual
+++	 * VLAN membership settings.
+++	 */
+++	return regmap_update_bits(priv->map,
+++			RTL8365MB_VLAN_EGRESS_TRANSPARENT_REG(egr_port),
+++			BIT(igr_port), enable ? BIT(igr_port) : 0);
+++}
+++
+++static int rtl8365mb_port_set_ingress_filtering(struct realtek_priv *priv,
+++						int port, bool enable)
+++{
+++	/* Ingress filtering enabled: Discard VLAN-tagged frames if the port is
+++	 * not a member of the VLAN with which the packet is associated.
+++	 * Untagged packets will also be discarded unless the port has a PVID
+++	 * programmed. Priority-tagged frames are treated as untagged frames.
+++	 *
+++	 * Ingress filtering disabled: Accept all tagged and untagged frames.
+++	 */
+++	return regmap_update_bits(priv->map, RTL8365MB_VLAN_INGRESS_REG,
+++			RTL8365MB_VLAN_INGRESS_FILTER_PORT_EN_MASK(port),
+++			enable ?
+++			RTL8365MB_VLAN_INGRESS_FILTER_PORT_EN_MASK(port) :
+++			0);
+++}
+++
+++static int
+++rtl8365mb_port_set_vlan_egress_mode(struct realtek_priv *priv, int port,
+++				    enum rtl8365mb_vlan_egress_mode mode)
+++{
+++	u32 val;
+++
+++	val = FIELD_PREP(RTL8365MB_PORT_MISC_CFG_VLAN_EGRESS_MODE_MASK, mode);
+++	return regmap_update_bits(priv->map,
+++			RTL8365MB_PORT_MISC_CFG_REG(port),
+++			RTL8365MB_PORT_MISC_CFG_VLAN_EGRESS_MODE_MASK, val);
+++}
+++
+++static int rtl8365mb_port_vlan_filtering(struct dsa_switch *ds, int port,
+++					 bool vlan_filtering,
+++					 struct netlink_ext_ack *extack)
+++{
+++	enum rtl8365mb_frame_ingress accepted_frame, prev_accepted_frame;
+++	enum rtl8365mb_vlan_egress_mode mode;
+++	struct realtek_priv *priv = ds->priv;
+++	u32 configured_ports = 0;
+++	struct dsa_port *dp;
+++	u16 pvid_vid;
+++	int ret;
+++
+++	dev_dbg(priv->dev, "port %d: %s VLAN filtering\n", port,
+++		vlan_filtering ? "enable" : "disable");
+++
+++	ret = rtl8365mb_vlan_port_get_framefilter(priv, port,
+++						  &prev_accepted_frame);
+++	if (ret) {
+++		NL_SET_ERR_MSG_MOD(extack,
+++				   "Failed to get current framefilter");
+++		return ret;
+++	}
+++
+++	/* While filtering, only accepts untagged frames if PVID is enabled */
+++	if (vlan_filtering) {
+++		ret = rtl8365mb_vlan_port_get_pvid(priv, port, &pvid_vid);
+++		if (ret)
+++			return ret;
+++
+++		if (pvid_vid)
+++			accepted_frame = RTL8365MB_FRAME_TYPE_ANY_FRAME;
+++		else
+++			accepted_frame = RTL8365MB_FRAME_TYPE_TAGGED_ONLY;
+++	} else {
+++		accepted_frame = RTL8365MB_FRAME_TYPE_ANY_FRAME;
+++	}
+++
+++	/* When vlan filter is enable/disabled in a bridge, this function is
+++	 * called for all member ports. We need to enable/disable ingress
+++	 * VLAN membership check.
+++	 */
+++	ret = rtl8365mb_port_set_ingress_filtering(priv, port, vlan_filtering);
+++	if (ret)
+++		return ret;
+++
+++	/* However, we also enable/disable egress filtering because the switch
+++	 * still consider the egress interface VLAN membership to forward the
+++	 * traffic. We enable/disable that check disabling/enabling transparent
+++	 * VLAN between the ingress port and all other available ports.
+++	 */
+++	dsa_switch_for_each_available_port(dp, ds) {
+++		/* port isolation will still keep traffic inside the bridge */
+++		ret = rtl8365mb_port_set_transparent(priv, port, dp->index,
+++						     !vlan_filtering);
+++		if (ret)
+++			goto undo_transparent;
+++
+++		configured_ports |= BIT(dp->index);
+++	}
+++
+++	if (accepted_frame != prev_accepted_frame) {
+++		ret = rtl8365mb_vlan_port_set_framefilter(priv, port,
+++							  accepted_frame);
+++		if (ret) {
+++			NL_SET_ERR_MSG_MOD(extack,
+++					   "Failed to set port framefilter");
+++			goto undo_transparent;
+++		}
+++	}
+++
+++	/* When VLAN filtering is disabled, preserve frames exactly as received.
+++	 * Otherwise, the VLAN egress pipeline may still alter tag state
+++	 * according to VLAN membership and untag configuration.
+++	 */
+++	if (vlan_filtering)
+++		mode = RTL8365MB_VLAN_EGRESS_MODE_ORIGINAL;
+++	else
+++		mode = RTL8365MB_VLAN_EGRESS_MODE_REAL_KEEP;
+++
+++	ret = rtl8365mb_port_set_vlan_egress_mode(priv, port, mode);
+++	if (ret)
+++		goto undo_set_framefilter;
+++
+++	return ret;
+++
+++undo_set_framefilter:
+++	if (prev_accepted_frame != accepted_frame)
+++		rtl8365mb_vlan_port_set_framefilter(priv, port,
+++						    prev_accepted_frame);
+++undo_transparent:
+++	/* The DSA core guarantees this callback is only invoked on an actual
+++	 * state transition, ensuring the previous hardware state was the
+++	 * opposite (!vlan_filtering). It is also called during setup but, in
+++	 * that case, any failure here aborts the entire switch initialization.
+++	 *
+++	 * VLAN_INGRESS and VLAN_EGRESS_TRANSPARENT states are directly derived
+++	 * from vlan_filtering. That way, we can simply undo it without
+++	 * checking the current HW state as we do with VLAN_EGRESS_MODE.
+++	 */
+++	dsa_switch_for_each_port(dp, ds) {
+++		if (configured_ports & BIT(dp->index))
+++			rtl8365mb_port_set_transparent(priv, port, dp->index,
+++						       vlan_filtering);
+++	}
+++
+++	rtl8365mb_port_set_ingress_filtering(priv, port, !vlan_filtering);
+++
+++	return ret;
+++}
+++
+++static int rtl8365mb_port_vlan_add(struct dsa_switch *ds, int port,
+++				   const struct switchdev_obj_port_vlan *vlan,
+++				   struct netlink_ext_ack *extack)
+++{
+++	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
+++	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
+++	u16 pvid_vid;
+++	struct realtek_priv *priv = ds->priv;
+++	int ret;
+++
+++	dev_dbg(priv->dev, "add VLAN %d on port %d, %s, %s\n",
+++		vlan->vid, port, untagged ? "untagged" : "tagged",
+++		pvid ? "PVID" : "no PVID");
+++
+++	/* VID == 0 is reserved in this driver */
+++	if (vlan->vid == 0) {
+++		NL_SET_ERR_MSG_MOD(extack,
+++				   "VLAN 0 is reserved by this driver");
+++		return -EOPNOTSUPP;
+++	}
+++
+++	mutex_lock(&priv->vlan_lock);
+++
+++	ret = rtl8365mb_vlan_port_get_pvid(priv, port, &pvid_vid);
+++	if (ret)
+++		goto out_unlock;
+++
+++	/* Set PVID if needed */
+++	if (pvid) {
+++		ret = rtl8365mb_vlan_pvid_port_set(ds, port, vlan->vid,
+++						   extack);
+++		if (ret)
+++			goto out_unlock;
+++	} else {
+++		/* or try to unset it if not */
+++		ret = rtl8365mb_vlan_pvid_port_clear(ds, port, vlan->vid);
+++		if (ret)
+++			goto out_unlock;
+++	}
+++
+++	/* add port to vlan4k. It knows nothing about PVID */
+++	ret = rtl8365mb_vlan_4k_port_add(ds, port, vlan, extack);
+++	if (ret)
+++		goto undo_set_pvid;
+++
+++	ret = 0;
+++	goto out_unlock;
+++
+++undo_set_pvid:
+++	/* undo the pvid definition */
+++	if (pvid != (pvid_vid == vlan->vid)) {
+++		if (pvid_vid)
+++			(void)rtl8365mb_vlan_pvid_port_set(ds, port, pvid_vid,
+++							   NULL);
+++		else
+++			(void)rtl8365mb_vlan_pvid_port_clear(ds, port,
+++							     vlan->vid);
+++	}
+++out_unlock:
+++	mutex_unlock(&priv->vlan_lock);
+++	return ret;
+++}
+++
+++static int rtl8365mb_port_vlan_del(struct dsa_switch *ds, int port,
+++				   const struct switchdev_obj_port_vlan *vlan)
+++{
+++	bool untagged = !!(vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
+++	bool pvid = !!(vlan->flags & BRIDGE_VLAN_INFO_PVID);
+++	struct realtek_priv *priv = ds->priv;
+++	int ret;
+++
+++	dev_dbg(priv->dev, "del VLAN %d on port %d, %s, %s\n",
+++		vlan->vid, port, untagged ? "untagged" : "tagged",
+++		pvid ? "PVID" : "no PVID");
+++
+++	/* VID == 0 is reserved in this driver */
+++	if (vlan->vid == 0)
+++		return -EOPNOTSUPP;
+++
+++	mutex_lock(&priv->vlan_lock);
+++	ret = rtl8365mb_vlan_pvid_port_clear(ds, port, vlan->vid);
+++	if (ret)
+++		goto out_unlock;
+++
+++	ret = rtl8365mb_vlan_4k_port_del(ds, port, vlan);
+++	/* There is little incentive to try to undo the removal of PVID (if it
+++	 * was really in use) as an error here might indicate the ASIC stopped
+++	 * to answer.
+++	 */
+++
+++out_unlock:
+++	mutex_unlock(&priv->vlan_lock);
+++	return ret;
+++}
+++
+++/* VLAN support is always enabled in the switch.
+++ *
+++ * Standalone forwarding relies on transparent VLAN mode combined with per-port
+++ * isolation masks restricting egress to CPU ports only.
+++ *
+++ */
+++static int rtl8365mb_vlan_setup(struct dsa_switch *ds)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct dsa_port *dp;
+++	int ret;
+++
+++	dsa_switch_for_each_available_port(dp, ds) {
+++		/* Disable vlan-filtering for all ports */
+++		ret = rtl8365mb_port_vlan_filtering(ds, dp->index, false, NULL);
+++		if (ret) {
+++			dev_err(priv->dev,
+++				"Failed to disable vlan filtering on port %d\n",
+++				dp->index);
+++			return ret;
+++		}
+++	}
+++
+++	/* VLAN is always enabled. */
+++	ret = regmap_update_bits(priv->map, RTL8365MB_VLAN_CTRL_REG,
+++				 RTL8365MB_VLAN_CTRL_EN_MASK,
+++				 FIELD_PREP(RTL8365MB_VLAN_CTRL_EN_MASK, 1));
+++	return ret;
+++}
+++
++ static int rtl8365mb_port_set_learning(struct realtek_priv *priv, int port,
++ 				       bool enable)
++ {
++@@ -1427,8 +1759,8 @@ static void rtl8365mb_get_ethtool_stats(struct dsa_switch *ds, int port, u64 *da
++ 						 mib->length, &data[i]);
++ 		if (ret) {
++ 			dev_err(priv->dev,
++-				"failed to read port %d counters: %d\n", port,
++-				ret);
+++				"failed to read port %d counters: %pe\n", port,
+++				ERR_PTR(ret));
++ 			break;
++ 		}
++ 	}
++@@ -1779,7 +2111,8 @@ static irqreturn_t rtl8365mb_irq(int irq, void *data)
++ 	return IRQ_HANDLED;
++ 
++ out_error:
++-	dev_err(priv->dev, "failed to read interrupt status: %d\n", ret);
+++	dev_err(priv->dev, "failed to read interrupt status: %pe\n",
+++		ERR_PTR(ret));
++ 
++ out_none:
++ 	return IRQ_NONE;
++@@ -1852,10 +2185,13 @@ static int rtl8365mb_irq_setup(struct realtek_priv *priv)
++ 	/* rtl8365mb IRQs cascade off this one */
++ 	irq = of_irq_get(intc, 0);
++ 	if (irq <= 0) {
++-		if (irq != -EPROBE_DEFER)
++-			dev_err(priv->dev, "failed to get parent irq: %d\n",
++-				irq);
++-		ret = irq ? irq : -EINVAL;
+++		if (!irq) {
+++			dev_err(priv->dev, "failed to map IRQ\n");
+++			ret = -EINVAL;
+++		} else {
+++			ret = dev_err_probe(priv->dev, irq,
+++					    "failed to get parent irq\n");
+++		}
++ 		goto out_put_node;
++ 	}
++ 
++@@ -1917,7 +2253,8 @@ static int rtl8365mb_irq_setup(struct realtek_priv *priv)
++ 	ret = request_threaded_irq(irq, NULL, rtl8365mb_irq, IRQF_ONESHOT,
++ 				   "rtl8365mb", priv);
++ 	if (ret) {
++-		dev_err(priv->dev, "failed to request irq: %d\n", ret);
+++		dev_err(priv->dev, "failed to request irq: %pe\n",
+++			ERR_PTR(ret));
++ 		goto out_remove_irqdomain;
++ 	}
++ 
++@@ -2096,14 +2433,16 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 
++ 	ret = rtl8365mb_reset_chip(priv);
++ 	if (ret) {
++-		dev_err(priv->dev, "failed to reset chip: %d\n", ret);
+++		dev_err(priv->dev, "failed to reset chip: %pe\n",
+++			ERR_PTR(ret));
++ 		goto out_error;
++ 	}
++ 
++ 	/* Configure switch to vendor-defined initial state */
++ 	ret = rtl8365mb_switch_init(priv);
++ 	if (ret) {
++-		dev_err(priv->dev, "failed to initialize switch: %d\n", ret);
+++		dev_err(priv->dev, "failed to initialize switch: %pe\n",
+++			ERR_PTR(ret));
++ 		goto out_error;
++ 	}
++ 
++@@ -2114,6 +2453,20 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 	else if (ret)
++ 		dev_info(priv->dev, "no interrupt support\n");
++ 
+++	for (i = 0; i < priv->num_ports; i++) {
+++		/* Cascading (DSA links) is not supported yet.
+++		 * Historically, the driver has always been broken
+++		 * without a dedicated CPU port because CPU tagging
+++		 * would be disabled, rendering the switch entirely
+++		 * non-functional for DSA operations.
+++		 */
+++		if (dsa_is_dsa_port(ds, i)) {
+++			dev_err(priv->dev, "Cascading (DSA link) not supported\n");
+++			ret = -EOPNOTSUPP;
+++			goto out_teardown_irq;
+++		}
+++	}
+++
++ 	/* Configure CPU tagging */
++ 	dsa_switch_for_each_cpu_port(cpu_dp, priv->ds) {
++ 		cpu->mask |= BIT(cpu_dp->index);
++@@ -2122,6 +2475,13 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 			cpu->trap_port = cpu_dp->index;
++ 	}
++ 	cpu->enable = cpu->mask > 0;
+++
+++	if (!cpu->enable) {
+++		dev_err(priv->dev, "no CPU port defined\n");
+++		ret = -EINVAL;
+++		goto out_teardown_irq;
+++	}
+++
++ 	ret = rtl8365mb_cpu_config(priv);
++ 	if (ret)
++ 		goto out_teardown_irq;
++@@ -2166,6 +2526,12 @@ static int rtl8365mb_setup(struct dsa_switch *ds)
++ 		}
++ 	}
++ 
+++	ds->configure_vlan_while_not_filtering = true;
+++
+++	ret = rtl8365mb_vlan_setup(ds);
+++	if (ret)
+++		goto out_teardown_irq;
+++
++ 	/* Start statistics counter polling */
++ 	rtl8365mb_stats_setup(priv);
++ 
++@@ -2223,8 +2589,8 @@ static int rtl8365mb_detect(struct realtek_priv *priv)
++ 
++ 	ret = rtl8365mb_get_chip_id_and_ver(priv->map, &chip_id, &chip_ver);
++ 	if (ret) {
++-		dev_err(priv->dev, "failed to read chip id and version: %d\n",
++-			ret);
+++		dev_err(priv->dev, "failed to read chip id and version: %pe\n",
+++			ERR_PTR(ret));
++ 		return ret;
++ 	}
++ 
++@@ -2267,6 +2633,9 @@ static const struct dsa_switch_ops rtl8365mb_switch_ops_smi = {
++ 	.phylink_mac_link_down = rtl8365mb_phylink_mac_link_down,
++ 	.phylink_mac_link_up = rtl8365mb_phylink_mac_link_up,
++ 	.port_stp_state_set = rtl8365mb_port_stp_state_set,
+++	.port_vlan_add = rtl8365mb_port_vlan_add,
+++	.port_vlan_del = rtl8365mb_port_vlan_del,
+++	.port_vlan_filtering = rtl8365mb_port_vlan_filtering,
++ 	.get_strings = rtl8365mb_get_strings,
++ 	.get_ethtool_stats = rtl8365mb_get_ethtool_stats,
++ 	.get_sset_count = rtl8365mb_get_sset_count,
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_table.c b/drivers/net/dsa/realtek/rtl8365mb_table.c
++new file mode 100644
++index 0000000..f3c8749
++--- /dev/null
+++++ b/drivers/net/dsa/realtek/rtl8365mb_table.c
++@@ -0,0 +1,214 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/* Look-up table query interface for the rtl8365mb switch family
+++ *
+++ * Copyright (C) 2022 Alvin Šipraga <alsi@bang-olufsen.dk>
+++ */
+++
+++#include "rtl8365mb_table.h"
+++#include <linux/regmap.h>
+++
+++/* Table access control register */
+++#define RTL8365MB_TABLE_CTRL_REG		0x0500
+++/* Should be one of rtl8365mb_table enum members */
+++#define   RTL8365MB_TABLE_CTRL_TABLE_MASK	GENMASK(2, 0)
+++/* Should be one of rtl8365mb_table_op enum members */
+++#define   RTL8365MB_TABLE_CTRL_OP_MASK		GENMASK(3, 3)
+++/* Should be one of rtl8365mb_table_l2_method enum members */
+++#define   RTL8365MB_TABLE_CTRL_METHOD_MASK	GENMASK(6, 4)
+++#define   RTL8365MB_TABLE_CTRL_PORT_MASK	GENMASK(11, 8)
+++
+++/* Table access address register */
+++#define RTL8365MB_TABLE_ACCESS_ADDR_REG		0x0501
+++#define   RTL8365MB_TABLE_ADDR_MASK		GENMASK(12, 0)
+++
+++/* Table status register */
+++#define RTL8365MB_TABLE_STATUS_REG			0x0502
+++#define   RTL8365MB_TABLE_STATUS_ADDRESS_MASK		GENMASK(10, 0)
+++/* set for L3, unset for L2  */
+++#define   RTL8365MB_TABLE_STATUS_ADDR_TYPE_MASK		GENMASK(11, 11)
+++#define   RTL8365MB_TABLE_STATUS_HIT_STATUS_MASK	GENMASK(12, 12)
+++#define   RTL8365MB_TABLE_STATUS_BUSY_FLAG_MASK		GENMASK(13, 13)
+++#define   RTL8365MB_TABLE_STATUS_ADDRESS_EXT_MASK	GENMASK(14, 14)
+++
+++/* Table read/write registers */
+++#define RTL8365MB_TABLE_WRITE_BASE			0x0510
+++#define RTL8365MB_TABLE_WRITE_REG(_x) \
+++		(RTL8365MB_TABLE_WRITE_BASE + (_x))
+++#define RTL8365MB_TABLE_READ_BASE			0x0520
+++#define RTL8365MB_TABLE_READ_REG(_x) \
+++		(RTL8365MB_TABLE_READ_BASE + (_x))
+++#define RTL8365MB_TABLE_10TH_DATA_MASK			GENMASK(3, 0)
+++#define RTL8365MB_TABLE_WRITE_10TH_REG \
+++		RTL8365MB_TABLE_WRITE_REG(RTL8365MB_TABLE_ENTRY_MAX_SIZE - 1)
+++
+++static int rtl8365mb_table_poll_busy(struct realtek_priv *priv)
+++{
+++	u32 val;
+++
+++	return regmap_read_poll_timeout(priv->map_nolock,
+++			RTL8365MB_TABLE_STATUS_REG, val,
+++			!FIELD_GET(RTL8365MB_TABLE_STATUS_BUSY_FLAG_MASK, val),
+++			10, 10000);
+++}
+++
+++int rtl8365mb_table_query(struct realtek_priv *priv,
+++			  enum rtl8365mb_table table,
+++			  enum rtl8365mb_table_op op, u16 *addr,
+++			  enum rtl8365mb_table_l2_method method,
+++			  u16 port, u16 *data, size_t size)
+++{
+++	bool addr_as_input = true;
+++	bool write_data = false;
+++	int ret = 0;
+++	u32 cmd;
+++	u32 val;
+++	u32 hit;
+++
+++	/* Prepare target table and operation (read or write) */
+++	cmd = 0;
+++	cmd |= FIELD_PREP(RTL8365MB_TABLE_CTRL_TABLE_MASK, table);
+++	cmd |= FIELD_PREP(RTL8365MB_TABLE_CTRL_OP_MASK, op);
+++	if (op == RTL8365MB_TABLE_OP_READ && table == RTL8365MB_TABLE_L2) {
+++		cmd |= FIELD_PREP(RTL8365MB_TABLE_CTRL_METHOD_MASK, method);
+++		switch (method) {
+++		case RTL8365MB_TABLE_L2_METHOD_MAC:
+++			/*
+++			 * Method MAC requires as input the same L2 table format
+++			 * you'll get as result. However, it might only use mac
+++			 * address and FID/VID fields.
+++			 */
+++			write_data = true;
+++
+++			/* METHOD_MAC does not use addr as input, but may return
+++			 * the matched index.
+++			 */
+++			addr_as_input = false;
+++
+++			break;
+++		case RTL8365MB_TABLE_L2_METHOD_ADDR:
+++		case RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT:
+++		case RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC:
+++		case RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_MC:
+++			break;
+++		case RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC_PORT:
+++			cmd |= FIELD_PREP(RTL8365MB_TABLE_CTRL_PORT_MASK, port);
+++			break;
+++		default:
+++			return -EINVAL;
+++		}
+++	} else if (op == RTL8365MB_TABLE_OP_WRITE) {
+++		write_data = true;
+++
+++		/* Writing to L2 does not use addr as input, as the table index
+++		 * is derived from key fields.
+++		 */
+++		if (table == RTL8365MB_TABLE_L2)
+++			addr_as_input = false;
+++	}
+++
+++	/* To prevent concurrent access to the look-up tables, take the regmap
+++	 * lock manually and access via the map_nolock regmap.
+++	 */
+++	mutex_lock(&priv->map_lock);
+++
+++	/* Protect from a busy table access (i.e. previous access timeouts) */
+++	ret = rtl8365mb_table_poll_busy(priv);
+++	if (ret)
+++		goto out;
+++
+++	/* Write entry data if writing to the table (or L2_METHOD_MAC) */
+++	if (write_data) {
+++		/* bulk write data up to 9th word */
+++		ret = regmap_bulk_write(priv->map_nolock,
+++					RTL8365MB_TABLE_WRITE_BASE,
+++					data,
+++					min_t(size_t, size,
+++					      RTL8365MB_TABLE_ENTRY_MAX_SIZE -
+++						      1));
+++		if (ret)
+++			goto out;
+++
+++		/* 10th register uses only 4 least significant bits */
+++		if (size == RTL8365MB_TABLE_ENTRY_MAX_SIZE) {
+++			val = FIELD_PREP(RTL8365MB_TABLE_10TH_DATA_MASK,
+++					 data[size - 1]);
+++			ret = regmap_update_bits(priv->map_nolock,
+++						 RTL8365MB_TABLE_WRITE_10TH_REG,
+++						 RTL8365MB_TABLE_10TH_DATA_MASK,
+++						 val);
+++		}
+++
+++		if (ret)
+++			goto out;
+++	}
+++
+++	/* Write address (if needed) */
+++	if (addr_as_input) {
+++		ret = regmap_write(priv->map_nolock,
+++				   RTL8365MB_TABLE_ACCESS_ADDR_REG,
+++				   FIELD_PREP(RTL8365MB_TABLE_ADDR_MASK,
+++					      *addr));
+++		if (ret)
+++			goto out;
+++	}
+++
+++	/* Execute */
+++	ret = regmap_write(priv->map_nolock, RTL8365MB_TABLE_CTRL_REG, cmd);
+++	if (ret)
+++		goto out;
+++
+++	/* Poll for completion */
+++	ret = rtl8365mb_table_poll_busy(priv);
+++	if (ret)
+++		goto out;
+++
+++	/* For both reads and writes to the L2 table, check status */
+++	if (table == RTL8365MB_TABLE_L2) {
+++		ret = regmap_read(priv->map_nolock, RTL8365MB_TABLE_STATUS_REG,
+++				  &val);
+++		if (ret)
+++			goto out;
+++
+++		/* Did the query find an entry? */
+++		hit = FIELD_GET(RTL8365MB_TABLE_STATUS_HIT_STATUS_MASK, val);
+++		if (!hit) {
+++			ret = -ENOENT;
+++			goto out;
+++		}
+++
+++		/* If so, extract the address */
+++		*addr = 0;
+++		*addr |= FIELD_GET(RTL8365MB_TABLE_STATUS_ADDRESS_MASK, val);
+++		*addr |= FIELD_GET(RTL8365MB_TABLE_STATUS_ADDRESS_EXT_MASK, val)
+++			 << 11;
+++		/* only set if it is a L3 address */
+++		*addr |= FIELD_GET(RTL8365MB_TABLE_STATUS_ADDR_TYPE_MASK, val)
+++			 << 12;
+++	}
+++
+++	/* Finally, get the table entry if we were reading */
+++	if (op == RTL8365MB_TABLE_OP_READ) {
+++		ret = regmap_bulk_read(priv->map_nolock,
+++				       RTL8365MB_TABLE_READ_BASE,
+++				       data, size);
+++		if (ret)
+++			goto out;
+++
+++		/* For the biggest table entries, the uppermost table
+++		 * entry register has space for only one nibble. Mask
+++		 * out the remainder bits. Empirically I saw nothing
+++		 * wrong with omitting this mask, but it may prevent
+++		 * unwanted behaviour. FYI.
+++		 */
+++		if (size == RTL8365MB_TABLE_ENTRY_MAX_SIZE) {
+++			val = FIELD_GET(RTL8365MB_TABLE_10TH_DATA_MASK,
+++					data[size - 1]);
+++			data[size - 1] = val;
+++		}
+++	}
+++
+++out:
+++	mutex_unlock(&priv->map_lock);
+++
+++	return ret;
+++}
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_table.h b/drivers/net/dsa/realtek/rtl8365mb_table.h
++new file mode 100644
++index 0000000..41280eb
++--- /dev/null
+++++ b/drivers/net/dsa/realtek/rtl8365mb_table.h
++@@ -0,0 +1,138 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/* Look-up table query interface for the rtl8365mb switch family
+++ *
+++ * Copyright (C) 2022 Alvin Šipraga <alsi@bang-olufsen.dk>
+++ */
+++
+++#ifndef _REALTEK_RTL8365MB_TABLE_H
+++#define _REALTEK_RTL8365MB_TABLE_H
+++
+++#include <linux/if_ether.h>
+++#include <linux/types.h>
+++
+++#include "realtek.h"
+++
+++#define RTL8365MB_TABLE_ENTRY_MAX_SIZE			10
+++
+++/*
+++ * enum rtl8365mb_table - available switch tables
+++ * @RTL8365MB_TABLE_ACL_RULE: ACL rules
+++ * @RTL8365MB_TABLE_ACL_ACTION: ACL actions
+++ * @RTL8365MB_TABLE_CVLAN: VLAN4k configurations
+++ * @RTL8365MB_TABLE_L2: filtering database (2K hash table)
+++ * @RTL8365MB_TABLE_IGMP_GROUP: IGMP group database (readonly)
+++ *
+++ * NOTE: Don't change the enum values. They must concur with the field
+++ * described by @RTL8365MB_TABLE_CTRL_TABLE_MASK.
+++ */
+++enum rtl8365mb_table {
+++	RTL8365MB_TABLE_ACL_RULE = 1,
+++	RTL8365MB_TABLE_ACL_ACTION = 2,
+++	RTL8365MB_TABLE_CVLAN = 3,
+++	RTL8365MB_TABLE_L2 = 4,
+++	RTL8365MB_TABLE_IGMP_GROUP = 5,
+++};
+++
+++/*
+++ * enum rtl8365mb_table_op - table query operation
+++ * @RTL8365MB_TABLE_OP_READ: read an entry from the target table
+++ * @RTL8365MB_TABLE_OP_WRITE: write an entry to the target table
+++ *
+++ * NOTE: Don't change the enum values. They must concur with the field
+++ * described by @RTL8365MB_TABLE_CTRL_OP_MASK.
+++ */
+++enum rtl8365mb_table_op {
+++	RTL8365MB_TABLE_OP_READ = 0,
+++	RTL8365MB_TABLE_OP_WRITE = 1,
+++};
+++
+++/*
+++ * enum rtl8365mb_table_l2_method - look-up method for read queries of L2 table
+++ * @RTL8365MB_TABLE_L2_METHOD_MAC: look-up by source MAC address and FID (or
+++ *   VID)
+++ * @RTL8365MB_TABLE_L2_METHOD_ADDR: look-up by entry address
+++ * @RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT: look-up next entry starting from the
+++ *   supplied address
+++ * @RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC: same as ADDR_NEXT but search only
+++ *   unicast addresses
+++ * @RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_MC: same as ADDR_NEXT but search only
+++ *   multicast addresses
+++ * @RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC_PORT: same as ADDR_NEXT_UC but
+++ *   search only entries with matching source port
+++ *
+++ * NOTE: Don't change the enum values. They must concur with the field
+++ * described by @RTL8365MB_TABLE_CTRL_METHOD_MASK
+++ */
+++enum rtl8365mb_table_l2_method {
+++	RTL8365MB_TABLE_L2_METHOD_MAC = 0,
+++	RTL8365MB_TABLE_L2_METHOD_ADDR = 1,
+++	RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT = 2,
+++	RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC = 3,
+++	RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_MC = 4,
+++	/*
+++	 * RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_MC_L3 = 5,
+++	 * RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_MC_L2L3 = 6,
+++	 */
+++	RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC_PORT = 7,
+++};
+++
+++/*
+++ * rtl8365mb_table_query() - read from or write to a switch table
+++ * @priv: driver context
+++ * @table: target table, see &enum rtl8365mb_table
+++ * @op: read or write operation, see &enum rtl8365mb_table_op
+++ * @addr: table address. For indexed tables, this selects the entry to access.
+++ *        For L2 read queries, it is ignored as input for MAC-based lookup
+++ *        methods and used as input for address-based lookup methods. On
+++ *        successful L2 queries, it is updated with the matched entry address.
+++ * @method: L2 table lookup method, see &enum rtl8365mb_table_l2_method.
+++ *	    Ignored for non-L2 tables.
+++ * @port: for L2 read queries using method
+++ *        %RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC_PORT, restrict the search
+++ *        to entries associated with this source port. Ignored otherwise.
+++ * @data: data buffer used to read from or write to the table. For L2 MAC
+++ *        lookups, this buffer provides the lookup key and receives the
+++ *        matched entry contents on success.
+++ * @size: size of @data in 16-bit words. The caller must ensure that @size
+++ *        matches the target table's entry size and does not exceed
+++ *        RTL8365MB_TABLE_ENTRY_MAX_SIZE.
+++ *
+++ * This function provides unified access to the internal tables of the switch.
+++ * All tables except the L2 table are simple indexed tables, where @addr
+++ * selects the entry and @op determines whether the access is a read or a
+++ * write operation.
+++ *
+++ * The content of @data is used as input when writing to tables or when
+++ * specifying the lookup key for L2 MAC searches, and as output for all
+++ * successful read operations. It remains unchanged during write operations or
+++ * failed read operations that return %-ENOENT. For other errors during read
+++ * operations, it is undefined.
+++ *
+++ * The L2 table is a hash table and supports multiple lookup methods. For
+++ * %RTL8365MB_TABLE_L2_METHOD_MAC, an entry is searched based on the MAC
+++ * address and FID/VID fields provided in @data, using the same format as
+++ * an L2 table entry. Address-based methods either read a specific entry
+++ * (%RTL8365MB_TABLE_L2_METHOD_ADDR) or iterate over valid entries starting
+++ * from @addr (%RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT and variants). When using
+++ * %RTL8365MB_TABLE_L2_METHOD_ADDR_NEXT_UC_PORT, only entries associated with
+++ * the specified @port are considered.
+++ *
+++ * On successful L2 operations, @addr is updated with the matched table address
+++ * or allocated entry address. If no matching entry is found, or if an L2 write
+++ * operation fails (e.g., due to a full table during addition or a missing entry
+++ * during deletion), %-ENOENT is returned and @addr remains unchanged. It is the
+++ * caller's responsibility to map the returned error to the appropriate
+++ * semantic error.
+++ *
+++ * @size must match the size of the target table entry, expressed in 16-bit
+++ * words.
+++ *
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int rtl8365mb_table_query(struct realtek_priv *priv,
+++			  enum rtl8365mb_table table,
+++			  enum rtl8365mb_table_op op, u16 *addr,
+++			  enum rtl8365mb_table_l2_method method,
+++			  u16 port, u16 *data, size_t size);
+++
+++#endif /* _REALTEK_RTL8365MB_TABLE_H */
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_vlan.c b/drivers/net/dsa/realtek/rtl8365mb_vlan.c
++new file mode 100644
++index 0000000..ef03237
++--- /dev/null
+++++ b/drivers/net/dsa/realtek/rtl8365mb_vlan.c
++@@ -0,0 +1,944 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/* VLAN configuration interface for the rtl8365mb switch family
+++ *
+++ * Copyright (C) 2022 Alvin Šipraga <alsi@bang-olufsen.dk>
+++ *
+++ * VLAN configuration takes place in two separate domains of the switch: the
+++ * VLAN4k table and the VLAN membership configuration (MC) database. While the
+++ * VLAN4k table is exhaustive and can be fully populated with 4096 VLAN
+++ * configurations, the same does not hold for the VLAN membership configuration
+++ * database, which is limited to 32 entries.
+++ *
+++ * The switch will normally only use the VLAN4k table when making forwarding
+++ * decisions. The VLAN membership configuration database is a vestigial ASIC
+++ * design and is only used for a few specific features in the rtl8365mb
+++ * family. This means that the limit of 32 entries should not hinder us in
+++ * programming a huge number of VLANs into the switch.
+++ *
+++ * One necessary use of the VLAN membership configuration database is for the
+++ * programming of a port-based VLAN ID (PVID). The PVID is programmed on a
+++ * per-port basis via register field, which refers to a specific VLAN membership
+++ * configuration via an index 0~31. In order to maintain coherent behaviour on a
+++ * port with a PVID, it is necessary to keep the VLAN configuration synchronized
+++ * between the VLAN4k table and the VLAN membership configuration database.
+++ *
+++ * Since VLAN membership configs are a scarce resource, it will only be used
+++ * when strictly needed (i.e. a VLAN with members using PVID). Otherwise, the
+++ * VLAN4k will be enough.
+++ *
+++ * With some exceptions, the entries in both the VLAN4k table and the VLAN
+++ * membership configuration database offer the same configuration options. The
+++ * differences are as follows:
+++ *
+++ * 1. VLAN4k entries can specify whether to use Independent or Shared VLAN
+++ *    Learning (IVL or SVL respectively). VLAN membership config entries
+++ *    cannot. This underscores the fact that VLAN membership configs are not
+++ *    involved in the learning process of the ASIC.
+++ *
+++ * 2. VLAN membership config entries use an "enhanced VLAN ID" (efid), which has
+++ *    a range 0~8191 compared with the standard 0~4095 range of the VLAN4k
+++ *    table. This underscores the fact that VLAN membership configs can be used
+++ *    to group ports on a layer beyond the standard VLAN configuration, which
+++ *    may be useful for ACL rules which specify alternative forwarding
+++ *    decisions.
+++ *
+++ * VLANMC index 0 is reserved as a neutral PVID, used for standalone ports.
+++ *
+++ */
+++
+++#include "rtl8365mb_vlan.h"
+++#include "rtl8365mb_table.h"
+++#include <linux/if_bridge.h>
+++#include <linux/lockdep.h>
+++#include <linux/regmap.h>
+++
+++/* CVLAN (i.e. VLAN4k) table entry layout, u16[3] */
+++#define RTL8365MB_CVLAN_ENTRY_SIZE			3 /* 48-bits */
+++#define RTL8365MB_CVLAN_ENTRY_D0_MBR_MASK		GENMASK(7, 0)
+++#define   RTL8365MB_CVLAN_MBR_LO_MASK			GENMASK(7, 0)
+++#define RTL8365MB_CVLAN_ENTRY_D0_UNTAG_MASK		GENMASK(15, 8)
+++#define   RTL8365MB_CVLAN_UNTAG_LO_MASK			GENMASK(7, 0)
+++#define RTL8365MB_CVLAN_ENTRY_D1_FID_MASK		GENMASK(3, 0)
+++#define RTL8365MB_CVLAN_ENTRY_D1_VBPEN_MASK		GENMASK(4, 4)
+++#define RTL8365MB_CVLAN_ENTRY_D1_VBPRI_MASK		GENMASK(7, 5)
+++#define RTL8365MB_CVLAN_ENTRY_D1_ENVLANPOL_MASK		GENMASK(8, 8)
+++#define RTL8365MB_CVLAN_ENTRY_D1_METERIDX_MASK		GENMASK(13, 9)
+++#define   RTL8365MB_CVLAN_METERIDX_LO_MASK		GENMASK(4, 0)
+++#define RTL8365MB_CVLAN_ENTRY_D1_IVL_SVL_MASK		GENMASK(14, 14)
+++/* extends RTL8365MB_CVLAN_ENTRY_D0_MBR_MASK */
+++#define RTL8365MB_CVLAN_ENTRY_D2_MBR_EXT_MASK		GENMASK(2, 0)
+++#define   RTL8365MB_CVLAN_MBR_HI_MASK			GENMASK(10, 8)
+++/* extends RTL8365MB_CVLAN_ENTRY_D0_UNTAG_MASK */
+++#define RTL8365MB_CVLAN_ENTRY_D2_UNTAG_EXT_MASK		GENMASK(5, 3)
+++#define   RTL8365MB_CVLAN_UNTAG_HI_MASK			GENMASK(10, 8)
+++/* extends RTL8365MB_CVLAN_ENTRY_D1_METERIDX_MASK */
+++#define RTL8365MB_CVLAN_ENTRY_D2_METERIDX_EXT_MASK	GENMASK(6, 6)
+++#define   RTL8365MB_CVLAN_METERIDX_HI_MASK		GENMASK(5, 5)
+++
+++/* VLAN member configuration registers 0~31, u16[3] */
+++#define RTL8365MB_VLAN_MC_BASE				0x0728
+++#define RTL8365MB_VLAN_MC_ENTRY_SIZE			4 /* 64-bit */
+++#define RTL8365MB_VLAN_MC_REG(index) \
+++		(RTL8365MB_VLAN_MC_BASE + \
+++		 (RTL8365MB_VLAN_MC_ENTRY_SIZE * (index)))
+++#define   RTL8365MB_VLAN_MC_D0_MBR_MASK			GENMASK(10, 0)
+++#define   RTL8365MB_VLAN_MC_D1_FID_MASK			GENMASK(3, 0)
+++
+++#define   RTL8365MB_VLAN_MC_D2_VBPEN_MASK		GENMASK(0, 0)
+++#define   RTL8365MB_VLAN_MC_D2_VBPRI_MASK		GENMASK(3, 1)
+++#define   RTL8365MB_VLAN_MC_D2_ENVLANPOL_MASK		GENMASK(4, 4)
+++#define   RTL8365MB_VLAN_MC_D2_METERIDX_MASK		GENMASK(10, 5)
+++#define   RTL8365MB_VLAN_MC_D3_EVID_MASK		GENMASK(12, 0)
+++
+++/* Some limits for VLAN4k/VLAN membership config entries */
+++#define RTL8365MB_PRIORITYMAX	7
+++#define RTL8365MB_FIDMAX	15
+++#define RTL8365MB_METERMAX	63
+++#define RTL8365MB_VLAN_MCMAX	31
+++
+++/* RTL8367S supports 4k vlans (vid<=4095) and 32 enhanced vlans
+++ * for VIDs up to 8191
+++ */
+++#define RTL8365MB_MAX_4K_VID	0x0FFF /* 4095 */
+++#define RTL8365MB_MAX_MC_VID	0x1FFF /* 8191 */
+++
+++ /* Port-based VID registers 0~5 - each one holds an MC index for two ports */
+++#define RTL8365MB_VLAN_PVID_CTRL_BASE			0x0700
+++#define RTL8365MB_VLAN_PVID_CTRL_REG(_p) \
+++		(RTL8365MB_VLAN_PVID_CTRL_BASE + ((_p) >> 1))
+++#define   RTL8365MB_VLAN_PVID_CTRL_PORT0_MCIDX_MASK	0x001F
+++#define   RTL8365MB_VLAN_PVID_CTRL_PORT1_MCIDX_MASK	0x1F00
+++#define   RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_OFFSET(_p) \
+++		(((_p) & 1) << 3)
+++#define   RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_MASK(_p) \
+++		(0x1F << RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_OFFSET(_p))
+++
+++/* Frame type filtering registers */
+++#define RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_BASE	0x07aa
+++#define RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_REG(port) \
+++		(RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_BASE + ((port) >> 3))
+++/* required as FIELD_PREP cannot use non-constant masks */
+++#define RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_MASK(port) \
+++		(0x3 << RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_OFFSET(port))
+++#define RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_OFFSET(port) \
+++		(((port) & 0x7) << 1)
+++
+++/*
+++ * struct rtl8365mb_vlan4k - VLAN4k table entry
+++ * @vid: VLAN ID (0~4095)
+++ * @member: port mask of ports in this VLAN
+++ * @untag: port mask of ports which untag on egress
+++ * @fid: filter ID - only used with SVL (unused)
+++ * @priority: priority classification (unused)
+++ * @priority_en: enable priority (unused)
+++ * @policing_en: enable policing (unused)
+++ * @ivl_en: enable IVL instead of default SVL
+++ * @meteridx: metering index (unused)
+++ *
+++ * This structure is used to get/set entries in the VLAN4k table. The
+++ * VLAN4k table dictates the VLAN configuration for the switch for the
+++ * vast majority of features.
+++ */
+++struct rtl8365mb_vlan4k {
+++	u16 vid;
+++	u16 member;
+++	u16 untag;
+++	u8 fid : 4;
+++	u8 priority : 3;
+++	u8 priority_en : 1;
+++	u8 policing_en : 1;
+++	u8 ivl_en : 1;
+++	u8 meteridx : 6;
+++};
+++
+++/*
+++ * struct rtl8365mb_vlanmc - VLAN membership config
+++ * @evid: Enhanced VLAN ID (0~8191)
+++ * @member: port mask of ports in this VLAN
+++ * @fid: filter ID - only used with SVL (unused)
+++ * @priority: priority classification (unused)
+++ * @priority_en: enable priority (unused)
+++ * @policing_en: enable policing (unused)
+++ * @meteridx: metering index (unused)
+++ *
+++ * This structure is used to get/set entries in the VLAN membership
+++ * configuration database. This feature is largely vestigial, but
+++ * still needed for at least the following features:
+++ *   - PVID configuration
+++ *   - ACL configuration
+++ *   - selection of VLAN by the CPU tag when VSEL=1, although the switch
+++ *     can also select VLAN based on the VLAN tag if VSEL=0
+++ *
+++ * This is a low-level structure and it is recommended to interface with
+++ * the VLAN membership config database via &struct rtl8365mb_vlanmc_entry.
+++ */
+++struct rtl8365mb_vlanmc {
+++	u16 evid;
+++	u16 member;
+++	u8 fid : 4;
+++	u8 priority : 3;
+++	u8 priority_en : 1;
+++	u8 policing_en : 1;
+++	u8 meteridx : 6;
+++};
+++
+++static int rtl8365mb_vlan_4k_read(struct realtek_priv *priv, u16 vid,
+++				  struct rtl8365mb_vlan4k *vlan4k)
+++{
+++	u16 data[RTL8365MB_CVLAN_ENTRY_SIZE];
+++	int val;
+++	int ret;
+++
+++	ret = rtl8365mb_table_query(priv, RTL8365MB_TABLE_CVLAN,
+++				    RTL8365MB_TABLE_OP_READ, &vid, 0, 0,
+++				    data, ARRAY_SIZE(data));
+++	if (ret)
+++		return ret;
+++
+++	/* Unpack table entry */
+++	memset(vlan4k, 0, sizeof(*vlan4k));
+++	vlan4k->vid = vid;
+++
+++	val = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D0_MBR_MASK, data[0]);
+++	vlan4k->member = FIELD_PREP(RTL8365MB_CVLAN_MBR_LO_MASK, val);
+++	val = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D2_MBR_EXT_MASK, data[2]);
+++	vlan4k->member |= FIELD_PREP(RTL8365MB_CVLAN_MBR_HI_MASK, val);
+++
+++	val = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D0_UNTAG_MASK, data[0]);
+++	vlan4k->untag = FIELD_PREP(RTL8365MB_CVLAN_UNTAG_LO_MASK, val);
+++	val = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D2_UNTAG_EXT_MASK, data[2]);
+++	vlan4k->untag |= FIELD_PREP(RTL8365MB_CVLAN_UNTAG_HI_MASK, val);
+++
+++	vlan4k->fid = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D1_FID_MASK, data[1]);
+++	vlan4k->priority_en =
+++		FIELD_GET(RTL8365MB_CVLAN_ENTRY_D1_VBPEN_MASK, data[1]);
+++	vlan4k->priority =
+++		FIELD_GET(RTL8365MB_CVLAN_ENTRY_D1_VBPRI_MASK, data[1]);
+++	vlan4k->policing_en =
+++		FIELD_GET(RTL8365MB_CVLAN_ENTRY_D1_ENVLANPOL_MASK, data[1]);
+++
+++	val = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D1_METERIDX_MASK, data[1]);
+++	val = FIELD_PREP(RTL8365MB_CVLAN_METERIDX_LO_MASK, val);
+++	vlan4k->meteridx = val;
+++	val = FIELD_GET(RTL8365MB_CVLAN_ENTRY_D2_METERIDX_EXT_MASK, data[2]);
+++	val = FIELD_PREP(RTL8365MB_CVLAN_METERIDX_HI_MASK, val);
+++	vlan4k->meteridx |= val;
+++
+++	vlan4k->ivl_en =
+++		FIELD_GET(RTL8365MB_CVLAN_ENTRY_D1_IVL_SVL_MASK, data[1]);
+++
+++	return 0;
+++}
+++
+++static int rtl8365mb_vlan_4k_write(struct realtek_priv *priv,
+++				   const struct rtl8365mb_vlan4k *vlan4k)
+++{
+++	u16 data[RTL8365MB_CVLAN_ENTRY_SIZE] = { 0 };
+++	u16 vid;
+++	int val;
+++
+++	/* Pack table entry value */
+++	val = FIELD_GET(RTL8365MB_CVLAN_MBR_LO_MASK, vlan4k->member);
+++	data[0] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D0_MBR_MASK, val);
+++
+++	val = FIELD_GET(RTL8365MB_CVLAN_UNTAG_LO_MASK, vlan4k->untag);
+++	data[0] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D0_UNTAG_MASK, val);
+++
+++	data[1] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D1_FID_MASK, vlan4k->fid);
+++	data[1] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D1_VBPEN_MASK,
+++			      vlan4k->priority_en);
+++	data[1] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D1_VBPRI_MASK,
+++			      vlan4k->priority);
+++	data[1] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D1_ENVLANPOL_MASK,
+++			      vlan4k->policing_en);
+++
+++	/* FIELD_* does not play nice with struct bitfield. */
+++	val = vlan4k->meteridx;
+++	val = FIELD_GET(RTL8365MB_CVLAN_METERIDX_LO_MASK, val);
+++	data[1] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D1_METERIDX_MASK, val);
+++
+++	data[1] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D1_IVL_SVL_MASK,
+++			      vlan4k->ivl_en);
+++
+++	val = FIELD_GET(RTL8365MB_CVLAN_MBR_HI_MASK, vlan4k->member);
+++	data[2] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D2_MBR_EXT_MASK, val);
+++
+++	val = FIELD_GET(RTL8365MB_CVLAN_UNTAG_HI_MASK, vlan4k->untag);
+++	data[2] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D2_UNTAG_EXT_MASK, val);
+++
+++	val = vlan4k->meteridx;
+++	val = FIELD_GET(RTL8365MB_CVLAN_METERIDX_HI_MASK, val);
+++	data[2] |= FIELD_PREP(RTL8365MB_CVLAN_ENTRY_D2_METERIDX_EXT_MASK, val);
+++
+++	vid = vlan4k->vid;
+++	return rtl8365mb_table_query(priv, RTL8365MB_TABLE_CVLAN,
+++				     RTL8365MB_TABLE_OP_WRITE, &vid, 0, 0,
+++				     data, ARRAY_SIZE(data));
+++}
+++
+++static int
+++rtl8365mb_vlan_4k_port_set(struct dsa_switch *ds, int port,
+++			   const struct switchdev_obj_port_vlan *vlan,
+++			   struct netlink_ext_ack *extack,
+++			   bool include)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb_vlan4k vlan4k = {0};
+++	int ret;
+++
+++	dev_dbg(priv->dev, "%s VLAN %d 4K on port %d\n",
+++		include ? "add" : "del",
+++		vlan->vid, port);
+++
+++	if (vlan->vid > RTL8365MB_MAX_4K_VID) {
+++		NL_SET_ERR_MSG_MOD(extack, "VLAN ID greater than "
+++				   __stringify(RTL8365MB_MAX_4K_VID));
+++		return -EINVAL;
+++	}
+++
+++	ret = rtl8365mb_vlan_4k_read(priv, vlan->vid, &vlan4k);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to read VLAN 4k table\n");
+++		return ret;
+++	}
+++
+++	if (include)
+++		vlan4k.member |= BIT(port);
+++	else
+++		vlan4k.member &= ~BIT(port);
+++
+++	if (include && (vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED))
+++		vlan4k.untag |= BIT(port);
+++	else
+++		vlan4k.untag &= ~BIT(port);
+++	vlan4k.ivl_en = true; /* always use Independent VLAN Learning */
+++
+++	ret = rtl8365mb_vlan_4k_write(priv, &vlan4k);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to write VLAN 4k table\n");
+++		return ret;
+++	}
+++
+++	return 0;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_4k_port_add() - Add a port to a VLAN 4K table entry
+++ * @ds: dsa switch instance
+++ * @port: port index
+++ * @vlan: switchdev VLAN object containing the target VID and flags
+++ * @extack: netlink extended ACK for error reporting
+++ *
+++ * Adds the specified port to the hardware VLAN 4K membership table.
+++ *
+++ * Context: Can sleep. Must be called with &priv->vlan_lock held.
+++ * Takes and releases &priv->map_lock.
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int rtl8365mb_vlan_4k_port_add(struct dsa_switch *ds, int port,
+++			       const struct switchdev_obj_port_vlan *vlan,
+++			       struct netlink_ext_ack *extack)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++
+++	lockdep_assert_held(&priv->vlan_lock);
+++
+++	return rtl8365mb_vlan_4k_port_set(ds, port, vlan, extack, true);
+++}
+++
+++/*
+++ * rtl8365mb_vlan_4k_port_del() - Remove a port from a VLAN 4K table entry
+++ * @ds: dsa switch instance
+++ * @port: port index
+++ * @vlan: switchdev VLAN object containing the target VID
+++ *
+++ * Removes the specified port from the hardware VLAN 4K membership table.
+++ *
+++ * Context: Can sleep. Must be called with &priv->vlan_lock held.
+++ * Takes and releases &priv->map_lock.
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int rtl8365mb_vlan_4k_port_del(struct dsa_switch *ds, int port,
+++			       const struct switchdev_obj_port_vlan *vlan)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++
+++	lockdep_assert_held(&priv->vlan_lock);
+++
+++	return rtl8365mb_vlan_4k_port_set(ds, port, vlan, NULL, false);
+++}
+++
+++static int rtl8365mb_vlan_mc_read(struct realtek_priv *priv, u32 index,
+++				  struct rtl8365mb_vlanmc *vlanmc)
+++{
+++	u16 data[RTL8365MB_VLAN_MC_ENTRY_SIZE];
+++	int ret;
+++
+++	ret = regmap_bulk_read(priv->map, RTL8365MB_VLAN_MC_REG(index), &data,
+++			       RTL8365MB_VLAN_MC_ENTRY_SIZE);
+++	if (ret)
+++		return ret;
+++
+++	vlanmc->member = FIELD_GET(RTL8365MB_VLAN_MC_D0_MBR_MASK, data[0]);
+++	vlanmc->fid = FIELD_GET(RTL8365MB_VLAN_MC_D1_FID_MASK, data[1]);
+++	vlanmc->meteridx = FIELD_GET(RTL8365MB_VLAN_MC_D2_METERIDX_MASK,
+++				     data[2]);
+++	vlanmc->policing_en = FIELD_GET(RTL8365MB_VLAN_MC_D2_ENVLANPOL_MASK,
+++					data[2]);
+++	vlanmc->priority = FIELD_GET(RTL8365MB_VLAN_MC_D2_VBPRI_MASK, data[2]);
+++	vlanmc->priority_en = FIELD_GET(RTL8365MB_VLAN_MC_D2_VBPEN_MASK,
+++					data[2]);
+++	vlanmc->evid = FIELD_GET(RTL8365MB_VLAN_MC_D3_EVID_MASK, data[3]);
+++
+++	return 0;
+++}
+++
+++static int rtl8365mb_vlan_mc_write(struct realtek_priv *priv, u32 index,
+++				   const struct rtl8365mb_vlanmc *vlanmc)
+++{
+++	u16 data[RTL8365MB_VLAN_MC_ENTRY_SIZE] = { 0 };
+++	int ret;
+++
+++	data[0] |= FIELD_PREP(RTL8365MB_VLAN_MC_D0_MBR_MASK, vlanmc->member);
+++	data[1] |= FIELD_PREP(RTL8365MB_VLAN_MC_D1_FID_MASK, vlanmc->fid);
+++	data[2] |= FIELD_PREP(RTL8365MB_VLAN_MC_D2_METERIDX_MASK,
+++			      vlanmc->meteridx);
+++	data[2] |= FIELD_PREP(RTL8365MB_VLAN_MC_D2_ENVLANPOL_MASK,
+++			      vlanmc->policing_en);
+++	data[2] |=
+++		FIELD_PREP(RTL8365MB_VLAN_MC_D2_VBPRI_MASK, vlanmc->priority);
+++	data[2] |= FIELD_PREP(RTL8365MB_VLAN_MC_D2_VBPEN_MASK,
+++			      vlanmc->priority_en);
+++	data[3] |= FIELD_PREP(RTL8365MB_VLAN_MC_D3_EVID_MASK, vlanmc->evid);
+++
+++	ret = regmap_bulk_write(priv->map, RTL8365MB_VLAN_MC_REG(index), &data,
+++				RTL8365MB_VLAN_MC_ENTRY_SIZE);
+++
+++	return ret;
+++}
+++
+++static int rtl8365mb_vlan_mc_erase(struct realtek_priv *priv, u32 index)
+++{
+++	u16 data[RTL8365MB_VLAN_MC_ENTRY_SIZE] = { 0 };
+++	int ret;
+++
+++	ret = regmap_bulk_write(priv->map, RTL8365MB_VLAN_MC_REG(index), &data,
+++				RTL8365MB_VLAN_MC_ENTRY_SIZE);
+++
+++	return ret;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_mc_find() - find VLANMC index by VID or the first free index
+++ *
+++ * @priv: realtek_priv pointer
+++ * @vid: VLAN ID
+++ * @index: found index
+++ * @first_free: found free index
+++ *
+++ * If a VLAN MC entry using @vid was found, @index will return the matched index
+++ * and @first_free is undefined. If not found, @index will return 0 and
+++ * @first_free will return the first found free index in VLAN MC or 0 if the
+++ * table is full.
+++ *
+++ * Although 0 is a valid VLAN MC index, it is reserved for ports without PVID,
+++ * including standalone, non-member ports. It uses VID == 0.
+++ *
+++ * Both @index and @first_free will be in the * 1..@RTL8365MB_VLAN_MCMAX range.
+++ *
+++ * Return: Returns 0 on success, a negative error on failure.
+++ */
+++static int rtl8365mb_vlan_mc_find(struct realtek_priv *priv, u16 vid,
+++				  u8 *index, u8 *first_free)
+++{
+++	u32 vlan_entry_d3;
+++	u8 vlanmc_idx;
+++	u16 evid;
+++	int ret;
+++
+++	*index = 0;
+++	*first_free = 0;
+++
+++	/* look for existing entry or an empty one */
+++	/* By design, VlanMC[0] is reserved as a neutral PVID value for
+++	 * standalone ports. It always has EVID == 0. That way, we assume that
+++	 * all entries after index 0 with VID == 0 are empty.
+++	 **/
+++	for (vlanmc_idx = 1; vlanmc_idx <= RTL8365MB_VLAN_MCMAX; vlanmc_idx++) {
+++		/* just read the 4th word, where the evid is */
+++		ret = regmap_read(priv->map,
+++				  RTL8365MB_VLAN_MC_REG(vlanmc_idx) + 3,
+++				  &vlan_entry_d3);
+++		if (ret)
+++			return ret;
+++
+++		evid = FIELD_GET(RTL8365MB_VLAN_MC_D3_EVID_MASK, vlan_entry_d3);
+++
+++		if (evid == vid) {
+++			*index = vlanmc_idx;
+++			return 0;
+++		}
+++
+++		if (evid == 0x0 && *first_free < 1)
+++			*first_free = vlanmc_idx;
+++	}
+++	return 0;
+++}
+++
+++static int rtl8365mb_vlan_port_get_pvid_idx(struct realtek_priv *priv,
+++					    int port, u8 *vlanmc_idx)
+++{
+++	u32 data;
+++	int ret;
+++
+++	ret = regmap_read(priv->map, RTL8365MB_VLAN_PVID_CTRL_REG(port), &data);
+++	if (ret)
+++		return ret;
+++
+++	*vlanmc_idx = (data & RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_MASK(port))
+++		      >> RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_OFFSET(port);
+++
+++	return 0;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_mc_port_set() - include or exclude a port from VlanMC
+++ * @ds: dsa switch
+++ * @port: the port number
+++ * @vid: the vlan VID to include/exclude @port
+++ * @pvid: inform if vid is used as pvid in @port
+++ * @extack: optional extack to return errors
+++ * @include: whether to include or exclude @port
+++ *
+++ * This function is used to include/exclude ports to the VlanMC table.
+++ *
+++ * VlanMC stands for VLAN membership config and it is used exclusively for
+++ * PVID. If @vlan members are not using PVID, this function will either
+++ * remove or not create a new VlanMC entry.
+++ *
+++ * VlanMC members are used as a reference port map, cleaning the entry once
+++ * no port is using it.
+++ *
+++ * Port PVID and accepted frame type are updated as well.
+++ *
+++ * Context: Can sleep. Must be called with &priv->vlan_lock held.
+++ * Takes and releases &priv->map_lock.
+++ * Return: Returns 0 on success, a negative error on failure.
+++ */
+++static
+++int rtl8365mb_vlan_mc_port_set(struct dsa_switch *ds, int port,
+++			       u16 vid, bool pvid,
+++			       struct netlink_ext_ack *extack,
+++			       bool include)
+++{
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb_vlanmc vlanmc = {0};
+++	u8 first_unused = 0;
+++	u8 vlanmc_idx = 0;
+++	int ret;
+++
+++	dev_dbg(priv->dev, "%s VLAN %d MC on port %d\n",
+++		include ? "add" : "del",
+++		vid, port);
+++
+++	if (vid > RTL8365MB_MAX_MC_VID) {
+++		NL_SET_ERR_MSG_MOD(extack, "VLAN ID greater than "
+++				   __stringify(RTL8365MB_MAX_MC_VID));
+++		return -EINVAL;
+++	}
+++
+++	/* look for existing entry or an empty slot */
+++	ret = rtl8365mb_vlan_mc_find(priv, vid, &vlanmc_idx,
+++				     &first_unused);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to find a VLAN MC table index\n");
+++		return ret;
+++	}
+++
+++	if (vlanmc_idx) {
+++		ret = rtl8365mb_vlan_mc_read(priv, vlanmc_idx, &vlanmc);
+++		if (ret) {
+++			dev_err(priv->dev, "Failed to read VLAN MC table\n");
+++			return ret;
+++		}
+++	} else if (include) {
+++		/* for now, vlan_mc is only required for PVID. Defer allocation
+++		 * until at least one port uses PVID.
+++		 */
+++		if (!pvid) {
+++			dev_dbg(priv->dev,
+++				"Not creating VlanMC for vlan %d until a port uses PVID (%d does not)\n",
+++				vid, port);
+++			return 0;
+++		}
+++
+++		if (!first_unused) {
+++			NL_SET_ERR_MSG_MOD(extack, "All VLAN MC entries (0.."
+++					   __stringify(RTL8365MB_VLAN_MCMAX)
+++					   ") are in use.");
+++			return -ENOSPC;
+++		}
+++
+++		vlanmc_idx = first_unused;
+++		vlanmc.evid = vid;
+++
+++	} else /* excluding and VLANMC not found */ {
+++		return 0;
+++	}
+++
+++	dev_dbg(priv->dev,
+++		"VLAN %d (idx: %d) PVID curr members: %08x\n",
+++		vid, vlanmc_idx, vlanmc.member);
+++
+++	/* here we either have an existing VLANMC (with PVID members) or the
+++	 * added port is using this VLAN as PVID
+++	 */
+++	if (include)
+++		vlanmc.member |= BIT(port);
+++	else
+++		vlanmc.member &= ~BIT(port);
+++
+++	/* just like we don't need to create a VLAN_MC when there is no port
+++	 * using it as PVID, we can erase it when there is no more port using
+++	 * it as PVID.
+++	 */
+++	if (!vlanmc.member) {
+++		dev_dbg(priv->dev,
+++			"Clearing VlanMC index %d previously used by VID %d\n",
+++			vlanmc_idx, vid);
+++		ret = rtl8365mb_vlan_mc_erase(priv, vlanmc_idx);
+++	} else {
+++		dev_dbg(priv->dev,
+++			"Saving VlanMC index %d with VID %d\n",
+++			vlanmc_idx, vid);
+++		ret = rtl8365mb_vlan_mc_write(priv, vlanmc_idx, &vlanmc);
+++	}
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to write vlan MC entry\n");
+++		return ret;
+++	}
+++
+++	return 0;
+++}
+++
+++static int rtl8365mb_vlan_port_set_pvid(struct realtek_priv *priv,
+++					int port, u16 vlanmc_idx)
+++{
+++	int ret;
+++	u32 val;
+++
+++	dev_dbg(priv->dev, "set PVID IDX %d on port %d\n", vlanmc_idx, port);
+++
+++	val = vlanmc_idx << RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_OFFSET(port);
+++	ret = regmap_update_bits(priv->map,
+++				 RTL8365MB_VLAN_PVID_CTRL_REG(port),
+++				 RTL8365MB_VLAN_PVID_CTRL_PORT_MCIDX_MASK(port),
+++				 val);
+++	if (ret)
+++		return ret;
+++
+++	return 0;
+++}
+++
+++static int rtl8365mb_vlan_get_pvid_mc(struct realtek_priv *priv,
+++				      int port, u8 *vlanmc_idx,
+++				      struct rtl8365mb_vlanmc *vlanmc)
+++{
+++	int ret;
+++
+++	ret = rtl8365mb_vlan_port_get_pvid_idx(priv, port, vlanmc_idx);
+++	if (ret)
+++		return ret;
+++
+++	memset(vlanmc, 0, sizeof(*vlanmc));
+++
+++	if (!*vlanmc_idx)
+++		return 0;
+++
+++	ret = rtl8365mb_vlan_mc_read(priv, *vlanmc_idx, vlanmc);
+++	if (ret)
+++		return ret;
+++
+++	return 0;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_port_get_pvid - Retrieve the port PVID
+++ * @priv: realtek switch private structure
+++ * @port: port index
+++ * @pvid: pointer to store the retrieved VLAN ID
+++ *
+++ * Returns the port PVID if defined or 0 if not.
+++ *
+++ * Context: Can sleep. Takes and releases &priv->map_lock.
+++ * Return: 0 on success or a negative error code on failure.
+++ */
+++int rtl8365mb_vlan_port_get_pvid(struct realtek_priv *priv, int port, u16 *pvid)
+++{
+++	struct rtl8365mb_vlanmc vlanmc;
+++	u8 vlanmc_idx;
+++	int ret;
+++
+++	ret = rtl8365mb_vlan_get_pvid_mc(priv, port, &vlanmc_idx, &vlanmc);
+++	if (ret)
+++		return ret;
+++
+++	*pvid = vlanmc.evid;
+++	return 0;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_port_get_framefilter() - Get the ingress frame filtering mode
+++ * for a port
+++ * @priv: realtek switch private structure
+++ * @port: port index
+++ * @frame_type: pointer to store the retrieved ingress frame filter type
+++ *
+++ * Context: Can sleep. Takes and releases &priv->map_lock.
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int
+++rtl8365mb_vlan_port_get_framefilter(struct realtek_priv *priv,
+++				    int port,
+++				    enum rtl8365mb_frame_ingress *frame_type)
+++{
+++	u32 val;
+++	int ret;
+++
+++	/* Even if ACCEPT_FRAME_TYPE_ANY, the switch will still check if the
+++	 * port is a member of vlan PVID
+++	 */
+++
+++	ret = regmap_read(priv->map, RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_REG(port),
+++			  &val);
+++	if (ret)
+++		return ret;
+++
+++	*frame_type = (val & RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_MASK(port)) >>
+++		RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_OFFSET(port);
+++
+++	return 0;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_port_set_framefilter() - Set the ingress frame filtering mode
+++ * for a port
+++ * @priv: realtek switch private structure
+++ * @port: port index
+++ * @frame_type: the ingress frame filter type to configure
+++ *
+++ * Context: Can sleep. Takes and releases &priv->map_lock.
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int
+++rtl8365mb_vlan_port_set_framefilter(struct realtek_priv *priv,
+++				    int port,
+++				    enum rtl8365mb_frame_ingress frame_type)
+++{
+++	u32 val;
+++
+++	/* Even if ACCEPT_FRAME_TYPE_ANY, the switch will still check if the
+++	 * port is a member of vlan PVID
+++	 */
+++	val = frame_type << RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_OFFSET(port);
+++
+++	return regmap_update_bits(priv->map,
+++				  RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_REG(port),
+++				  RTL8365MB_VLAN_ACCEPT_FRAME_TYPE_MASK(port),
+++				  val);
+++}
+++
+++/*
+++ * rtl8365mb_vlan_pvid_port_set() - Configure a port's PVID and associated
+++ * VLANMC entry
+++ * @ds: dsa switch instance
+++ * @port: port index
+++ * @vid: target VID
+++ * @extack: netlink extended ACK for error reporting
+++ *
+++ * Allocates or reuses a hardware VLANMC entry to map the given port to its new
+++ * PVID. Gracefully unwinds and restores previous configuration if a hardware
+++ * write operation fails during execution.
+++ *
+++ * Context: Can sleep. Must be called with &priv->vlan_lock held.
+++ * Takes and releases &priv->map_lock.
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int rtl8365mb_vlan_pvid_port_set(struct dsa_switch *ds, int port, u16 vid,
+++				 struct netlink_ext_ack *extack)
+++{
+++	enum rtl8365mb_frame_ingress accepted_frame, prev_accepted_frame;
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb_vlanmc prev_vlanmc = {0};
+++	u8 _unused_first_free_idx;
+++	u8 prev_vlanmc_idx;
+++	u8 vlanmc_idx;
+++	int ret;
+++
+++	lockdep_assert_held(&priv->vlan_lock);
+++
+++	/* Read the old PVID exclusively to undo in case of error */
+++	ret = rtl8365mb_vlan_get_pvid_mc(priv, port, &prev_vlanmc_idx,
+++					 &prev_vlanmc);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to read current VLAN MC\n");
+++		return ret;
+++	}
+++
+++	ret = rtl8365mb_vlan_port_get_framefilter(priv, port,
+++						  &prev_accepted_frame);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to get current framefilter\n");
+++		return ret;
+++	}
+++
+++	/* Find or allocate a new vlan MC and add port to members,
+++	 * although members are not checked by the HW in vlan MC.
+++	 */
+++	ret = rtl8365mb_vlan_mc_port_set(ds, port, vid, true, extack, true);
+++	if (ret)
+++		return ret;
+++
+++	/* look for existing entry */
+++	ret = rtl8365mb_vlan_mc_find(priv, vid, &vlanmc_idx,
+++				     &_unused_first_free_idx);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to find a VLAN MC table index\n");
+++		goto undo_vlan_mc_port_set;
+++	}
+++
+++	if (!vlanmc_idx) {
+++		dev_err(priv->dev, "VLAN should already exist in VLAN MC\n");
+++		ret = -ENOENT;
+++		goto undo_vlan_mc_port_set;
+++	}
+++
+++	ret = rtl8365mb_vlan_port_set_pvid(priv, port, vlanmc_idx);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to set port PVID\n");
+++		goto undo_vlan_mc_port_set;
+++	}
+++
+++	/* Changing accept frame is what enables PVID (if not enabled before) */
+++	accepted_frame = RTL8365MB_FRAME_TYPE_ANY_FRAME;
+++	ret = rtl8365mb_vlan_port_set_framefilter(priv, port, accepted_frame);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to set port frame filter\n");
+++		goto undo_vlan_port_set_pvid;
+++	}
+++
+++	/* A VLAN can be added with PVID without removing from the old
+++	 * PVID VLAN. Clear PVID from the old VLAN MC (if needed).
+++	 */
+++	if (prev_vlanmc_idx && (prev_vlanmc.evid != vid)) {
+++		ret = rtl8365mb_vlan_mc_port_set(ds, port, prev_vlanmc.evid,
+++						 false, NULL, false);
+++		if (ret) {
+++			dev_err(priv->dev, "Failed to clear old VLAN MC\n");
+++			goto undo_set_framefilter;
+++		}
+++	}
+++
+++	return 0;
+++
+++undo_set_framefilter:
+++	(void)rtl8365mb_vlan_port_set_framefilter(priv, port,
+++						  prev_accepted_frame);
+++
+++undo_vlan_port_set_pvid:
+++	(void)rtl8365mb_vlan_port_set_pvid(priv, port, prev_vlanmc_idx);
+++
+++undo_vlan_mc_port_set:
+++	if (prev_vlanmc.evid != vid)
+++		(void)rtl8365mb_vlan_mc_port_set(ds, port, vid, false, NULL,
+++						 false);
+++
+++	return ret;
+++}
+++
+++/*
+++ * rtl8365mb_vlan_pvid_port_clear() - Remove a port's PVID configuration
+++ * @ds: dsa switch instance
+++ * @port: port index
+++ * @vid:  VLAN VID for PVID
+++ *
+++ * Resets the target port's hardware PVID allocation to 0. Cleans up and frees
+++ * the associated VLANMC entry if no other ports are referencing it.
+++ *
+++ * Context: Can sleep. Must be called with &priv->vlan_lock held.
+++ * Takes and releases &priv->map_lock.
+++ * Return: 0 on success, or a negative error code on failure.
+++ */
+++int rtl8365mb_vlan_pvid_port_clear(struct dsa_switch *ds, int port, u16 vid)
+++{
+++	enum rtl8365mb_frame_ingress accepted_frame, prev_accepted_frame;
+++	struct realtek_priv *priv = ds->priv;
+++	struct rtl8365mb_vlanmc vlanmc = {0};
+++	u8 vlanmc_idx;
+++	int ret;
+++
+++	lockdep_assert_held(&priv->vlan_lock);
+++
+++	ret = rtl8365mb_vlan_get_pvid_mc(priv, port, &vlanmc_idx,
+++					 &vlanmc);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to read current VLAN MC\n");
+++		return ret;
+++	}
+++
+++	/* Port is not using PVID. Nothing to remove. */
+++	if (!vlanmc_idx)
+++		return 0;
+++
+++	/* We are leaving a non PVID vlan, Nothing to remove. */
+++	if (vlanmc.evid != vid)
+++		return 0;
+++
+++	ret = rtl8365mb_vlan_port_get_framefilter(priv, port,
+++						  &prev_accepted_frame);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to get current framefilter\n");
+++		return ret;
+++	}
+++
+++	/* Changing accept frame is what really removes PVID. But only do
+++	 * that if we are filtering vlan
+++	 */
+++	if (dsa_port_is_vlan_filtering(dsa_to_port(ds, port))) {
+++		accepted_frame = RTL8365MB_FRAME_TYPE_TAGGED_ONLY;
+++
+++		ret = rtl8365mb_vlan_port_set_framefilter(priv, port,
+++							  accepted_frame);
+++		if (ret) {
+++			dev_err(priv->dev, "Failed to set port frame filter\n");
+++			return ret;
+++		}
+++	} else {
+++		/* skip undo_set_framefilter */
+++		accepted_frame = prev_accepted_frame;
+++	}
+++
+++	ret = rtl8365mb_vlan_port_set_pvid(priv, port, 0);
+++	if (ret) {
+++		dev_err(priv->dev, "Failed to set port PVID to 0\n");
+++		goto undo_set_framefilter;
+++	}
+++
+++	/* Clears the VLAN MC membership and maybe VLAN MC entry if empty */
+++	ret = rtl8365mb_vlan_mc_port_set(ds, port, vlanmc.evid,
+++					 false, NULL, false);
+++	if (ret)
+++		goto undo_port_set_pvid;
+++
+++	return 0;
+++
+++undo_port_set_pvid:
+++	(void)rtl8365mb_vlan_port_set_pvid(priv, port, vlanmc_idx);
+++
+++undo_set_framefilter:
+++	if (prev_accepted_frame != accepted_frame)
+++		(void)rtl8365mb_vlan_port_set_framefilter(priv, port,
+++							  prev_accepted_frame);
+++
+++	return ret;
+++}
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_vlan.h b/drivers/net/dsa/realtek/rtl8365mb_vlan.h
++new file mode 100644
++index 0000000..27a526b
++--- /dev/null
+++++ b/drivers/net/dsa/realtek/rtl8365mb_vlan.h
++@@ -0,0 +1,39 @@
+++/* SPDX-License-Identifier: GPL-2.0 */
+++/* VLAN configuration interface for the rtl8365mb switch family
+++ *
+++ * Copyright (C) 2022 Alvin Šipraga <alsi@bang-olufsen.dk>
+++ *
+++ */
+++
+++#ifndef _REALTEK_RTL8365MB_VLAN_H
+++#define _REALTEK_RTL8365MB_VLAN_H
+++
+++#include <linux/types.h>
+++
+++#include "realtek.h"
+++
+++enum rtl8365mb_frame_ingress {
+++	RTL8365MB_FRAME_TYPE_ANY_FRAME = 0,
+++	RTL8365MB_FRAME_TYPE_TAGGED_ONLY,
+++	RTL8365MB_FRAME_TYPE_UNTAGGED_ONLY,
+++};
+++
+++int rtl8365mb_vlan_port_get_pvid(struct realtek_priv *priv, int port,
+++				 u16 *pvid);
+++int
+++rtl8365mb_vlan_port_get_framefilter(struct realtek_priv *priv,
+++				    int port,
+++				    enum rtl8365mb_frame_ingress *frame_type);
+++int
+++rtl8365mb_vlan_port_set_framefilter(struct realtek_priv *priv,
+++				    int port,
+++				    enum rtl8365mb_frame_ingress frame_type);
+++int rtl8365mb_vlan_4k_port_add(struct dsa_switch *ds, int port,
+++			       const struct switchdev_obj_port_vlan *vlan,
+++			       struct netlink_ext_ack *extack);
+++int rtl8365mb_vlan_4k_port_del(struct dsa_switch *ds, int port,
+++			       const struct switchdev_obj_port_vlan *vlan);
+++int rtl8365mb_vlan_pvid_port_set(struct dsa_switch *ds, int port, u16 vid,
+++				 struct netlink_ext_ack *extack);
+++int rtl8365mb_vlan_pvid_port_clear(struct dsa_switch *ds, int port, u16 vid);
+++#endif /* _REALTEK_RTL8365MB_VLAN_H */
++diff --git a/drivers/net/dsa/realtek/realtek-smi.c b/drivers/net/dsa/realtek/realtek-smi.c
++--- a/drivers/net/dsa/realtek/realtek-smi.c
+++++ b/drivers/net/dsa/realtek/realtek-smi.c
++@@ -432,6 +432,7 @@ static int realtek_smi_probe(struct i2c_client *client)
++ 
++ 	i2c_set_clientdata(client, priv);
++ 	spin_lock_init(&priv->lock);
+++	mutex_init(&priv->vlan_lock);
++ 	realtek_smi_debugfs_init(priv);
++ 
++ 	/* TODO: if power is software controlled, set up any regulators here */
+diff --git a/tp2bmc/patches/linux/rtl8370-vlan-transport-fix.patch b/tp2bmc/patches/linux/rtl8370-vlan-transport-fix.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c5dda7b026fcbb5f66a366d4849ce14d6b28553
+--- /dev/null
++++ b/tp2bmc/patches/linux/rtl8370-vlan-transport-fix.patch
+@@ -0,0 +1,138 @@
++From: Turing Pi <support@turingpi.com>
++Subject: [PATCH] net: dsa: rtl8365mb: avoid bulk access over RTK-I2C
++
++The TP2 RTK-I2C transport supports one 16-bit register per transaction.
++Use individual register accesses for table data and VLANMC entries.
++
++---
++ drivers/net/dsa/realtek/rtl8365mb_table.c | 32 +++++++++++++-----------
++ drivers/net/dsa/realtek/rtl8365mb_vlan.c  | 37 ++++++++++++++++++----------
++ 2 files changed, 41 insertions(+), 28 deletions(-)
++
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_table.c b/drivers/net/dsa/realtek/rtl8365mb_table.c
++index f3c8749..25a749e 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_table.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_table.c
++@@ -63,6 +63,7 @@ int rtl8365mb_table_query(struct realtek_priv *priv,
++ 	u32 cmd;
++ 	u32 val;
++ 	u32 hit;
+++	size_t i;
++ 
++ 	/* Prepare target table and operation (read or write) */
++ 	cmd = 0;
++@@ -118,15 +119,14 @@ int rtl8365mb_table_query(struct realtek_priv *priv,
++ 
++ 	/* Write entry data if writing to the table (or L2_METHOD_MAC) */
++ 	if (write_data) {
++-		/* bulk write data up to 9th word */
++-		ret = regmap_bulk_write(priv->map_nolock,
++-					RTL8365MB_TABLE_WRITE_BASE,
++-					data,
++-					min_t(size_t, size,
++-					      RTL8365MB_TABLE_ENTRY_MAX_SIZE -
++-						      1));
++-		if (ret)
++-			goto out;
+++		/* RTK-I2C supports only one register per transaction. */
+++		for (i = 0; i < min_t(size_t, size,
+++					 RTL8365MB_TABLE_ENTRY_MAX_SIZE - 1); i++) {
+++			ret = regmap_write(priv->map_nolock,
+++					   RTL8365MB_TABLE_WRITE_REG(i), data[i]);
+++			if (ret)
+++				goto out;
+++		}
++ 
++ 		/* 10th register uses only 4 least significant bits */
++ 		if (size == RTL8365MB_TABLE_ENTRY_MAX_SIZE) {
++@@ -188,11 +188,13 @@ int rtl8365mb_table_query(struct realtek_priv *priv,
++ 
++ 	/* Finally, get the table entry if we were reading */
++ 	if (op == RTL8365MB_TABLE_OP_READ) {
++-		ret = regmap_bulk_read(priv->map_nolock,
++-				       RTL8365MB_TABLE_READ_BASE,
++-				       data, size);
++-		if (ret)
++-			goto out;
+++		for (i = 0; i < size; i++) {
+++			ret = regmap_read(priv->map_nolock,
+++					  RTL8365MB_TABLE_READ_REG(i), &val);
+++			if (ret)
+++				goto out;
+++			data[i] = val;
+++		}
++ 
++ 		/* For the biggest table entries, the uppermost table
++ 		 * entry register has space for only one nibble. Mask
++diff --git a/drivers/net/dsa/realtek/rtl8365mb_vlan.c b/drivers/net/dsa/realtek/rtl8365mb_vlan.c
++index ef03237..e1689a8 100644
++--- a/drivers/net/dsa/realtek/rtl8365mb_vlan.c
+++++ b/drivers/net/dsa/realtek/rtl8365mb_vlan.c
++@@ -372,12 +372,17 @@ static int rtl8365mb_vlan_mc_read(struct realtek_priv *priv, u32 index,
++ 				  struct rtl8365mb_vlanmc *vlanmc)
++ {
++ 	u16 data[RTL8365MB_VLAN_MC_ENTRY_SIZE];
+++	u32 val;
+++	int i;
++ 	int ret;
++ 
++-	ret = regmap_bulk_read(priv->map, RTL8365MB_VLAN_MC_REG(index), &data,
++-			       RTL8365MB_VLAN_MC_ENTRY_SIZE);
++-	if (ret)
++-		return ret;
+++	for (i = 0; i < RTL8365MB_VLAN_MC_ENTRY_SIZE; i++) {
+++		ret = regmap_read(priv->map, RTL8365MB_VLAN_MC_REG(index) + i,
+++				  &val);
+++		if (ret)
+++			return ret;
+++		data[i] = val;
+++	}
++ 
++ 	vlanmc->member = FIELD_GET(RTL8365MB_VLAN_MC_D0_MBR_MASK, data[0]);
++ 	vlanmc->fid = FIELD_GET(RTL8365MB_VLAN_MC_D1_FID_MASK, data[1]);
++@@ -397,6 +402,7 @@ static int rtl8365mb_vlan_mc_write(struct realtek_priv *priv, u32 index,
++ 				   const struct rtl8365mb_vlanmc *vlanmc)
++ {
++ 	u16 data[RTL8365MB_VLAN_MC_ENTRY_SIZE] = { 0 };
+++	int i;
++ 	int ret;
++ 
++ 	data[0] |= FIELD_PREP(RTL8365MB_VLAN_MC_D0_MBR_MASK, vlanmc->member);
++@@ -411,21 +417,28 @@ static int rtl8365mb_vlan_mc_write(struct realtek_priv *priv, u32 index,
++ 			      vlanmc->priority_en);
++ 	data[3] |= FIELD_PREP(RTL8365MB_VLAN_MC_D3_EVID_MASK, vlanmc->evid);
++ 
++-	ret = regmap_bulk_write(priv->map, RTL8365MB_VLAN_MC_REG(index), &data,
++-				RTL8365MB_VLAN_MC_ENTRY_SIZE);
+++	for (i = 0; i < RTL8365MB_VLAN_MC_ENTRY_SIZE; i++) {
+++		ret = regmap_write(priv->map, RTL8365MB_VLAN_MC_REG(index) + i,
+++				   data[i]);
+++		if (ret)
+++			return ret;
+++	}
++ 
++-	return ret;
+++	return 0;
++ }
++ 
++ static int rtl8365mb_vlan_mc_erase(struct realtek_priv *priv, u32 index)
++ {
++-	u16 data[RTL8365MB_VLAN_MC_ENTRY_SIZE] = { 0 };
+++	int i;
++ 	int ret;
++ 
++-	ret = regmap_bulk_write(priv->map, RTL8365MB_VLAN_MC_REG(index), &data,
++-				RTL8365MB_VLAN_MC_ENTRY_SIZE);
+++	for (i = 0; i < RTL8365MB_VLAN_MC_ENTRY_SIZE; i++) {
+++		ret = regmap_write(priv->map, RTL8365MB_VLAN_MC_REG(index) + i, 0);
+++		if (ret)
+++			return ret;
+++	}
++ 
++-	return ret;
+++	return 0;
++ }
++ 
++ /*
++-- 
++2.50.1
+
+From b9f073daeb7795154189549c43dc84ad1cfc1bf0 Mon Sep 17 00:00:00 2001
+From: Jonathan Good <github@bungogood.com>
+Date: Mon, 27 Jul 2026 01:45:15 +0100
+Subject: [PATCH 2/6] persist validated VLAN 20 configuration
+
+---
+ docs/rtl8370-vlan-plan.md                     | 79 +++++++++++++++--
+ .../board/tp2bmc/overlay/etc/init.d/S41vlan   | 69 +++++++++++++++
+ tp2bmc/patches/linux/rtl8370-debugfs.patch    | 85 +++++++------------
+ 3 files changed, 175 insertions(+), 58 deletions(-)
+ create mode 100755 tp2bmc/board/tp2bmc/overlay/etc/init.d/S41vlan
+
+diff --git a/docs/rtl8370-vlan-plan.md b/docs/rtl8370-vlan-plan.md
+index 124f1c1f6eccaa3eecdf56e13533fc89ecd4d5f9..963217c717920b4427d2aaf1992323100ef26ab3 100644
+--- a/docs/rtl8370-vlan-plan.md
++++ b/docs/rtl8370-vlan-plan.md
+@@ -246,8 +246,77 @@ recovered within eight seconds. VLANMC entry 1 then read back correctly as
+ `006f 0000 0000 0001`, representing VLAN 1 membership on all six external
+ ports.
+ 
+-Tagged VID 20 has been staged in the Linux bridge on all four node ports while
+-bridge filtering remains disabled. A disconnected `ge0` test confirmed that
+-the per-port ingress-filter bit changes correctly. Filtering will not be
+-enabled on the live bridge until the extended diagnostic explicitly verifies
+-the VID 1 and VID 20 VLAN4K entries.
++The first VLAN4K diagnostic incorrectly used `regmap_update_bits()` to issue
++the indirect table command. Regmap suppresses the bus write when the register
++already contains the requested value, but each command-register write is the
++trigger for a new table operation. Consecutive reads therefore returned stale
++data and made valid driver writes appear empty. The corrected diagnostic
++preserves unrelated command-register bits but always performs a register
++write.
++
++With forced commands, the live table readback is:
++
++```text
++vlan4k[1]=7f7f 4000 0000
++vlan4k[20]=000f 4000 0000
++```
++
++VID 1 contains ports 0-6 as members and untagged egress ports. VID 20 contains
++only node ports 0-3 and uses tagged egress. The BT Hub uplink on port 6 is not
++a VID 20 member.
++
++### 2026-07-27: Filtering and Containment Validation
++
++Filtering was first tested on disconnected `ge0`. With VID 20 active, the
++hardware entry read `0020 4000 0000` and ingress filtering bit 5 was set. The
++test rolled back to an empty VID 20 member mask and cleared the ingress bit.
++
++The live `br0` bridge was then configured with tagged VID 20 on `node1` through
++`node4`, leaving `ge0` and `ge1` in VID 1 only. Enabling bridge VLAN filtering
++produced:
++
++```text
++vlan_ctrl[0x07a9]=0x006f
++port_misc[0-3]=0x4880
++port_misc[4]=0x48b0
++port_misc[5-6]=0x4880
++vlan4k[1]=7f7f 4000 0000
++vlan4k[20]=000f 4000 0000
++```
++
++All four management addresses remained reachable. Temporary node interfaces
++were assigned `10.20.0.1/24` through `10.20.0.4/24`; bidirectional unicast
++completed with zero loss.
++
++Ten UDP multicast datagrams sent to `239.192.0.1:9400` from `10.20.0.1` were
++received by each of the other three nodes. A subsequent 500-packet, 50-pps
++VLAN 20 broadcast containment test increased the participating node-port
++counters by approximately 500 packets while the `ge1` transmit counter
++increased only by its normal background traffic. This agrees with the hardware
++member mask, which excludes the BT Hub uplink.
++
++### Persistent Configuration
++
++`/etc/init.d/S41vlan` waits for `br0` and all DSA ports, adds tagged VID 20 to
++the four node ports, and then enables bridge VLAN filtering. Any setup failure
++leaves filtering disabled. Its stop path disables filtering before deleting
++VID 20.
++
++Each RK1 node has `/etc/netplan/60-vlan20.yaml`, generated from these settings:
++
++| Node | Interface | Address |
++| --- | --- | --- |
++| `tpn1` | `end0.20` | `10.20.0.1/24` |
++| `tpn2` | `end1.20` | `10.20.0.2/24` |
++| `tpn3` | `end1.20` | `10.20.0.3/24` |
++| `tpn4` | `end1.20` | `10.20.0.4/24` |
++
++The final BMC image was reboot-tested. Filtering returned automatically,
++hardware VIDs 1 and 20 matched the expected masks, all management nodes
++recovered within eight seconds, and VLAN 20 unicast connectivity passed.
++
++Emergency runtime rollback on the BMC is:
++
++```sh
++ip link set br0 type bridge vlan_filtering 0
++```
+diff --git a/tp2bmc/board/tp2bmc/overlay/etc/init.d/S41vlan b/tp2bmc/board/tp2bmc/overlay/etc/init.d/S41vlan
+new file mode 100755
+index 0000000000000000000000000000000000000000..3379c032db4937715d43c9ad7bcfcfe9680f1384
+--- /dev/null
++++ b/tp2bmc/board/tp2bmc/overlay/etc/init.d/S41vlan
+@@ -0,0 +1,69 @@
++#!/bin/sh
++
++VLAN_ID=20
++VLAN_PORTS="node1 node2 node3 node4"
++ALL_PORTS="$VLAN_PORTS ge0 ge1"
++
++wait_for_bridge() {
++    attempts=30
++
++    while [ "$attempts" -gt 0 ]; do
++        ready=1
++        ip link show br0 >/dev/null 2>&1 || ready=0
++        for port in $ALL_PORTS; do
++            ip link show "$port" >/dev/null 2>&1 || ready=0
++        done
++        [ "$ready" -eq 1 ] && return 0
++        attempts=$((attempts - 1))
++        sleep 1
++    done
++
++    return 1
++}
++
++start() {
++    if ! wait_for_bridge; then
++        echo "VLAN setup skipped: br0 ports did not become ready" >&2
++        return 1
++    fi
++
++    for port in $VLAN_PORTS; do
++        if ! bridge vlan add dev "$port" vid "$VLAN_ID"; then
++            echo "Failed to add VLAN $VLAN_ID to $port" >&2
++            ip link set br0 type bridge vlan_filtering 0
++            return 1
++        fi
++    done
++
++    if ! ip link set br0 type bridge vlan_filtering 1; then
++        echo "Failed to enable VLAN filtering on br0" >&2
++        ip link set br0 type bridge vlan_filtering 0
++        return 1
++    fi
++
++    echo "Enabled tagged VLAN $VLAN_ID on RK1 node ports"
++}
++
++stop() {
++    ip link set br0 type bridge vlan_filtering 0 2>/dev/null || true
++    for port in $VLAN_PORTS; do
++        bridge vlan del dev "$port" vid "$VLAN_ID" 2>/dev/null || true
++    done
++}
++
++case "$1" in
++    start|"")
++        start
++        ;;
++    stop)
++        stop
++        ;;
++    restart)
++        stop
++        start
++        ;;
++    *)
++        echo "Usage: $0 {start|stop|restart}"
++        exit 1
++        ;;
++esac
+diff --git a/tp2bmc/patches/linux/rtl8370-debugfs.patch b/tp2bmc/patches/linux/rtl8370-debugfs.patch
+index f115ceadcf05dbee7c3925844212a961067b8f28..6c4c79e03a59731d2a36ff69c118848594d2a482 100644
+--- a/tp2bmc/patches/linux/rtl8370-debugfs.patch
++++ b/tp2bmc/patches/linux/rtl8370-debugfs.patch
+@@ -8,9 +8,23 @@ index fe7fa886436f..f123456789ab 100644
+ +#include <linux/debugfs.h>
+ +#include <linux/seq_file.h>
+  #include <linux/i2c.h>
+-@@ -196,3 +198,189 @@
++@@ -196,3 +198,168 @@
+ +static struct realtek_priv *realtek_smi_debugfs_priv;
+ +
+++static int realtek_smi_vlan4k_command(struct realtek_priv *priv,
+++				      unsigned int command)
+++{
+++	unsigned int value;
+++	int ret;
+++
+++	ret = regmap_read(priv->map, 0x0500, &value);
+++	if (ret)
+++		return ret;
+++
+++	value = (value & ~0x000f) | command;
+++	return regmap_write(priv->map, 0x0500, value);
+++}
+++
+ +static int realtek_smi_vlan4k_read(struct realtek_priv *priv, unsigned int vid,
+ +				   unsigned int table[3])
+ +{
+@@ -26,7 +40,7 @@ index fe7fa886436f..f123456789ab 100644
+ +	if (ret)
+ +		return ret;
+ +
+-+	ret = regmap_update_bits(priv->map, 0x0500, 0x000f, 0x0003);
+++	ret = realtek_smi_vlan4k_command(priv, 0x0003);
+ +	if (ret)
+ +		return ret;
+ +
+@@ -44,39 +58,12 @@ index fe7fa886436f..f123456789ab 100644
+ +	return 0;
+ +}
+ +
+-+static int realtek_smi_vlan4k_write(struct realtek_priv *priv,
+-+				    unsigned int vid,
+-+				    const unsigned int table[3])
+-+{
+-+	unsigned int value;
+-+	int ret, word;
+-+
+-+	for (word = 0; word < 3; word++) {
+-+		ret = regmap_write(priv->map, 0x0510 + word, table[word]);
+-+		if (ret)
+-+			return ret;
+-+	}
+-+
+-+	ret = regmap_write(priv->map, 0x0501, vid);
+-+	if (ret)
+-+		return ret;
+-+
+-+	ret = regmap_update_bits(priv->map, 0x0500, 0x000f, 0x000b);
+-+	if (ret)
+-+		return ret;
+-+
+-+	return regmap_read_poll_timeout(priv->map, 0x0502, value,
+-+					!(value & 0x2000), 10, 10000);
+-+}
+-+
+ +static int realtek_smi_debugfs_show(struct seq_file *s, void *data)
+ +{
+ +	static const unsigned int vids[] = { 0, 1, 20, 100, 4094 };
+-+	static const unsigned int probe[] = { 0, 0x4000, 0 };
+ +	struct realtek_priv *priv = realtek_smi_debugfs_priv;
+ +	unsigned int chip_id, chip_revision, value;
+-+	unsigned int original[3], table[3];
+-+	int restore_ret;
+++	unsigned int table[3];
+ +	int index, port, ret, vid, word;
+ +
+ +	if (!priv || !priv->map)
+@@ -102,6 +89,21 @@ index fe7fa886436f..f123456789ab 100644
+ +	seq_printf(s, "chip_id=0x%04x\n", chip_id);
+ +	seq_printf(s, "chip_revision=0x%04x\n", chip_revision);
+ +
+++	for (index = 0; index < 3; index++) {
+++		ret = regmap_read(priv->map, 0x0500 + index, &value);
+++		if (ret)
+++			return ret;
+++		seq_printf(s, "table_ctrl[0x%04x]=0x%04x\n",
+++			   0x0500 + index, value);
+++	}
+++
+++	for (index = 0; index < 3; index++) {
+++		ret = regmap_read(priv->map, 0x0510 + index, &value);
+++		if (ret)
+++			return ret;
+++		seq_printf(s, "table_write[%d]=0x%04x\n", index, value);
+++	}
+++
+ +	for (index = 0; index < 6; index++) {
+ +		ret = regmap_read(priv->map, 0x0700 + index, &value);
+ +		if (ret)
+@@ -145,29 +147,6 @@ index fe7fa886436f..f123456789ab 100644
+ +			   table[0], table[1], table[2]);
+ +	}
+ +
+-+	memcpy(original, table, sizeof(original));
+-+	ret = realtek_smi_vlan4k_write(priv, 4094, probe);
+-+	if (ret)
+-+		return ret;
+-+
+-+	ret = realtek_smi_vlan4k_read(priv, 4094, table);
+-+	if (!ret)
+-+		seq_printf(s, "vlan4k_probe=written %04x %04x %04x\n",
+-+			   table[0], table[1], table[2]);
+-+
+-+	restore_ret = realtek_smi_vlan4k_write(priv, 4094, original);
+-+	if (restore_ret)
+-+		return restore_ret;
+-+	if (ret)
+-+		return ret;
+-+
+-+	ret = realtek_smi_vlan4k_read(priv, 4094, table);
+-+	if (ret)
+-+		return ret;
+-+	seq_printf(s, "vlan4k_probe=restored %04x %04x %04x\n",
+-+		   table[0], table[1], table[2]);
+-+	if (memcmp(original, table, sizeof(original)))
+-+		return -EIO;
+ +	return 0;
+ +
+ +clear_selector:
+
+From 83dbad9f18c2fbc627ba3ddeb092199e1feeaeb6 Mon Sep 17 00:00:00 2001
+From: Jonathan Good <github@bungogood.com>
+Date: Mon, 27 Jul 2026 08:45:24 +0100
+Subject: [PATCH 3/6] document multicast throughput validation
+
+---
+ docs/rtl8370-vlan-plan.md | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/docs/rtl8370-vlan-plan.md b/docs/rtl8370-vlan-plan.md
+index 963217c717920b4427d2aaf1992323100ef26ab3..8b78d7a91defa0c0a1227b6155f62d9efdcda8d2 100644
+--- a/docs/rtl8370-vlan-plan.md
++++ b/docs/rtl8370-vlan-plan.md
+@@ -295,6 +295,33 @@ counters by approximately 500 packets while the `ge1` transmit counter
+ increased only by its normal background traffic. This agrees with the hardware
+ member mask, which excludes the BT Hub uplink.
+ 
++### 2026-07-27: Throughput Validation
++
++A sequence-numbered UDP multicast harness sent 1,400-byte payloads for ten
++seconds per stage while three nodes received, the BMC continuously probed all
++management addresses, and the `ge1` transmit counter was monitored.
++
++| Rate | Sender | Receivers | Result |
++| --- | --- | --- | --- |
++| 10 Mbps | `tpn1` | `tpn2-4` | 8,644 packets each, zero loss |
++| 50 Mbps | `tpn1` | `tpn2-4` | `tpn3-4` lossless; `tpn2` lost 7-8 of 43,222 packets |
++| 100 Mbps | `tpn2` | `tpn1`, `tpn3-4` | 86,445 packets each, zero loss |
++| 250 Mbps | `tpn2` | `tpn1`, `tpn3-4` | 216,113 packets each, zero loss |
++| 500 Mbps | `tpn2` | `tpn1`, `tpn3-4` | 432,226 packets each, zero loss |
++
++The small 50 Mbps loss was isolated to `tpn2` as a receiver and repeated after
++raising its socket receive buffer from 416 KiB to 32 MiB. It had no UDP buffer,
++NIC, or DSA error counters and was carrying substantially more unrelated host
++traffic than the other receivers. Rotating `tpn2` to the sender produced
++lossless reception through 500 Mbps, so this is a host receive-scheduling
++effect rather than a switch forwarding limit.
++
++Every stage had zero management probe failures. At 500 Mbps, `ge1` increased by
++only 189 ambient packets rather than the 432,226 multicast packets. The switch
++delivered about 1.5 Gbps of aggregate replicated node egress while maintaining
++hardware containment. Temporary receive-buffer settings and test scripts were
++removed after validation.
++
+ ### Persistent Configuration
+ 
+ `/etc/init.d/S41vlan` waits for `br0` and all DSA ports, adds tagged VID 20 to
+
+From 7a06f9c5b9dbff26313f558a281dcd01a72086e1 Mon Sep 17 00:00:00 2001
+From: Jonathan Good <github@bungogood.com>
+Date: Mon, 27 Jul 2026 08:53:26 +0100
+Subject: [PATCH 4/6] document high-rate generator ceiling
+
+---
+ docs/rtl8370-vlan-plan.md | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/docs/rtl8370-vlan-plan.md b/docs/rtl8370-vlan-plan.md
+index 8b78d7a91defa0c0a1227b6155f62d9efdcda8d2..ecc1a211d684b9059dd7a8330183e429384c79e6 100644
+--- a/docs/rtl8370-vlan-plan.md
++++ b/docs/rtl8370-vlan-plan.md
+@@ -322,6 +322,20 @@ delivered about 1.5 Gbps of aggregate replicated node egress while maintaining
+ hardware containment. Temporary receive-buffer settings and test scripts were
+ removed after validation.
+ 
++Attempts to request 800 Mbps exposed the RK1 traffic-generator ceiling. The
++Python sender sustained 616 Mbps and a compiled C sender with batched
++`sendmmsg()` calls sustained 619 Mbps; both completed the requested packet
++count but required about 13 seconds instead of 10. A dual-source 400+400 Mbps
++attempt reached approximately 617 Mbps aggregate because each source also had
++to receive the other source's flooded multicast, and one management probe
++timed out under that host load. The Hub uplink remained contained throughout.
++
++A 900 Mbps stage was not run because the available RK1 sources cannot generate
++that rate reliably. Establishing an 800-900 Mbps switch limit requires an
++external line-rate generator or hardware traffic generator; labeling the
++current approximately 619 Mbps source ceiling as an 800/900 Mbps test would be
++incorrect.
++
+ ### Persistent Configuration
+ 
+ `/etc/init.d/S41vlan` waits for `br0` and all DSA ports, adds tagged VID 20 to
+
+From 2cfd756007fa76672ed378fc705b925fd099d2f4 Mon Sep 17 00:00:00 2001
+From: Jonathan Good <github@bungogood.com>
+Date: Mon, 27 Jul 2026 09:25:06 +0100
+Subject: [PATCH 5/6] document gigabit multicast ceiling
+
+---
+ docs/rtl8370-vlan-plan.md | 45 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 32 insertions(+), 13 deletions(-)
+
+diff --git a/docs/rtl8370-vlan-plan.md b/docs/rtl8370-vlan-plan.md
+index ecc1a211d684b9059dd7a8330183e429384c79e6..dc3bf4bc69b22d79de569070a1763803e4de0a79 100644
+--- a/docs/rtl8370-vlan-plan.md
++++ b/docs/rtl8370-vlan-plan.md
+@@ -322,19 +322,38 @@ delivered about 1.5 Gbps of aggregate replicated node egress while maintaining
+ hardware containment. Temporary receive-buffer settings and test scripts were
+ removed after validation.
+ 
+-Attempts to request 800 Mbps exposed the RK1 traffic-generator ceiling. The
+-Python sender sustained 616 Mbps and a compiled C sender with batched
+-`sendmmsg()` calls sustained 619 Mbps; both completed the requested packet
+-count but required about 13 seconds instead of 10. A dual-source 400+400 Mbps
+-attempt reached approximately 617 Mbps aggregate because each source also had
+-to receive the other source's flooded multicast, and one management probe
+-timed out under that host load. The Hub uplink remained contained throughout.
+-
+-A 900 Mbps stage was not run because the available RK1 sources cannot generate
+-that rate reliably. Establishing an 800-900 Mbps switch limit requires an
+-external line-rate generator or hardware traffic generator; labeling the
+-current approximately 619 Mbps source ceiling as an 800/900 Mbps test would be
+-incorrect.
++The userspace Python, C `sendmmsg()`, and iperf3 UDP senders each plateaued at
++approximately 619 Mbps, despite TCP reaching 920-940 Mbps. This isolated the
++limit to per-datagram host overhead rather than the VLAN or switch. The RK1
++kernel `pktgen` module was then used to generate tagged multicast directly on
++`end1.20`.
++
++Initial pktgen runs became lossy above 900 Mbps because the default 512-entry
++TX ring and CPU 0 interrupt placement delayed descriptor reclamation. Increasing
++the temporary TX ring to 1,024 entries, running pktgen on big core 4, and moving
++the `end1` IRQs to big core 6 made 900-950 Mbps reproducibly lossless.
++
++| Requested | Generated | Receiver result |
++| --- | --- | --- |
++| 800 Mbps | 799.92 Mbps | 714,281 of 714,286 packets on each node |
++| 900 Mbps | 900.02 Mbps | 803,571 of 803,571 packets on each node |
++| 925 Mbps | 924.91 Mbps | 825,892 of 825,892 packets on each node |
++| 950 Mbps | 949.94 Mbps | 848,214 of 848,214 packets on each node |
++| 955 Mbps | 954.96 Mbps | 852,621 of 852,678 packets on each node |
++| 960 Mbps | 959.85 Mbps | 857,048-857,049 of 857,142 packets |
++| 975 Mbps | 969.96 Mbps | 868,211-868,212 of 870,535 packets |
++
++A 30-second 950 Mbps soak generated 2,544,642 packets with zero pktgen errors;
++each receiver counted 2,544,639 packets. There were no management probe
++failures at any tuned rate, and `ge1` remained at normal background traffic.
++At 950 Mbps the switch replicated approximately 2.85 Gbps of aggregate egress
++across the three receiving node ports while preserving VLAN containment.
++
++The practical lossless ceiling for this packet profile is 950 Mbps. At 955 Mbps
++the first small loss appears, and a requested 975 Mbps saturates near 970 Mbps
++because Ethernet framing reaches the physical gigabit boundary. All temporary
++ring, IRQ-affinity, socket-buffer, pktgen, and test-file changes were restored
++after validation.
+ 
+ ### Persistent Configuration
+ 
+
+From 4463fd830947776d30f04c1af38ab845221a721f Mon Sep 17 00:00:00 2001
+From: Jonathan Good <github@bungogood.com>
+Date: Mon, 27 Jul 2026 21:34:19 +0100
+Subject: [PATCH 6/6] add VLAN 20 application tuning guide
+
+---
+ docs/vlan20-application-tuning.md | 618 ++++++++++++++++++++++++++++++
+ 1 file changed, 618 insertions(+)
+ create mode 100644 docs/vlan20-application-tuning.md
+
+diff --git a/docs/vlan20-application-tuning.md b/docs/vlan20-application-tuning.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f67aa4520cb2610a55fdcf1b237d25ac2ed76d81
+--- /dev/null
++++ b/docs/vlan20-application-tuning.md
+@@ -0,0 +1,618 @@
++# VLAN 20 Application Tuning Guide
++
++## Purpose
++
++This guide covers application-side UDP multicast configuration and performance
++tuning for the private VLAN 20 network on the Turing Pi 2 RK1 nodes.
++
++The switch and VLAN path have been validated through 950 Mbps. Application
++throughput still depends on packet size, syscall rate, socket buffering, CPU
++placement, NIC descriptor rings, and how the application batches packets.
++
++## Network Layout
++
++| Node | VLAN interface | VLAN address | Physical interface |
++| --- | --- | --- | --- |
++| `tpn1` | `end0.20` | `10.20.0.1/24` | `end0` |
++| `tpn2` | `end1.20` | `10.20.0.2/24` | `end1` |
++| `tpn3` | `end1.20` | `10.20.0.3/24` | `end1` |
++| `tpn4` | `end1.20` | `10.20.0.4/24` | `end1` |
++
++The standard multicast endpoint used during validation was:
++
++```text
++Group: 239.192.0.1
++Port:  9400
++TTL:   1
++```
++
++VLAN 20 is present only on the four node-facing switch ports. The BT Hub
++uplink is not a VLAN 20 member.
++
++## Application Model
++
++Applications do not manually attach an 802.1Q header when using a normal UDP
++socket. They select the VLAN interface or its IP address, and Linux adds VLAN
++tag 20 through `end0.20` or `end1.20`.
++
++The address and VLAN ID are independent. `10.20.0.1` uses VLAN 20 because that
++address belongs to an interface created with `vlan id 20`, not because the IP
++address contains the number 20.
++
++## Confirm The Interface
++
++Before starting an application, verify the local configuration:
++
++```sh
++ip -d link show end1.20
++ip -4 addr show end1.20
++ip route get 10.20.0.3 from 10.20.0.2
++```
++
++Use `end0.20` on `tpn1` and `end1.20` on the other nodes.
++
++The VLAN address must be present before the application starts:
++
++```sh
++ip -4 -br addr show end1.20
++```
++
++## Python Sender
++
++This is an appropriate baseline for control traffic and moderate data rates:
++
++```python
++import socket
++import struct
++
++GROUP = "239.192.0.1"
++PORT = 9400
++VLAN_IP = "10.20.0.1"
++
++sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++
++# Select the VLAN 20 interface for outgoing multicast.
++sock.setsockopt(
++    socket.IPPROTO_IP,
++    socket.IP_MULTICAST_IF,
++    socket.inet_aton(VLAN_IP),
++)
++
++# The switch provides containment; TTL 1 also prevents routed propagation.
++sock.setsockopt(
++    socket.IPPROTO_IP,
++    socket.IP_MULTICAST_TTL,
++    struct.pack("B", 1),
++)
++
++# Request a larger send buffer. Linux may cap this at net.core.wmem_max.
++sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
++
++sock.sendto(b"hello over VLAN 20", (GROUP, PORT))
++```
++
++To force the interface by name on Linux:
++
++```python
++sock.setsockopt(
++    socket.SOL_SOCKET,
++    socket.SO_BINDTODEVICE,
++    b"end0.20\0",
++)
++```
++
++`SO_BINDTODEVICE` may require additional privileges. For multicast,
++`IP_MULTICAST_IF` with the VLAN IP is normally sufficient.
++
++## Python Receiver
++
++Join the multicast group on the VLAN address, not the management address:
++
++```python
++import socket
++
++GROUP = "239.192.0.1"
++PORT = 9400
++VLAN_IP = "10.20.0.2"
++
++sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
++sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
++sock.bind(("", PORT))
++
++membership = socket.inet_aton(GROUP) + socket.inet_aton(VLAN_IP)
++sock.setsockopt(
++    socket.IPPROTO_IP,
++    socket.IP_ADD_MEMBERSHIP,
++    membership,
++)
++
++def process(payload, sender):
++    # Enqueue or process the datagram without per-packet console logging.
++    pass
++
++while True:
++    payload, sender = sock.recvfrom(65535)
++    process(payload, sender)
++```
++
++Binding to `0.0.0.0` allows the multicast socket to receive group traffic.
++`IP_ADD_MEMBERSHIP` determines the group and local interface.
++
++## C Socket Setup
++
++The equivalent sender configuration in C is:
++
++```c
++int fd = socket(AF_INET, SOCK_DGRAM, 0);
++struct in_addr vlan_address;
++unsigned char ttl = 1;
++int send_buffer = 16 * 1024 * 1024;
++
++inet_aton("10.20.0.1", &vlan_address);
++
++setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF,
++           &vlan_address, sizeof(vlan_address));
++setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL,
++           &ttl, sizeof(ttl));
++setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
++           &send_buffer, sizeof(send_buffer));
++```
++
++Receiver membership in C:
++
++```c
++struct ip_mreq membership;
++int receive_buffer = 16 * 1024 * 1024;
++
++inet_aton("239.192.0.1", &membership.imr_multiaddr);
++inet_aton("10.20.0.2", &membership.imr_interface);
++
++setsockopt(fd, SOL_SOCKET, SO_RCVBUF,
++           &receive_buffer, sizeof(receive_buffer));
++setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP,
++           &membership, sizeof(membership));
++```
++
++Check every socket call and fail immediately on errors. Also read the buffer
++size back with `getsockopt()`: Linux doubles the requested value internally and
++caps it according to the host sysctl.
++
++## Packet Size
++
++Use payloads around 1,400 bytes unless the application has a strong reason to
++use smaller datagrams.
++
++Advantages of larger packets:
++
++- Fewer syscalls per gigabit.
++- Fewer SKBs and DMA descriptors.
++- Lower interrupt and packet-processing overhead.
++- Better useful-data-to-header ratio.
++
++Keep the complete IPv4 packet within the VLAN interface MTU. For a normal
++1,500-byte IPv4 MTU, the theoretical maximum UDP payload is 1,472 bytes:
++
++```text
++1500 - 20-byte IPv4 header - 8-byte UDP header = 1472 bytes
++```
++
++Using 1,400 bytes leaves room for application headers and avoids edge cases.
++Do not depend on IP fragmentation for a high-rate stream.
++
++## Packet Rate Matters
++
++The cost is often packets per second rather than bits per second.
++
++At approximately 950 Mbps with 1,400-byte test packets, the sender processes
++roughly 85,000 packets per second. A one-syscall-per-packet design therefore
++performs roughly 85,000 sends per second before accounting for receiver work.
++
++Small packets can hit the host packet-rate ceiling long before reaching one
++gigabit of payload throughput.
++
++## Socket Buffer Tuning
++
++Inspect the current limits:
++
++```sh
++sysctl net.core.rmem_max
++sysctl net.core.wmem_max
++sysctl net.core.netdev_max_backlog
++```
++
++A reasonable starting point for a dedicated high-rate application is:
++
++```sh
++sudo sysctl -w net.core.rmem_max=16777216
++sudo sysctl -w net.core.wmem_max=16777216
++sudo sysctl -w net.core.netdev_max_backlog=8192
++```
++
++Then request matching socket buffers in the application.
++
++For persistent settings, use a dedicated file such as:
++
++```text
++/etc/sysctl.d/60-vlan20-udp.conf
++```
++
++Example contents:
++
++```ini
++net.core.rmem_max = 16777216
++net.core.wmem_max = 16777216
++net.core.netdev_max_backlog = 8192
++```
++
++Apply it with:
++
++```sh
++sudo sysctl --system
++```
++
++Large buffers absorb temporary scheduling delays. They do not fix a sender
++that cannot produce packets quickly enough or a receiver that cannot process
++them before the buffer fills.
++
++## Batch System Calls
++
++For C and C++ applications, prefer batching:
++
++- Use `sendmmsg()` instead of one `sendto()` per packet.
++- Use `recvmmsg()` instead of one `recvfrom()` per packet.
++- Process several datagrams before returning to unrelated work.
++- Preallocate packet buffers and message structures.
++- Avoid allocation, formatting, logging, and locking in the packet loop.
++
++Example sending pattern:
++
++```c
++struct mmsghdr messages[BATCH_SIZE];
++
++/* Initialize msg_name, msg_iov, and msg_iovlen once. */
++
++int sent = sendmmsg(fd, messages, batch_count, 0);
++if (sent < 0)
++    perror("sendmmsg");
++```
++
++Batching reduces syscall overhead, but the current RK1 kernel/NIC path still
++showed a roughly 619 Mbps ceiling for ordinary userspace UDP during testing.
++Do not assume batching alone will reach line rate.
++
++## UDP Segmentation Offload
++
++The NIC reports `tx-udp-segmentation: on`, but multicast `UDP_SEGMENT` sends
++returned `EIO` during validation. Treat multicast UDP GSO as unavailable on the
++current RK1 kernel and stmmac driver until a targeted driver fix is validated.
++
++Applications must gracefully fall back instead of assuming `UDP_SEGMENT` works.
++
++## NIC Descriptor Ring
++
++The default RK1 TX ring has 512 descriptors. High-rate validation became
++reliably lossless after increasing it to 1,024:
++
++```sh
++sudo ethtool -g end1
++sudo ethtool -G end1 tx 1024
++```
++
++Use `end0` on `tpn1` and `end1` on the other nodes.
++
++This setting is runtime-only unless applied by a boot service. Verify support
++before applying it because ring limits are driver-specific.
++
++Restore the default used during testing with:
++
++```sh
++sudo ethtool -G end1 tx 512
++```
++
++## CPU And IRQ Placement
++
++At high packet rates, keep packet generation and NIC interrupt processing on
++different fast cores.
++
++Find the NIC IRQs dynamically because IRQ numbers can change after a reboot:
++
++```sh
++grep -i end1 /proc/interrupts
++```
++
++During validation, the relevant IRQs were moved to big core 6 and the generator
++ran on big core 4:
++
++```sh
++echo 6 | sudo tee /proc/irq/IRQ_NUMBER/smp_affinity_list
++taskset -c 4 ./your-sender
++```
++
++Do not hard-code the observed IRQ numbers into an application. Discover them
++from `/proc/interrupts` or use a host-specific startup script.
++
++Check effective placement:
++
++```sh
++cat /proc/irq/IRQ_NUMBER/effective_affinity_list
++```
++
++Receiver applications should similarly use a dedicated core that is separate
++from the NIC IRQ core when possible.
++
++## CPU Frequency
++
++For controlled throughput tests or dedicated appliances, confirm that the CPU
++is not using a low-frequency power-saving governor:
++
++```sh
++grep . /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
++grep . /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq
++```
++
++If appropriate for the deployment, select the performance governor through the
++system's normal CPU-frequency management tooling. Monitor temperature before
++making this persistent.
++
++## Receiver Architecture
++
++A high-rate receiver should separate packet ingestion from expensive work.
++
++Recommended flow:
++
++```text
++recvmmsg() batch
++    -> validate fixed header
++    -> append to bounded lock-free/SPSC queue
++    -> worker thread performs decoding, storage, or rendering
++```
++
++Do not perform these operations in the receive loop:
++
++- Per-packet console logging.
++- Dynamic memory allocation.
++- JSON encoding or decoding.
++- Filesystem writes.
++- Blocking RPC calls.
++- Unbounded queue growth.
++
++If the worker cannot keep up, define an explicit drop policy and expose a
++counter. Silent latency growth is generally worse than controlled packet loss
++for a real-time multicast stream.
++
++## Sequence Numbers
++
++Include a monotonic 64-bit sequence number in every datagram. This allows the
++receiver to distinguish:
++
++- Network or sender loss.
++- Receiver buffer overflow.
++- Reordering.
++- Duplicate packets.
++- Missing packets at stream startup or shutdown.
++
++Also include a stream identifier when multiple senders or logical streams use
++the same multicast group.
++
++## Pacing
++
++Sending as fast as possible creates large bursts and can overrun a descriptor
++ring even when the average rate appears safe.
++
++Preferred strategies:
++
++- Pace batches against `CLOCK_MONOTONIC`.
++- Use a bounded token bucket.
++- Avoid long sleeps followed by large catch-up bursts.
++- Record actual bytes and elapsed monotonic time.
++- Report requested and achieved rates separately.
++
++The application should never claim an 800 Mbps test when it requested 800 Mbps
++but only generated 619 Mbps.
++
++## Kernel-Bypass Options
++
++The validated switch path reaches 950 Mbps, but ordinary userspace UDP sockets
++did not reach that rate on the current RK1 software stack.
++
++For applications that genuinely require near-line-rate multicast, evaluate:
++
++- AF_XDP with a dedicated queue and preallocated UMEM.
++- `PACKET_TX_RING`/`PACKET_RX_RING` for raw packet applications.
++- DPDK where operational complexity is acceptable.
++- A kernel producer for fixed-format test or appliance traffic.
++
++These approaches require more ownership of Ethernet, VLAN, IP, UDP, checksums,
++permissions, and lifecycle management. Use them only when optimized normal
++sockets cannot meet the measured requirement.
++
++## Performance Profiles
++
++### Baseline Profile
++
++Use this first:
++
++- VLAN interface selected with `IP_MULTICAST_IF`.
++- TTL set to 1.
++- Payload around 1,400 bytes.
++- Sequence number in every packet.
++- 4-16 MiB requested socket buffers.
++- No per-packet allocation or logging.
++
++This profile is suitable for moderate rates and simple applications.
++
++### High-Rate Socket Profile
++
++Add these changes:
++
++- `sendmmsg()` and `recvmmsg()` batching.
++- 16 MiB host socket-buffer ceilings.
++- Dedicated sender and receiver CPU cores.
++- NIC IRQ on a separate core.
++- TX ring increased to 1,024 descriptors.
++- Continuous loss, backlog, and achieved-rate metrics.
++
++Measure the actual application. The test environment observed an ordinary UDP
++ceiling near 619 Mbps even after userspace batching.
++
++### Near-Line-Rate Profile
++
++Use when the requirement is close to 950 Mbps:
++
++- Kernel pktgen for synthetic validation.
++- AF_XDP, packet mmap, DPDK, or another optimized production data path.
++- 1,024-entry TX ring.
++- Explicit big-core and IRQ placement.
++- Large, non-fragmented packets.
++- A dedicated soak test under production-like background load.
++
++## Measured Results
++
++With kernel pktgen, a 1,024-entry TX ring, pktgen on big core 4, and NIC IRQs on
++big core 6:
++
++| Requested | Generated | Receiver result |
++| --- | --- | --- |
++| 800 Mbps | 799.92 Mbps | 714,281 of 714,286 packets per receiver |
++| 900 Mbps | 900.02 Mbps | 803,571 of 803,571 packets per receiver |
++| 925 Mbps | 924.91 Mbps | 825,892 of 825,892 packets per receiver |
++| 950 Mbps | 949.94 Mbps | 848,214 of 848,214 packets per receiver |
++| 955 Mbps | 954.96 Mbps | 852,621 of 852,678 packets per receiver |
++| 960 Mbps | 959.85 Mbps | 857,048-857,049 of 857,142 packets |
++| 975 Mbps | 969.96 Mbps | 868,211-868,212 of 870,535 packets |
++
++A 30-second 950 Mbps soak generated 2,544,642 packets. Every receiver counted
++2,544,639 packets, management remained reachable, and no VLAN 20 traffic was
++observed on the BT Hub uplink.
++
++The practical ceiling for the tested packet profile is 950 Mbps. Loss begins
++above that point, and physical saturation occurs near 970 Mbps after Ethernet
++framing overhead.
++
++## Monitoring During A Test
++
++Interface counters:
++
++```sh
++ip -s link show end1
++ip -s link show end1.20
++```
++
++UDP stack counters:
++
++```sh
++nstat -az | grep -E 'Udp(InDatagrams|InErrors|RcvbufErrors|SndbufErrors)'
++```
++
++NIC details:
++
++```sh
++ethtool -S end1
++ethtool -g end1
++ethtool -k end1
++```
++
++Soft-network backlog indicators:
++
++```sh
++cat /proc/net/softnet_stat
++```
++
++Application metrics should include:
++
++- Packets generated.
++- Packets received.
++- Missing sequence numbers.
++- Reordered and duplicate packets.
++- Requested rate.
++- Actual rate based on bytes and monotonic elapsed time.
++- Socket-buffer size actually granted.
++- Queue depth and application-level drops.
++
++Continue checking management connectivity while load is active.
++
++## Acceptance Test
++
++Validate a production application in stages:
++
++1. Confirm management connectivity and VLAN 20 unicast.
++2. Run multicast at 10 Mbps for at least 30 seconds.
++3. Increase to 100 Mbps and verify sequence counters.
++4. Increase to the expected production rate.
++5. Run a sustained soak with normal background workloads.
++6. Confirm `ge1` remains at background traffic.
++7. Restart the application and verify clean group rejoin behavior.
++8. Reboot one node and verify persistent interface configuration.
++
++Stop increasing the rate when loss, queue growth, management degradation, or
++unexpected uplink traffic appears. Diagnose that boundary before continuing.
++
++## Troubleshooting
++
++### No Packets Received
++
++Check:
++
++```sh
++ip -4 addr show end1.20
++ip maddr show dev end1.20
++bridge vlan show
++```
++
++Verify that the receiver joined the group using its `10.20.0.x` address rather
++than the `192.168.1.x` management address.
++
++### Sender Plateaus Near 600 Mbps
++
++This matched the observed one-datagram-per-syscall UDP ceiling.
++
++Check packet size, batching, CPU usage, TX ring size, IRQ placement, and actual
++socket buffer size. If those are already optimized, move to AF_XDP or another
++lower-overhead data path rather than adding more application threads blindly.
++
++### Receiver Loses Packets But NIC Counters Are Clean
++
++Check:
++
++- `UdpRcvbufErrors`.
++- Granted `SO_RCVBUF` size.
++- Receive-loop CPU utilization.
++- Per-packet logging or allocation.
++- Worker queue depth.
++- Competing workloads on the same core.
++
++### All Receivers Lose The Same Packets
++
++The loss is likely before switch replication, usually in the sender, its TX
++ring, or the sender-facing NIC path. Inspect sender errors and descriptor-ring
++pressure before investigating each receiver independently.
++
++### Management Is Reachable But VLAN 20 Is Not
++
++Management uses VLAN 1, so this usually indicates a missing `.20` interface,
++wrong group membership interface, or missing VLAN 20 switch membership.
++
++## Safety And Rollback
++
++Application tuning should not require changing the BMC switch configuration.
++
++Restore temporary host tuning after experiments when it is not intended for
++production:
++
++```sh
++sudo ethtool -G end1 tx 512
++sudo sysctl -w net.core.rmem_max=212992
++sudo sysctl -w net.core.wmem_max=212992
++```
++
++Restore IRQ affinity according to the host's normal policy or reboot the node.
++
++Emergency switch-side rollback on the BMC remains:
++
++```sh
++ip link set br0 type bridge vlan_filtering 0
++```
++
++That command removes hardware VLAN containment and should be used only for
++recovery, not as an application performance workaround.

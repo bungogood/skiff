@@ -1,3 +1,4 @@
+use alloc::{vec, vec::Vec};
 use bytes::Bytes;
 
 use crate::{Effect, Entry, HardState, LogIndex, Message, NodeId, Role, Term, Timer};

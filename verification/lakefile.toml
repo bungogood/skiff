@@ -1,0 +1,14 @@
+name = "skiff-verification"
+defaultTargets = ["Recovery"]
+
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas.git"
+rev = "6aaefc2be07fd1dc53a4074c383c29b33ff369fb"
+subDir = "backends/lean"
+
+[[lean_lib]]
+name = "Generated"
+
+[[lean_lib]]
+name = "Recovery"

@@ -20,8 +20,9 @@ skiff-node -> skiff-core
            -> skiff-transport -> skiff-core
 ```
 
-`skiff-core` has no operating-system, filesystem, clock, thread, or socket
-dependency.
+`skiff-core` is `no_std` with `alloc`. It retains `Vec`, ordered collections,
+and reference-counted `Bytes`; it has no filesystem, clock, thread, or socket
+dependency. The Linux runtime and its I/O adapters use `std`.
 
 ## Core
 
@@ -141,6 +142,9 @@ cargo run -p skiff-node -- \
   --data-dir data/node-1
 ```
 
+For the Turing Pi 2 private VLAN, see the
+[BMC firmware patch and setup notes](TURING_PI_FIRMWARE.md).
+
 Commands currently have no application semantics. The runtime uses an explicit
 contiguous application boundary so completion is honest, but a real state
 machine and persisted application progress remain required.
@@ -190,3 +194,31 @@ Run the complete deterministic gate with:
 cargo test --workspace
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
+
+Check the core on a target with no `std`, and build the runtime for Turing Pi RK1
+Linux (the second command requires an AArch64 GNU linker when cross-compiling):
+
+```sh
+rustup target add aarch64-unknown-none
+cargo check --locked -p skiff-core --target aarch64-unknown-none
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
+  cargo build --locked --release -p skiff-node --target aarch64-unknown-linux-gnu
+```
+
+## Lean Verification
+
+`./verification/verify.sh` translates the Rust recovery validators used by
+`Node::recover` and checks `verification/Recovery.lean`. It requires Charon
+(`bea3fcc27f625ee05ffe2a1acd1d761e8d2f32b9`) and Aeneas
+(`6aaefc2be07fd1dc53a4074c383c29b33ff369fb`) on `PATH`, or specified via the
+`CHARON` and `AENEAS` environment variables. Lake pins the Lean toolchain and
+the matching Aeneas library.
+
+The proofs characterize exactly when the Rust validators accept a recovered
+entry's index and term or a recovered vote. The vote proof takes the caller's
+voter-membership result as input. The next proof boundary is the enclosing
+recovery transition: connect these checks to all entries in the durable log,
+preserve the recovered hard state, and prove that the restarted follower cannot
+emit a successful append response beyond its durable prefix. WAL decoding,
+filesystem sync behavior, and the full consensus protocol are covered by
+separate tests, not by these Lean theorems.

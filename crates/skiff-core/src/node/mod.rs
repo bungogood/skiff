@@ -3,7 +3,10 @@ mod progress;
 mod recovery;
 mod replication;
 
-use std::collections::{BTreeMap, BTreeSet};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 
 use crate::{Effect, Entry, Event, HardState, LogIndex, Message, NodeId, Role, Term};
 use election::PendingHardState;
