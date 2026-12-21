@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError, Role,
+    Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError,
+    RecoveredState, Role,
 };
 
 fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
@@ -22,9 +23,12 @@ fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Ent
 }
 
 fn leader() -> Node {
-    let mut node = Node::new(1, [2, 3]).unwrap();
+    elect(Node::new(1, [2, 3]).unwrap())
+}
+
+fn elect(mut node: Node) -> Node {
     let state = HardState {
-        current_term: 1,
+        current_term: node.hard_state().current_term + 1,
         voted_for: Some(1),
     };
     node.step(Event::Campaign);
@@ -32,7 +36,7 @@ fn leader() -> Node {
     node.step(Event::Received {
         from: 2,
         message: Message::VoteResponse {
-            term: 1,
+            term: state.current_term,
             granted: true,
         },
     });
@@ -148,16 +152,33 @@ fn higher_term_steps_down_even_when_the_append_is_invalid() {
 
 #[test]
 fn rejected_append_retries_from_the_follower_supplied_index() {
-    let mut node = leader();
-    propose_durable(&mut node);
-
+    let mut node = elect(
+        Node::recover(
+            1,
+            [2, 3],
+            RecoveredState {
+                hard_state: HardState {
+                    current_term: 1,
+                    voted_for: None,
+                },
+                log: (1..=3)
+                    .map(|index| Entry {
+                        index,
+                        term: 1,
+                        command: Bytes::new(),
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap(),
+    );
     let effects = node.step(Event::Received {
         from: 2,
         message: Message::AppendResponse {
-            term: 1,
+            term: 2,
             accepted: false,
             match_index: 0,
-            retry_index: 1,
+            retry_index: 2,
         },
     });
     let [
@@ -165,15 +186,17 @@ fn rejected_append_retries_from_the_follower_supplied_index() {
             recipient: 2,
             message:
                 Message::AppendEntries {
-                    prev_log_index: 0,
-                    entry: Some(_),
+                    prev_log_index: 1,
+                    entry: Some(Entry { index: 2, .. }),
                     ..
                 },
         },
     ] = effects.as_slice()
     else {
-        panic!("expected one retry from the start of the log");
+        panic!("expected one probe starting at the follower's hint");
     };
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
 }
 
 #[test]
@@ -213,30 +236,54 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 }
 
 #[test]
-fn catch_up_streams_one_entry_per_accepted_response() {
+fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
     let mut node = leader();
-    for command in [&b"one"[..], &b"two"[..], &b"three"[..]] {
-        node.propose(Bytes::copy_from_slice(command)).unwrap();
+    for _ in 0..20 {
+        node.propose(Bytes::from_static(b"command")).unwrap();
     }
     let initial = node.step(Event::LogDurable {
         revision: LogRevision::INITIAL,
-        through: 3,
+        through: 20,
     });
-    assert!(appends(&initial).all(|(_, _, entry)| entry.is_some()));
+    assert!(
+        appends(&initial)
+            .map(|(peer, _, entry)| (entry.unwrap().index, peer))
+            .eq((1..=8).flat_map(|index| [(index, 2), (index, 3)]))
+    );
+    assert_eq!(node.commit_index(), 0);
 
-    for (matched, next) in [(1, 2), (2, 3)] {
-        let effects = node.step(Event::Received {
+    let reply = |node: &mut Node, accepted, match_index, retry_index| {
+        node.step(Event::Received {
             from: 2,
             message: Message::AppendResponse {
                 term: 1,
-                accepted: true,
-                match_index: matched,
-                retry_index: matched + 1,
+                accepted,
+                match_index,
+                retry_index,
             },
-        });
-        assert!(appends(&effects).any(|(peer, _, entry)| {
-            peer == 2 && entry.is_some_and(|entry| entry.index == next)
-        }));
-        assert!(appends(&effects).all(|(_, _, entry)| entry.is_some()));
-    }
+        })
+    };
+    assert!(reply(&mut node, true, 9, 10).is_empty());
+    assert!(reply(&mut node, false, 0, 1).is_empty());
+    assert_eq!(node.peer_match_index(2), Some(0));
+
+    let effects = reply(&mut node, true, 3, 4);
+    assert!(
+        appends(&effects)
+            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .eq([(2, 9), (2, 10), (2, 11)])
+    );
+    assert_eq!(node.commit_index(), 3);
+    assert!(reply(&mut node, true, 2, 3).is_empty());
+    assert!(reply(&mut node, false, 0, 1).is_empty());
+
+    let retry = node.step(Event::HeartbeatTimeout);
+    assert!(
+        appends(&retry)
+            .filter(|(peer, _, _)| *peer == 2)
+            .map(|(_, _, entry)| entry.unwrap().index)
+            .eq(4..=11)
+    );
+    assert_eq!(node.peer_match_index(2), Some(3));
+    assert_eq!(node.peer_match_index(3), Some(0));
 }

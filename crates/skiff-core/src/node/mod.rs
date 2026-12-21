@@ -38,6 +38,20 @@ struct LogState {
     applied_index: LogIndex,
 }
 
+impl LogState {
+    fn term_at(&self, index: LogIndex) -> Option<Term> {
+        if index == 0 {
+            return Some(0);
+        }
+        self.entry_at(index).map(|entry| entry.term)
+    }
+
+    fn entry_at(&self, index: LogIndex) -> Option<&Entry> {
+        let offset = usize::try_from(index.checked_sub(1)?).ok()?;
+        self.entries.get(offset)
+    }
+}
+
 #[derive(Debug)]
 pub struct Node {
     id: NodeId,
@@ -171,23 +185,9 @@ impl Node {
 
     pub(super) fn last_durable_position(&self) -> (Term, LogIndex) {
         (
-            self.term_at(self.log.durable_index).unwrap_or(0),
+            self.log.term_at(self.log.durable_index).unwrap_or(0),
             self.log.durable_index,
         )
-    }
-
-    pub(super) fn term_at(&self, index: LogIndex) -> Option<Term> {
-        if index == 0 {
-            return Some(0);
-        }
-        self.entry_at(index).map(|entry| entry.term)
-    }
-
-    pub(super) fn entry_at(&self, index: LogIndex) -> Option<&Entry> {
-        if index == 0 {
-            return None;
-        }
-        self.log.entries.get(usize::try_from(index - 1).ok()?)
     }
 
     pub(super) fn other_voters(&self) -> impl Iterator<Item = NodeId> + '_ {

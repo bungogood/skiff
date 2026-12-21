@@ -6,7 +6,7 @@ use crate::{
 };
 
 use super::{
-    Node, PendingWrite, RoleState,
+    LogState, Node, PendingWrite, RoleState,
     append_ack::{AppendAck, MatchedAppend, append_ack},
     election::AfterHardStatePersisted,
 };
@@ -14,7 +14,18 @@ use super::{
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
     pub(super) match_index: LogIndex,
-    pub(super) next_index: LogIndex,
+    sent_through: LogIndex,
+    // Before the common prefix is known, probe one position at a time.
+    probe_previous: Option<LogIndex>,
+}
+
+const REPLICATION_WINDOW: LogIndex = 8;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Replicate {
+    New,
+    Retry,
+    Commit,
 }
 
 #[derive(Debug)]
@@ -44,11 +55,12 @@ pub(super) struct PendingReplacement {
 }
 
 impl Node {
-    pub(super) fn heartbeat_timeout(&self) -> Vec<Effect> {
+    pub(super) fn heartbeat_timeout(&mut self) -> Vec<Effect> {
         let RoleState::Leader(_) = self.role else {
             return Vec::new();
         };
-        let mut effects = self.heartbeats();
+        let mut effects = Vec::new();
+        self.replicate_all(Replicate::Retry, &mut effects);
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
         effects
     }
@@ -96,7 +108,7 @@ impl Node {
             RoleState::Follower(Some(progress)) if progress.leader == leader => {}
             _ => self.role = RoleState::Follower(Some(FollowerProgress::new(leader))),
         }
-        if self.term_at(prev_log_index) != Some(prev_log_term) {
+        if self.log.term_at(prev_log_index) != Some(prev_log_term) {
             let retry_index = if prev_log_index > self.last_log_index() {
                 self.last_log_index() + 1
             } else {
@@ -111,7 +123,7 @@ impl Node {
             return self.reject_append(leader, self.last_log_index() + 1);
         }
         if let Some(incoming) = &entry
-            && let Some(retained) = self.entry_at(incoming.index)
+            && let Some(retained) = self.log.entry_at(incoming.index)
             && retained != incoming
         {
             if retained.term == incoming.term
@@ -239,22 +251,37 @@ impl Node {
             return Vec::new();
         };
         if accepted {
-            if match_index > self.log.durable_index {
+            if match_index > progress.sent_through
+                || (match_index <= progress.match_index && progress.probe_previous.is_none())
+            {
                 return Vec::new();
             }
             progress.match_index = progress.match_index.max(match_index);
-            progress.next_index = progress.next_index.max(match_index.saturating_add(1));
+            if progress.probe_previous.take().is_some() {
+                progress.sent_through = progress.match_index;
+            }
             let old_commit = self.log.commit_index;
             let mut effects = self.advance_leader_commit();
             if self.log.commit_index > old_commit {
-                effects.extend(self.heartbeats());
+                self.replicate_all(Replicate::Commit, &mut effects);
             } else {
-                effects.extend(self.replication_effect(follower));
+                self.replicate_peer(follower, Replicate::New, &mut effects);
             }
             return effects;
         }
-        progress.next_index = retry_index.min(progress.next_index.saturating_sub(1).max(1));
-        self.replication_effect(follower).into_iter().collect()
+        // In the pipeline a rejection can be for an out-of-order or obsolete
+        // datagram. Keep the confirmed prefix and let the timer retry the gap.
+        let Some(previous) = progress.probe_previous else {
+            return Vec::new();
+        };
+        let previous = (retry_index - 1).min(previous - 1);
+        progress.probe_previous = (previous != 0).then_some(previous);
+        if previous == 0 {
+            progress.sent_through = progress.match_index;
+        }
+        let mut effects = Vec::new();
+        self.replicate_peer(follower, Replicate::Retry, &mut effects);
+        effects
     }
 
     /// Admit a local proposal and return the write required to persist it.
@@ -289,7 +316,7 @@ impl Node {
     }
 
     pub(super) fn become_leader(&mut self) -> Vec<Effect> {
-        let next_index = self.log.durable_index.saturating_add(1);
+        let durable = self.log.durable_index;
         let peers = self
             .other_voters()
             .map(|peer| {
@@ -297,48 +324,130 @@ impl Node {
                     peer,
                     PeerProgress {
                         match_index: 0,
-                        next_index,
+                        sent_through: 0,
+                        probe_previous: (durable != 0).then_some(durable),
                     },
                 )
             })
             .collect();
         self.role = RoleState::Leader(peers);
-        let mut effects = self.heartbeats();
+        let mut effects = Vec::new();
+        self.replicate_all(Replicate::Retry, &mut effects);
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
         effects
     }
 
-    pub(super) fn heartbeats(&self) -> Vec<Effect> {
-        let RoleState::Leader(peers) = &self.role else {
-            return Vec::new();
-        };
-        peers
-            .iter()
-            .map(|(&peer, progress)| self.append_effect(peer, progress.next_index))
-            .collect()
+    pub(super) fn replicate_durable(&mut self, effects: &mut Vec<Effect>) {
+        self.replicate_all(Replicate::New, effects);
     }
 
-    pub(super) fn replication_effect(&self, peer: NodeId) -> Option<Effect> {
-        let RoleState::Leader(peers) = &self.role else {
-            return None;
+    fn replicate_all(&mut self, mode: Replicate, effects: &mut Vec<Effect>) {
+        let RoleState::Leader(peers) = &mut self.role else {
+            return;
         };
-        let next_index = peers.get(&peer)?.next_index;
-        (next_index <= self.log.durable_index).then(|| self.append_effect(peer, next_index))
+        let start = effects.len();
+        for (&peer, progress) in peers {
+            Self::emit_appends(
+                &self.log,
+                self.hard_state.current_term,
+                peer,
+                progress,
+                mode,
+                effects,
+            );
+        }
+        // Keep equal appends to different peers adjacent for multicast routing.
+        effects[start..].sort_unstable_by_key(|effect| {
+            let Effect::Send {
+                recipient,
+                message:
+                    Message::AppendEntries {
+                        prev_log_index,
+                        entry,
+                        ..
+                    },
+            } = effect
+            else {
+                unreachable!("replication emits only append requests");
+            };
+            (*prev_log_index, entry.is_none(), *recipient)
+        });
     }
 
-    fn append_effect(&self, peer: NodeId, next_index: LogIndex) -> Effect {
-        let prev_log_index = next_index.saturating_sub(1);
-        let entry = (next_index <= self.log.durable_index)
-            .then(|| self.entry_at(next_index).cloned())
-            .flatten();
+    fn replicate_peer(&mut self, peer: NodeId, mode: Replicate, effects: &mut Vec<Effect>) {
+        let RoleState::Leader(peers) = &mut self.role else {
+            return;
+        };
+        if let Some(progress) = peers.get_mut(&peer) {
+            Self::emit_appends(
+                &self.log,
+                self.hard_state.current_term,
+                peer,
+                progress,
+                mode,
+                effects,
+            );
+        }
+    }
+
+    fn emit_appends(
+        log: &LogState,
+        term: Term,
+        peer: NodeId,
+        progress: &mut PeerProgress,
+        mode: Replicate,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(previous) = progress.probe_previous {
+            if mode == Replicate::Retry {
+                let entry = previous
+                    .checked_add(1)
+                    .filter(|&index| index <= log.durable_index);
+                progress.sent_through = progress.sent_through.max(entry.unwrap_or(previous));
+                effects.push(Self::append_effect(log, term, peer, previous, entry));
+            }
+            return;
+        }
+
+        let after = if mode == Replicate::Retry {
+            progress.match_index
+        } else {
+            progress.sent_through
+        };
+        let through = log
+            .durable_index
+            .min(progress.match_index.saturating_add(REPLICATION_WINDOW));
+        if after < through {
+            for index in (after + 1)..=through {
+                effects.push(Self::append_effect(log, term, peer, index - 1, Some(index)));
+            }
+            progress.sent_through = through;
+        } else if mode != Replicate::New {
+            effects.push(Self::append_effect(
+                log,
+                term,
+                peer,
+                progress.match_index,
+                None,
+            ));
+        }
+    }
+
+    fn append_effect(
+        log: &LogState,
+        term: Term,
+        peer: NodeId,
+        previous: LogIndex,
+        index: Option<LogIndex>,
+    ) -> Effect {
         Effect::Send {
             recipient: peer,
             message: Message::AppendEntries {
-                term: self.hard_state.current_term,
-                prev_log_index,
-                prev_log_term: self.term_at(prev_log_index).unwrap_or(0),
-                leader_commit: self.log.commit_index,
-                entry,
+                term,
+                prev_log_index: previous,
+                prev_log_term: log.term_at(previous).unwrap_or(0),
+                leader_commit: log.commit_index,
+                entry: index.and_then(|index| log.entry_at(index)).cloned(),
             },
         }
     }

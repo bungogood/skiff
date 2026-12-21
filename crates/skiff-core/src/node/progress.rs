@@ -38,10 +38,7 @@ impl Node {
             }
             RoleState::Leader(_) => {
                 effects.extend(self.advance_leader_commit());
-                effects.extend(
-                    self.other_voters()
-                        .filter_map(|peer| self.replication_effect(peer)),
-                );
+                self.replicate_durable(&mut effects);
             }
             RoleState::Follower(None) | RoleState::Candidate(_) => {}
         }
@@ -97,7 +94,7 @@ impl Node {
         matches.sort_unstable();
         let candidate = matches[matches.len() - self.quorum()];
         if candidate > self.log.commit_index
-            && self.term_at(candidate) == Some(self.hard_state.current_term)
+            && self.log.term_at(candidate) == Some(self.hard_state.current_term)
         {
             self.log.commit_index = candidate;
         }

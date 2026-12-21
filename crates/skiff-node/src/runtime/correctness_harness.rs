@@ -393,6 +393,38 @@ fn lost_append_is_retransmitted_on_heartbeat() {
 }
 
 #[test]
+fn pipeline_repairs_a_lost_middle_entry_after_out_of_order_delivery() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+    for command in [b"one", b"two", b"end"] {
+        harness.propose(1, command).unwrap();
+    }
+    let lost = harness.frame(1, 2, |message| {
+        appended_entry(message).is_some_and(|entry| entry.index == 2)
+    });
+    harness.drop(&lost);
+    for frame in harness.pending().into_iter().filter(|frame| frame.to == 3) {
+        harness.drop(&frame);
+    }
+    let ahead = harness.frame(1, 2, |message| {
+        appended_entry(message).is_some_and(|entry| entry.index == 3)
+    });
+    harness.deliver(&ahead).unwrap();
+    harness.drain().unwrap();
+
+    assert_eq!(harness.nodes[&1].node.commit_index(), 1);
+    assert_eq!(harness.nodes[&2].node.durable_index(), 1);
+    assert_eq!(harness.nodes[&3].node.durable_index(), 0);
+
+    harness.heartbeat(1).unwrap();
+    harness.drain().unwrap();
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.durable_index(), 3);
+        assert_eq!(runtime.node.applied_index(), 3);
+    }
+}
+
+#[test]
 fn duplicate_and_reordered_datagrams_are_idempotent() {
     let mut harness = Harness::new();
     harness.elect_one().unwrap();

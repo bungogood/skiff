@@ -122,9 +122,16 @@ during ordinary appends and advertise only durable entries. A suffix
 replacement uses a new revision: prior writes finish before the cut, and
 core waits for the matching completion before adopting the revision or ACKing.
 Recovery starts a new node instance; the runtime must not deliver completions
-from the previous instance. Network pipelining is a separate change: bound
-the in-flight entries and bytes per peer, and keep sent indexes distinct from
-durably matched indexes.
+from the previous instance.
+
+The leader probes for a common prefix on election when it has a retained log.
+Once it knows a peer's prefix, it sends up to eight entries ahead of that
+peer's durable match index. A cumulative ACK frees slots only for that peer
+and only up to a position already sent. Heartbeat ticks retransmit the
+unacknowledged range. Rejections can move a probe back, but do not rewind an
+active window: a delayed rejection can refer to an already repaired gap.
+Each entry still occupies one bounded datagram, and aligned sends are grouped
+by index for multicast.
 
 Core send effects remain peer-specific. In `udp-unicast`, every effect is routed
 to its peer. In `udp-multicast`, only consecutive equal `AppendEntries` effects

@@ -17,7 +17,7 @@ under the same quorum and durability rules.
 - [ ] Coalesce ready follower ACKs within one leader and term without
   acknowledging beyond the matched durable prefix. Test writer ordering across
   leader changes and replacement during catch-up.
-- [ ] Pipeline replication with a bounded per-peer window. Track sent
+- [x] Pipeline replication with a bounded per-peer window. Track sent
   positions separately from confirmed matches, and test that loss and reordering
   cannot either strand a follower or turn a retry into durability evidence.
 - [ ] Benchmark unicast versus multicast and synchronous versus batched writes
