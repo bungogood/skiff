@@ -13,7 +13,7 @@ use skiff_core::{Entry, LogIndex};
 use crate::fs::{acquire_lock, duration_ns, sync_directory, sync_with_timing};
 use crate::{Config, Error, Stats};
 
-use format::{HEADER_SLOT_BYTES, SegmentHeader, encode_header_slot, encode_record};
+use format::{HEADER_SLOT_BYTES, SegmentHeader, encode_header_slot, encode_record, record_len};
 use segment::{ActiveSegment, PreparedSegment};
 
 pub(crate) fn has_committed_segments(directory: &Path) -> Result<bool, Error> {
@@ -28,6 +28,7 @@ pub struct SegmentedWal {
     last_index: LogIndex,
     durable_index: LogIndex,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
+    write_buffer: Vec<u8>,
     poisoned: bool,
     stats: Stats,
 }
@@ -105,6 +106,7 @@ impl SegmentedWal {
             last_index,
             durable_index: last_index,
             preparation: None,
+            write_buffer: Vec::new(),
             poisoned: false,
             stats: Stats::default(),
         };
@@ -137,7 +139,7 @@ impl SegmentedWal {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        let mut records = Vec::with_capacity(entries.len());
+        let mut bytes = 0_u64;
         for (expected, entry) in (self.last_index + 1..).zip(entries) {
             if entry.index != expected {
                 return Err(Error::NonContiguous {
@@ -145,22 +147,22 @@ impl SegmentedWal {
                     actual: entry.index,
                 });
             }
-            records.push(self.encode_checked(entry)?);
+            bytes = bytes.saturating_add(u64::from(self.checked_record_len(entry)?));
         }
 
-        let result = self.append_encoded(entries, &records);
+        let result = self.append_validated(entries, bytes);
         if result.is_err() {
             self.poisoned = true;
         }
         result
     }
 
-    fn encode_checked(&self, entry: &Entry) -> Result<Vec<u8>, Error> {
-        let record = encode_record(entry)?;
-        if format::SEGMENT_HEADER_BYTES + record.len() as u64 > self.config.segment_bytes {
+    fn checked_record_len(&self, entry: &Entry) -> Result<u32, Error> {
+        let length = record_len(entry)?;
+        if format::SEGMENT_HEADER_BYTES + u64::from(length) > self.config.segment_bytes {
             return Err(Error::RecordTooLarge { index: entry.index });
         }
-        Ok(record)
+        Ok(length)
     }
 
     pub(crate) fn replace_suffix(
@@ -174,8 +176,8 @@ impl SegmentedWal {
         if self.durable_index != self.last_index {
             return Err(Error::InvalidSuffixReplacement(entry.index));
         }
-        let record = self.encode_checked(entry)?;
-        let result = self.cut_and_append(retained, entry, record);
+        let length = self.checked_record_len(entry)?;
+        let result = self.cut_and_append(retained, entry, length);
         self.poisoned = result.is_err();
         result
     }
@@ -184,7 +186,7 @@ impl SegmentedWal {
         &mut self,
         retained: &[Entry],
         entry: &Entry,
-        record: Vec<u8>,
+        length: u32,
     ) -> Result<(), Error> {
         if let Some(preparation) = self.preparation.take()
             && let Ok(Ok(prepared)) = preparation.join()
@@ -202,23 +204,29 @@ impl SegmentedWal {
         };
         self.last_index = header.durable_index;
         self.durable_index = header.durable_index;
-        self.append_encoded(std::slice::from_ref(entry), &[record])?;
+        self.append_validated(std::slice::from_ref(entry), u64::from(length))?;
         self.sync()?;
         Ok(())
     }
 
-    fn append_encoded(&mut self, entries: &[Entry], records: &[Vec<u8>]) -> Result<(), Error> {
+    fn append_validated(&mut self, entries: &[Entry], mut bytes: u64) -> Result<(), Error> {
         let mut position = 0;
         while position < entries.len() {
-            let mut encoded = Vec::new();
+            let available = self.config.segment_bytes - self.active.write_offset;
+            self.write_buffer.clear();
+            self.write_buffer
+                .reserve(usize::try_from(available.min(bytes)).map_err(|_| {
+                    Error::RecordTooLarge {
+                        index: entries[position].index,
+                    }
+                })?);
             let mut accepted = 0;
-            for record in &records[position..] {
-                if self.active.write_offset + encoded.len() as u64 + record.len() as u64
-                    > self.config.segment_bytes
-                {
+            for entry in &entries[position..] {
+                let length = record_len(entry).expect("validated WAL record length");
+                if self.write_buffer.len() as u64 + u64::from(length) > available {
                     break;
                 }
-                encoded.extend_from_slice(record);
+                encode_record(entry, length, &mut self.write_buffer);
                 accepted += 1;
             }
 
@@ -230,12 +238,14 @@ impl SegmentedWal {
             self.active
                 .file
                 .seek(SeekFrom::Start(self.active.write_offset))?;
-            self.active.file.write_all(&encoded)?;
-            self.active.write_offset += encoded.len() as u64;
+            self.active.file.write_all(&self.write_buffer)?;
+            let written = self.write_buffer.len() as u64;
+            self.active.write_offset += written;
             self.last_index += accepted as u64;
             self.stats.appended_entries += accepted as u64;
-            self.stats.appended_bytes += encoded.len() as u64;
+            self.stats.appended_bytes += written;
             position += accepted;
+            bytes -= written;
             self.maybe_prepare_next();
         }
         Ok(())

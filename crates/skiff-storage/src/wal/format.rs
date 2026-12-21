@@ -93,23 +93,25 @@ pub(super) fn record_len(entry: &Entry) -> Result<u32, Error> {
     u32::try_from(total).map_err(|_| Error::RecordTooLarge { index: entry.index })
 }
 
-pub(crate) fn encode_record(entry: &Entry) -> Result<Vec<u8>, Error> {
-    let command_bytes = u32::try_from(entry.command.len())
-        .map_err(|_| Error::RecordTooLarge { index: entry.index })?;
-    let total_u32 = record_len(entry)?;
-    let mut bytes = vec![0_u8; total_u32 as usize];
-    bytes[0..4].copy_from_slice(RECORD_MAGIC);
-    bytes[4..8].copy_from_slice(&total_u32.to_be_bytes());
-    bytes[8..16].copy_from_slice(&entry.index.to_be_bytes());
-    bytes[16..24].copy_from_slice(&entry.term.to_be_bytes());
-    bytes[24..28].copy_from_slice(&command_bytes.to_be_bytes());
-    bytes[32..32 + entry.command.len()].copy_from_slice(&entry.command);
-    let crc_offset = 32 + entry.command.len();
-    let checksum = crc32c(&bytes[..crc_offset]);
-    bytes[crc_offset..crc_offset + 4].copy_from_slice(&checksum.to_be_bytes());
-    bytes[crc_offset + 4..crc_offset + 12].copy_from_slice(COMMIT_MAGIC);
-    bytes[crc_offset + 12..crc_offset + 20].copy_from_slice(&entry.index.to_be_bytes());
-    Ok(bytes)
+/// Appends a record whose length has already been checked by `record_len`.
+pub(super) fn encode_record(entry: &Entry, length: u32, output: &mut Vec<u8>) {
+    let index = entry.index.to_be_bytes();
+    let command_length = u32::try_from(entry.command.len()).expect("validated WAL record length");
+    let mut header = [0; RECORD_HEADER_BYTES];
+    header[..4].copy_from_slice(RECORD_MAGIC);
+    header[4..8].copy_from_slice(&length.to_be_bytes());
+    header[8..16].copy_from_slice(&index);
+    header[16..24].copy_from_slice(&entry.term.to_be_bytes());
+    header[24..28].copy_from_slice(&command_length.to_be_bytes());
+
+    let start = output.len();
+    output.extend_from_slice(&header);
+    output.extend_from_slice(&entry.command);
+    let checksum = crc32c(&output[start..]);
+    output.extend_from_slice(&checksum.to_be_bytes());
+    output.extend_from_slice(COMMIT_MAGIC);
+    output.extend_from_slice(&index);
+    output.resize(start + length as usize, 0);
 }
 
 pub(crate) fn decode_record(path: &Path, offset: u64, record: Vec<u8>) -> Result<Entry, Error> {
@@ -164,7 +166,7 @@ mod tests {
     use bytes::Bytes;
     use skiff_core::Entry;
 
-    use super::{RECORD_HEADER_BYTES, decode_record, encode_record};
+    use super::{RECORD_HEADER_BYTES, decode_record, encode_record, record_len};
 
     #[test]
     fn decoded_command_shares_the_owned_record_allocation() {
@@ -173,7 +175,8 @@ mod tests {
             term: 2,
             command: Bytes::from_static(b"command"),
         };
-        let record = encode_record(&entry).unwrap();
+        let mut record = Vec::new();
+        encode_record(&entry, record_len(&entry).unwrap(), &mut record);
         let expected_pointer = record[RECORD_HEADER_BYTES..].as_ptr();
 
         let decoded = decode_record(Path::new("segment.wal"), 4096, record).unwrap();
