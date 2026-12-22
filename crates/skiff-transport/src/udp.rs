@@ -3,15 +3,25 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
+use bytes::BytesMut;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{Datagram, DatagramTransport, Error, ReceivedDatagram, validate_receive_limits};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{receive_batch, send_batch};
+
+const SOCKET_BATCH: usize = 32;
+const RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 /// A nonblocking datagram transport backed by [`UdpSocket`].
 pub struct UdpTransport {
     socket: UdpSocket,
     repair: Option<(SocketAddr, UdpSocket)>,
+    receive_buffer: BytesMut,
 }
 
 impl UdpTransport {
@@ -52,6 +62,7 @@ impl UdpTransport {
         Ok(Self {
             socket: socket.into(),
             repair: None,
+            receive_buffer: BytesMut::new(),
         })
     }
 
@@ -65,6 +76,7 @@ impl UdpTransport {
         Ok(Self {
             socket,
             repair: None,
+            receive_buffer: BytesMut::new(),
         })
     }
 
@@ -164,27 +176,28 @@ fn validate_multicast_config(
 impl DatagramTransport for UdpTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
         let mut sent = 0;
-        for datagram in datagrams {
-            let repair = self
-                .repair
-                .as_ref()
-                .filter(|(group, _)| *group == datagram.destination);
-            let socket = repair.map_or(&self.socket, |(_, socket)| socket);
-            loop {
-                match socket.send_to(datagram.bytes.as_ref(), datagram.destination) {
-                    Ok(length) if length == datagram.bytes.len() => {
-                        sent += 1;
+        while sent < datagrams.len() {
+            let remaining = &datagrams[sent..];
+            let batch = &remaining[..remaining.len().min(SOCKET_BATCH)];
+            let (socket, count) = if let Some((group, repair)) = &self.repair {
+                let uses_repair = batch[0].destination == *group;
+                let count = batch
+                    .iter()
+                    .take_while(|datagram| (datagram.destination == *group) == uses_repair)
+                    .count();
+                (if uses_repair { repair } else { &self.socket }, count)
+            } else {
+                (&self.socket, batch.len())
+            };
+            match send_to(socket, &batch[..count]) {
+                Ok(written) => {
+                    sent += written;
+                    if written < count {
                         break;
                     }
-                    Ok(_) => {
-                        return Err(Error::Io(io::Error::other("partial UDP datagram send")));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent > 0 => {
-                        return Ok(sent);
-                    }
-                    Err(error) => return Err(error.into()),
                 }
+                Err(Error::WouldBlock) if sent > 0 => break,
+                Err(error) => return Err(error),
             }
         }
         Ok(sent)
@@ -200,16 +213,17 @@ impl DatagramTransport for UdpTransport {
             .checked_add(1)
             .ok_or(Error::InvalidInput("maximum datagram size is too large"))?;
         let mut received = Vec::with_capacity(max_datagrams);
+        let buffer = &mut self.receive_buffer;
         if let Some((_, repair)) = &self.repair {
             let primary_limit = max_datagrams.div_ceil(2);
-            receive_from(&self.socket, &mut received, primary_limit, capacity)?;
+            receive_from(&self.socket, &mut received, primary_limit, capacity, buffer)?;
             let primary_full = received.len() == primary_limit;
-            receive_from(repair, &mut received, max_datagrams, capacity)?;
+            receive_from(repair, &mut received, max_datagrams, capacity, buffer)?;
             if primary_full {
-                receive_from(&self.socket, &mut received, max_datagrams, capacity)?;
+                receive_from(&self.socket, &mut received, max_datagrams, capacity, buffer)?;
             }
         } else {
-            receive_from(&self.socket, &mut received, max_datagrams, capacity)?;
+            receive_from(&self.socket, &mut received, max_datagrams, capacity, buffer)?;
         }
         if received.is_empty() {
             Err(Error::WouldBlock)
@@ -219,24 +233,70 @@ impl DatagramTransport for UdpTransport {
     }
 }
 
+fn send_to(socket: &UdpSocket, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+    #[cfg(target_os = "linux")]
+    if datagrams.len() > 1 {
+        return send_batch(socket, datagrams);
+    }
+    for (sent, datagram) in datagrams.iter().enumerate() {
+        loop {
+            match socket.send_to(datagram.bytes.as_ref(), datagram.destination) {
+                Ok(length) if length == datagram.bytes.len() => break,
+                Ok(_) => return Err(io::Error::other("partial UDP datagram send").into()),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent > 0 => {
+                    return Ok(sent);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(datagrams.len())
+}
+
+// Frames can outlive this call and share an allocation. Only the unused
+// tail stays writable; an idle poll does not consume a slot.
+fn prepare_buffer(buffer: &mut BytesMut, capacity: usize) {
+    if buffer.len() < capacity {
+        let slots = (RECEIVE_BUFFER_BYTES / capacity).clamp(1, SOCKET_BATCH);
+        buffer.clear();
+        buffer.resize(capacity * slots, 0);
+    }
+}
+
+fn received_frame(
+    buffer: &mut BytesMut,
+    capacity: usize,
+    length: usize,
+    source: SocketAddr,
+    truncated: bool,
+) -> ReceivedDatagram {
+    let max_datagram_bytes = capacity - 1;
+    let mut bytes = buffer.split_to(capacity).freeze();
+    bytes.truncate(length.min(max_datagram_bytes));
+    ReceivedDatagram {
+        source,
+        bytes: bytes.into(),
+        truncated: truncated || length > max_datagram_bytes,
+    }
+}
+
 fn receive_from(
     socket: &UdpSocket,
     received: &mut Vec<ReceivedDatagram>,
     limit: usize,
     capacity: usize,
+    buffer: &mut BytesMut,
 ) -> Result<(), Error> {
-    let max_datagram_bytes = capacity - 1;
+    #[cfg(target_os = "linux")]
+    if limit - received.len() > 1 {
+        return receive_batch(socket, received, limit, capacity, buffer);
+    }
     while received.len() < limit {
-        let mut bytes = vec![0; capacity];
-        match socket.recv_from(&mut bytes) {
+        prepare_buffer(buffer, capacity);
+        match socket.recv_from(&mut buffer[..capacity]) {
             Ok((length, source)) => {
-                let truncated = length > max_datagram_bytes;
-                bytes.truncate(length.min(max_datagram_bytes));
-                received.push(ReceivedDatagram {
-                    source,
-                    bytes: bytes.into(),
-                    truncated,
-                });
+                received.push(received_frame(buffer, capacity, length, source, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,

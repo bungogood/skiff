@@ -657,6 +657,26 @@ trial; the other reached 2.08M of 2.8M commits by the 4.7 s process deadline.
 These are in-process offered-load tests, with no external client or physical
 network.
 
+### UDP socket batching
+
+Linux uses `sendmmsg` and `recvmmsg` for batches of up to 32 datagrams per
+syscall, with the single-datagram path for singleton calls. Both Linux and
+macOS receive into shared buffer allocations; each frame retains its slice
+without another payload copy.
+
+In an arm64 Linux VM, a transport-only loopback test sent and received
+320,000 1,452-byte datagrams on one thread. With 32 datagrams per turn,
+three trials improved from **455–458k to 667–669k datagrams/s**. With one
+datagram per turn, throughput was **447–452k versus 450–457k datagrams/s**.
+
+Two Mac three-voter unicast bursts of 1,048,576 32-byte commands per build
+isolated the portable buffer change. With 2 MiB groups and early replication,
+the old path applied **1.31–1.41M commands/s** and the new path applied
+**1.51–1.54M/s** at **31–32 ms p50 / 50–53 ms p99** admission to apply.
+Neither dropped packets at 2 MiB. At 16 MiB, both paths still dropped
+packets and throughput varied across runs. These tests do not establish
+the effect of Linux syscall batching on durable Raft over a physical link.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,

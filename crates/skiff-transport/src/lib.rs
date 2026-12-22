@@ -3,9 +3,8 @@
 //! The crate exposes one message interface implemented by UDP, framed TCP, and
 //! the deterministic [`SimulatedNetwork`] used in tests.
 //!
-//! Portable receive copies once from the kernel into its receive allocation,
-//! which is transferred into a [`Frame`] without another payload copy. Frame
-//! clones used for simulation and fan-out share that allocation.
+//! UDP receives into batches of reusable buffer space. Each [`Frame`] owns
+//! its slice without another payload copy, and frame clones share that memory.
 
 pub mod protocol;
 mod simulated;

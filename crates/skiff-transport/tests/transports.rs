@@ -208,6 +208,66 @@ fn portable_udp_sends_and_receives_datagrams() {
 }
 
 #[test]
+fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
+    let mut sender = UdpTransport::bind(localhost(0)).unwrap();
+    let source = sender.socket().local_addr().unwrap();
+    let mut receivers = [
+        UdpTransport::bind(localhost(0)).unwrap(),
+        UdpTransport::bind(localhost(0)).unwrap(),
+    ];
+    let destinations = receivers
+        .each_ref()
+        .map(|r| r.socket().local_addr().unwrap());
+    let frames: Vec<_> = (0u8..80)
+        .map(|index| {
+            let length = if index % 3 == 0 { 9 } else { 4 };
+            Frame::from(vec![index; length])
+        })
+        .collect();
+    let datagrams: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| Datagram {
+            destination: destinations[index % 2],
+            bytes,
+        })
+        .collect();
+    assert_eq!(sender.try_send(&datagrams).unwrap(), datagrams.len());
+
+    for (receiver_index, receiver) in receivers.iter_mut().enumerate() {
+        let started = Instant::now();
+        let mut received = Vec::new();
+        let limit = [7, 35][receiver_index];
+        while received.len() < 40 {
+            match receiver.try_receive(limit, 8) {
+                Ok(batch) => {
+                    assert!(batch.len() <= limit);
+                    received.extend(batch);
+                }
+                Err(Error::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
+                    thread::yield_now();
+                }
+                result => panic!("unexpected receive result: {result:?}"),
+            }
+        }
+        for (datagram, expected) in received
+            .iter()
+            .zip(frames.iter().skip(receiver_index).step_by(2))
+        {
+            assert_eq!(datagram.source, source);
+            assert_eq!(datagram.truncated, expected.len() > 8);
+            assert_eq!(
+                datagram.bytes.as_ref(),
+                &expected.as_ref()[..expected.len().min(8)]
+            );
+        }
+        let Err(Error::WouldBlock) = receiver.try_receive(limit, 8) else {
+            panic!("expected the receive queue to be empty");
+        };
+    }
+}
+
+#[test]
 fn multicast_transport_rejects_nonportable_listeners_and_groups() {
     let group = SocketAddrV4::new(Ipv4Addr::new(239, 192, 0, 1), 9_400);
     let interface = Ipv4Addr::LOCALHOST;
