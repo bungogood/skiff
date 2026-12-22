@@ -416,6 +416,7 @@ replication_window = 32768
 wal_queue_entries = 4096
 wal_group_entries = 4096
 wal_group_delay_us = 0
+wal_prepare_ahead = false
 ```
 
 A bulk-throughput starting point for 32-byte commands can use:
@@ -441,6 +442,17 @@ starting a group, up to 10 ms. The optional socket buffer setting requests
 that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
+
+Set `wal_prepare_ahead = true` to test two-stage WAL writes. A preparation
+thread encodes incoming records as they enter the next group. A partial group
+can keep filling during the previous sync even after the group delay expires;
+if the disk becomes ready without another arrival, the preparer checks again
+after up to 250 microseconds. At most two reusable encoded buffers exist, and
+the same entry and byte credits cover both. The storage writer alone appends records,
+publishes checkpoints, and executes hard-state and suffix-replacement
+barriers. A group crossing a segment boundary uses the normal rotation
+path. An I/O failure stops publication before any subsequent group can
+produce a durable completion.
 
 Size the replication window from the desired encoded replication byte rate
 times the observed durable-ACK round trip. Size a WAL group from the desired
@@ -520,9 +532,24 @@ writer submissions happened before the leader's sync call for those entries
 ended. **9–11%** of entries per follower had their leader and follower sync
 calls overlap for the same indexes. The trace measures overlapping
 process-level calls on a shared filesystem, not device-level I/O
-concurrency. In either mode, a node can queue new entries on its runtime
-thread during sync, but its writer assembles and encodes the next WAL group
-only after that sync returns.
+concurrency. These traces used the serial WAL writer: the runtime could
+queue new entries during sync, but the writer assembled and encoded the
+next WAL group only after that sync returned.
+
+An A/B of incremental `wal_prepare_ahead` used the wide byte profile, 4 ms
+delay, sync-first replication, and two 524,288-entry bursts with 32-byte
+commands per setting. With preparation enabled, **91–97%** of sampled
+encodes happened during the previous group's sync call (one sample per 16
+entries). All nodes finished all four runs.
+
+| WAL path | Committed entries/s | Admission-to-apply p99 | Leader time inside checkpoint syncs |
+| --- | ---: | ---: | ---: |
+| Serial | 1.07–1.21M | 56–68 ms | 222–235 ms |
+| Prepare ahead | 888–945k | 75–78 ms | 468–520 ms |
+
+Preparation moved encoding off the serial path, but the prepared runs had
+more checkpoints and spent longer in those calls on the shared filesystem.
+The experiment remains opt-in pending measurements on separate disks.
 
 A local three-node UDP loopback sweep of the previous two-sync WAL with 65,536 queued 1,368-byte proposals
 and a fixed 8,192-write queue measured these medians over three runs per profile:

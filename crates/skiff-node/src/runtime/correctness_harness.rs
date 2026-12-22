@@ -883,6 +883,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
                 group_entries: 2_usize.try_into().unwrap(),
                 queue_bytes: 4096,
                 group_bytes: 4096,
+                prepare_ahead: true,
             },
             Duration::ZERO,
         )
@@ -988,6 +989,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
                     group_entries: GROUP_ENTRIES.try_into().unwrap(),
                     queue_bytes: 64 * 1024,
                     group_bytes: 64 * 1024,
+                    prepare_ahead: true,
                 },
                 Duration::ZERO,
             )
@@ -1058,12 +1060,11 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         } else {
             assert!(runtime.poll_storage(timeout).unwrap());
             assert_eq!(runtime.node.durable_index(), 1);
-            for through in (1 + GROUP_ENTRIES..QUEUE_ENTRIES)
-                .step_by(GROUP_ENTRIES)
-                .chain([QUEUE_ENTRIES])
-            {
+            while runtime.node.durable_index() < QUEUE_ENTRIES as u64 {
+                let before = runtime.node.durable_index();
                 assert!(runtime.poll_storage(timeout).unwrap());
-                assert_eq!(runtime.node.durable_index(), through as u64);
+                let advanced = runtime.node.durable_index() - before;
+                assert!((1..=GROUP_ENTRIES as u64).contains(&advanced));
             }
         }
     }

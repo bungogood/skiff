@@ -1,7 +1,10 @@
 pub(crate) mod format;
-pub use format::wal_record_bytes;
+mod prepared;
 mod segment;
 mod truncate;
+
+pub use format::wal_record_bytes;
+pub use prepared::PreparedLog;
 
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
@@ -172,6 +175,34 @@ impl SegmentedWal {
         result
     }
 
+    pub(crate) fn append_prepared(&mut self, batch: &PreparedLog) -> Result<(), Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let Some(first) = batch.entries().first() else {
+            return Ok(());
+        };
+        let expected = self.last_index + 1;
+        if first.index != expected {
+            return Err(Error::NonContiguous {
+                expected,
+                actual: first.index,
+            });
+        }
+        let written = batch.records.len() as u64;
+        if written > self.config.segment_bytes - self.active.write_offset {
+            // Rotation must checkpoint only the records in each segment.
+            return self.append_batch(batch.entries());
+        }
+        if let Err(error) = self.active.write_records(&batch.records) {
+            self.poisoned = true;
+            return Err(error.into());
+        }
+        self.batch_crc = crc32c_append(self.batch_crc, &batch.checksums);
+        self.record_append(written, batch.entries().len());
+        Ok(())
+    }
+
     fn checked_record_len(&self, entry: &Entry) -> Result<u32, Error> {
         let length = record_len(entry)?;
         if format::SEGMENT_HEADER_BYTES + u64::from(length) > self.config.segment_bytes {
@@ -253,20 +284,21 @@ impl SegmentedWal {
                 continue;
             }
 
-            self.active
-                .file
-                .seek(SeekFrom::Start(self.active.write_offset))?;
-            self.active.file.write_all(&self.write_buffer)?;
+            self.active.write_records(&self.write_buffer)?;
             let written = self.write_buffer.len() as u64;
-            self.active.write_offset += written;
-            self.last_index += accepted as u64;
-            self.stats.appended_entries += accepted as u64;
-            self.stats.appended_bytes += written;
+            self.record_append(written, accepted);
             position += accepted;
             bytes -= written;
-            self.maybe_prepare_next();
         }
         Ok(())
+    }
+
+    fn record_append(&mut self, bytes: u64, entries: usize) {
+        self.active.write_offset += bytes;
+        self.last_index += entries as u64;
+        self.stats.appended_entries += entries as u64;
+        self.stats.appended_bytes += bytes;
+        self.maybe_prepare_next();
     }
 
     /// Makes all entries through [`Self::last_index`] durable.

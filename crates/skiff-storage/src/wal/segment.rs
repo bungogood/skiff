@@ -22,6 +22,13 @@ pub(super) struct ActiveSegment {
     pub(super) generation: u64,
 }
 
+impl ActiveSegment {
+    pub(super) fn write_records(&mut self, records: &[u8]) -> std::io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.write_offset))?;
+        self.file.write_all(records)
+    }
+}
+
 pub(super) struct PreparedSegment {
     id: u64,
     file: File,

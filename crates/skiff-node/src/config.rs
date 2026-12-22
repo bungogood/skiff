@@ -100,6 +100,7 @@ pub(crate) struct Performance {
     pub(crate) wal_queue_bytes: NonZeroUsize,
     pub(crate) wal_group_bytes: NonZeroUsize,
     pub(crate) wal_group_delay_us: u64,
+    pub(crate) wal_prepare_ahead: bool,
     pub(crate) udp_socket_buffer_bytes: Option<NonZeroUsize>,
 }
 
@@ -115,6 +116,7 @@ impl Default for Performance {
             wal_queue_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
             wal_group_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
             wal_group_delay_us: 0,
+            wal_prepare_ahead: false,
             udp_socket_buffer_bytes: None,
         }
     }
@@ -437,11 +439,12 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 32768\nwal_queue_entries = 65536\nwal_group_entries = 32768\nwal_group_delay_us = 4000"
+            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 32768\nwal_queue_entries = 65536\nwal_group_entries = 32768\nwal_group_delay_us = 4000\nwal_prepare_ahead = true"
         ))
         .unwrap();
         config.validate().unwrap();
         assert!(config.performance.replicate_before_sync);
+        assert!(config.performance.wal_prepare_ahead);
         assert_eq!(config.performance.replication_window.get(), 32_768);
         assert_eq!(config.performance.wal_queue_entries.get(), 65_536);
         assert_eq!(config.performance.wal_group_entries.get(), 32_768);

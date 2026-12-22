@@ -1,7 +1,7 @@
 use std::fs;
 
 use skiff_core::{Entry, HardState, RecoveredState};
-use skiff_storage::{Config, Error, FileStorage, Storage};
+use skiff_storage::{Config, Error, FileStorage, PreparedLog, Storage};
 use tempfile::TempDir;
 
 fn entry(index: u64) -> Entry {
@@ -103,6 +103,50 @@ fn facade_discards_an_unsynced_log_suffix_on_reopen() {
 
     let storage = FileStorage::open(directory.path(), Config::default()).unwrap();
     assert_eq!(storage.recovered_state().log, vec![entry(1)]);
+}
+
+#[test]
+fn prepared_groups_recover_with_one_checkpoint_and_across_rotation() {
+    let directory = TempDir::new().unwrap();
+    let config = Config {
+        // Four of these 40-byte records fit in the first segment.
+        segment_bytes: 4096 + 4 * 40,
+        prepare_at_percent: 75,
+    };
+    let mut batch = PreparedLog::default();
+    {
+        let mut storage = FileStorage::open(directory.path(), config).unwrap();
+        for indexes in [1..2, 2..4] {
+            batch.clear();
+            for index in indexes {
+                batch.push(entry(index)).unwrap();
+            }
+            storage.append_prepared_log(&batch).unwrap();
+        }
+        assert!(storage.recovered_state().log.is_empty());
+        assert_eq!(storage.sync_log().unwrap(), 3);
+    }
+    {
+        let mut storage = FileStorage::open(directory.path(), config).unwrap();
+        assert_eq!(
+            storage.recovered_state().log,
+            (1..=3).map(entry).collect::<Vec<_>>()
+        );
+        batch.clear();
+        for index in 4..=6 {
+            batch.push(entry(index)).unwrap();
+        }
+        storage.append_prepared_log(&batch).unwrap();
+        assert_eq!(storage.sync_log().unwrap(), 6);
+        batch.clear();
+        batch.push(entry(7)).unwrap();
+        storage.append_prepared_log(&batch).unwrap();
+    }
+    let storage = FileStorage::open(directory.path(), config).unwrap();
+    assert_eq!(
+        storage.recovered_state().log,
+        (1..=6).map(entry).collect::<Vec<_>>()
+    );
 }
 
 #[test]
