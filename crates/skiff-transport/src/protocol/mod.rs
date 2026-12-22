@@ -11,6 +11,8 @@ use thiserror::Error;
 
 use crate::Frame;
 
+mod compressed;
+
 /// Maximum UDP payload for IPv6 with a 1,500-byte MTU and no extension headers.
 pub const MAX_DATAGRAM_BYTES: usize = 1452;
 /// Framing bytes for an append containing a command, including its CRC.
@@ -19,7 +21,7 @@ pub const APPEND_OVERHEAD_BYTES: usize = COMMON_BYTES + 4 * INDEX_BYTES;
 pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
 
 const MAGIC: &[u8; 4] = b"SKIF";
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 const TAG_BYTES: usize = 6;
 const INDEX_BYTES: usize = size_of::<u64>();
 const CRC_BYTES: usize = size_of::<u32>();
@@ -188,6 +190,7 @@ pub struct AppendBatch {
     last_index: u64,
     count: u16,
     variable_lengths: bool,
+    compress: bool,
     bytes: Vec<u8>,
 }
 
@@ -216,9 +219,17 @@ impl AppendBatch {
             last_index: entry.index,
             count: 1,
             variable_lengths: false,
+            compress: false,
             bytes: Vec::new(),
             first,
         })
+    }
+
+    /// Allows this batch to collect more records and try LZ4 before packetizing.
+    #[must_use]
+    pub fn with_compression(mut self) -> Self {
+        self.compress = true;
+        self
     }
 
     /// Appends a complete record if its metadata matches and it fits the MTU.
@@ -254,14 +265,30 @@ impl AppendBatch {
         let promote = variable && !self.variable_lengths;
         let previous_lengths = usize::from(promote) * usize::from(self.count) * LENGTH_BYTES;
         let record_prefix = usize::from(variable) * LENGTH_BYTES;
+        let mut limit = MAX_DATAGRAM_BYTES;
+        if self.compress {
+            limit = compressed::MAX_EXPANDED_BYTES;
+            if !variable && !first.command.is_empty() {
+                // For incompressible fixed-size entries, end on an ordinary
+                // packet boundary so the fallback does not create a tiny tail.
+                let max_entries = usize::from(MAX_BATCH_ENTRIES);
+                let fit =
+                    ((MAX_DATAGRAM_BYTES - overhead) / first.command.len()).clamp(1, max_entries);
+                let packets = compressed::EXPANSION.min(max_entries / fit);
+                if packets > 1 && usize::from(self.count) >= packets * fit {
+                    return false;
+                }
+            }
+        }
         if term != next_term
             || leader_commit != next_commit
             || *next_prev != self.last_index
             || *next_prev_term != first.term
             || entry.term != first.term
+            || entry.command.len() > MAX_COMMAND_BYTES
             || self.count == MAX_BATCH_ENTRIES
             || self.last_index.checked_add(1) != Some(entry.index)
-            || MAX_DATAGRAM_BYTES
+            || limit
                 .checked_sub(used + previous_lengths + record_prefix)
                 .is_none_or(|remaining| entry.command.len() > remaining)
         {
@@ -274,7 +301,7 @@ impl AppendBatch {
             (true, true) => DATA_BATCH_INHERITED_VARIABLE,
         };
         if self.count == 1 {
-            self.bytes = Vec::with_capacity(MAX_DATAGRAM_BYTES);
+            self.bytes = Vec::with_capacity(limit);
             encode_header(&mut self.bytes, kind, *term);
             self.bytes.put_u64(*prev_log_index);
             self.bytes.put_u64(*prev_log_term);
@@ -300,21 +327,33 @@ impl AppendBatch {
         true
     }
 
-    /// Returns the packet and the number of logical appends it carries.
+    /// Returns the MTU-sized packets and their logical append counts.
     ///
     /// # Panics
     ///
     /// Panics if the private builder state violates its validated packet layout.
-    #[must_use]
-    pub fn finish(mut self) -> (Frame, usize) {
-        if self.count == 1 {
-            return (encode(&self.first).expect("validated single append"), 1);
-        }
-        let count_offset = BATCH_OVERHEAD - CRC_BYTES - LENGTH_BYTES;
-        self.bytes[count_offset..count_offset + LENGTH_BYTES]
-            .copy_from_slice(&self.count.to_be_bytes());
-        (finish_frame(self.bytes), usize::from(self.count))
+    pub fn finish(mut self) -> impl Iterator<Item = (Frame, usize)> {
+        let (first, rest) = if self.count == 1 {
+            (
+                Some((encode(&self.first).expect("validated single append"), 1)),
+                Vec::new(),
+            )
+        } else if self.compress {
+            (None, compressed::pack(&self))
+        } else {
+            set_batch_count(&mut self.bytes, self.count);
+            (
+                Some((finish_frame(self.bytes), usize::from(self.count))),
+                Vec::new(),
+            )
+        };
+        first.into_iter().chain(rest)
     }
+}
+
+fn set_batch_count(bytes: &mut [u8], count: u16) {
+    let offset = BATCH_OVERHEAD - CRC_BYTES - LENGTH_BYTES;
+    bytes[offset..offset + LENGTH_BYTES].copy_from_slice(&count.to_be_bytes());
 }
 
 fn put_command(bytes: &mut Vec<u8>, command: &[u8], variable: bool) {
@@ -371,14 +410,19 @@ pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
         return Err(Error::Checksum);
     }
     let kind = bytes[TAG_BYTES - 1];
-    let (inherited, variable) = match kind {
+    let (inherited, variable) = match kind & !compressed::FLAG {
         DATA_BATCH_CURRENT_FIXED => (false, false),
         DATA_BATCH_CURRENT_VARIABLE => (false, true),
         DATA_BATCH_INHERITED_FIXED => (true, false),
         DATA_BATCH_INHERITED_VARIABLE => (true, true),
         _ => return decode_single(frame, kind, payload_end).map(|message| (message, Vec::new())),
     };
-    decode_batch(&frame, payload_end, inherited, variable)
+    if kind & compressed::FLAG == 0 {
+        decode_batch(&frame, payload_end, inherited, variable)
+    } else {
+        let expanded = compressed::unpack(&bytes[..payload_end], inherited)?;
+        decode_batch(&expanded, expanded.len(), inherited, variable)
+    }
 }
 
 fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, Error> {
@@ -461,7 +505,7 @@ fn decode_batch(
     inherited: bool,
     variable: bool,
 ) -> Result<(Message, Vec<Message>), Error> {
-    if frame.len() < BATCH_OVERHEAD + usize::from(inherited) * INDEX_BYTES {
+    if payload_end < BATCH_OVERHEAD - CRC_BYTES + usize::from(inherited) * INDEX_BYTES {
         return Err(Error::InvalidLength);
     }
     let mut payload = &frame.as_ref()[TAG_BYTES..payload_end];
@@ -495,7 +539,7 @@ fn decode_batch(
             }
             usize::from(payload.get_u16())
         };
-        if payload.len() < len {
+        if len > MAX_COMMAND_BYTES || payload.len() < len {
             return Err(Error::InvalidLength);
         }
         let start = payload_end - payload.len();

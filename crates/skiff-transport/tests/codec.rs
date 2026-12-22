@@ -186,7 +186,7 @@ fn largest_single_entry_command_fills_the_datagram() {
         leader_commit: 10,
         entry: Some(entry(12, 9, b"wide")),
     }));
-    assert_eq!(batch.finish(), (encoded.clone(), 1));
+    assert!(batch.finish().eq([(encoded.clone(), 1)]));
     assert_eq!(decode(encoded).unwrap(), message);
 }
 
@@ -212,7 +212,7 @@ fn packs_44_small_commands_with_one_term_and_implicit_lengths() {
         assert!(batch.try_push(message));
     }
     assert!(!batch.try_push(&messages[44]));
-    let (encoded, count) = batch.finish();
+    let (encoded, count) = batch.finish().next().unwrap();
     assert_eq!(count, 44);
     assert_eq!(encoded.len(), MAX_DATAGRAM_BYTES);
     let (first, rest) = decode_packet(encoded).unwrap();
@@ -240,7 +240,7 @@ fn switching_to_variable_lengths_keeps_every_command() {
     for message in &messages[1..] {
         assert!(batch.try_push(message));
     }
-    let (frame, count) = batch.finish();
+    let (frame, count) = batch.finish().next().unwrap();
     assert_eq!(count, 4);
     assert_eq!(frame.len(), 44 + 4 * 2 + 12);
     let malformed = edit(frame.clone(), |bytes| {
@@ -269,7 +269,7 @@ fn inherited_batches_preserve_the_full_term_and_split_at_term_changes() {
         let mut batch = AppendBatch::new(first.clone()).unwrap();
         assert!(batch.try_push(&second));
         assert!(!batch.try_push(&append(4, old_term, leader_term, b"d")));
-        let (encoded, count) = batch.finish();
+        let (encoded, count) = batch.finish().next().unwrap();
         assert_eq!(count, 2);
         let length_prefixes = if command.len() == 1 { 0 } else { 4 };
         assert_eq!(encoded.len(), 44 + 8 + length_prefixes + 1 + command.len());
@@ -291,7 +291,7 @@ fn compact_empty_commands_cannot_expand_an_unbounded_number_of_records() {
         assert!(batch.try_push(&append(index)));
     }
     assert!(!batch.try_push(&append(257)));
-    let (frame, count) = batch.finish();
+    let (frame, count) = batch.finish().next().unwrap();
     assert_eq!(count, 256);
     assert_eq!(frame.len(), 44);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
@@ -314,7 +314,7 @@ fn malformed_tail_rejects_the_whole_batch() {
     let mut batch = AppendBatch::new(append(1)).unwrap();
     assert!(!batch.try_push(&append(3)));
     assert!(batch.try_push(&append(2)));
-    let (packet, _) = batch.finish();
+    let (packet, _) = batch.finish().next().unwrap();
     let truncated_record = edit(packet.clone(), |bytes| {
         bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
         rewrite_checksum(bytes);
@@ -325,6 +325,144 @@ fn malformed_tail_rejects_the_whole_batch() {
         rewrite_checksum(bytes);
     });
     assert_eq!(decode_packet(overflow_index), Err(Error::InvalidEntries));
+}
+
+fn compression_commands(random_bytes: usize, count: u64) -> Vec<Message> {
+    let mut state = 0x16f6_6e8du32;
+    (1..=count)
+        .map(|index: u64| {
+            let mut command = [0x5a; 32];
+            command[..8].copy_from_slice(&index.to_be_bytes());
+            for byte in &mut command[32 - random_bytes..] {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *byte = state.to_le_bytes()[0];
+            }
+            Message::AppendEntries {
+                term: 9,
+                prev_log_index: index - 1,
+                prev_log_term: if index == 1 { 0 } else { 9 },
+                leader_commit: 0,
+                entry: Some(entry(index, 9, &command)),
+            }
+        })
+        .collect()
+}
+
+fn compression_packets(messages: &[Message]) -> Vec<(Frame, usize)> {
+    let mut batch = AppendBatch::new(messages[0].clone())
+        .unwrap()
+        .with_compression();
+    for message in &messages[1..] {
+        assert!(batch.try_push(message));
+    }
+    batch.finish().collect()
+}
+
+fn assert_packets_round_trip(packets: &[(Frame, usize)], messages: &[Message]) {
+    let mut sent = 0;
+    for (frame, count) in packets {
+        assert!(frame.len() <= MAX_DATAGRAM_BYTES);
+        let (first, rest) = decode_packet(frame.clone()).unwrap();
+        assert!(
+            std::iter::once(first)
+                .chain(rest)
+                .eq(messages[sent..sent + count].iter().cloned())
+        );
+        sent += count;
+    }
+    assert_eq!(sent, messages.len());
+}
+
+#[test]
+fn compression_packs_multiple_mtus_and_splits_at_command_boundaries() {
+    let repetitive = compression_commands(0, 220);
+    let packets = compression_packets(&repetitive);
+    assert_eq!(packets.len(), 1);
+    assert_packets_round_trip(&packets, &repetitive);
+
+    let mixed = compression_commands(16, 220);
+    let packets = compression_packets(&mixed);
+    assert!(packets.len() < 5);
+    assert_packets_round_trip(&packets, &mixed);
+}
+
+#[test]
+fn incompressible_commands_fall_back_to_ordinary_mtu_frames() {
+    let commands = compression_commands(32, 220);
+    let packets = compression_packets(&commands);
+    assert!(
+        packets
+            .iter()
+            .map(|(frame, count)| (frame.len(), *count))
+            .eq([(1452, 44); 5])
+    );
+    assert_packets_round_trip(&packets, &commands);
+}
+
+#[test]
+fn compression_fallback_preserves_mixed_inherited_records_and_predecessors() {
+    let term = 1 << 40;
+    let mut random = 0x1859_aca1u32;
+    let commands = [
+        64,
+        MAX_COMMAND_BYTES,
+        0,
+        MAX_COMMAND_BYTES,
+        23,
+        MAX_COMMAND_BYTES,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(offset, len)| {
+        let command = (0..len)
+            .map(|_| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                random.to_le_bytes()[0]
+            })
+            .collect::<Vec<_>>();
+        Message::AppendEntries {
+            term: term + 1,
+            prev_log_index: offset as u64,
+            prev_log_term: if offset == 0 { 0 } else { term },
+            leader_commit: 0,
+            entry: Some(entry(offset as u64 + 1, term, &command)),
+        }
+    })
+    .collect::<Vec<_>>();
+    let packets = compression_packets(&commands);
+    assert!(packets.len() >= 3);
+    assert_packets_round_trip(&packets, &commands);
+}
+
+#[test]
+fn compressed_expansion_is_bounded_and_checked() {
+    let frame = compression_packets(&compression_commands(0, 176))
+        .remove(0)
+        .0;
+    let oversized = edit(frame.clone(), |bytes| {
+        bytes[40..42].copy_from_slice(&u16::MAX.to_be_bytes());
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode_packet(oversized), Err(Error::InvalidLength));
+    let oversized_command = edit(frame.clone(), |bytes| {
+        bytes.truncate(40);
+        bytes[38..40].copy_from_slice(&2u16.to_be_bytes());
+        let commands = vec![0; 2 * (MAX_COMMAND_BYTES + 1)];
+        bytes.extend_from_slice(&u16::try_from(commands.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&lz4_flex::block::compress(&commands));
+        bytes.extend_from_slice(&[0; CHECKSUM_BYTES]);
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode_packet(oversized_command), Err(Error::InvalidLength));
+    let truncated = edit(frame, |bytes| {
+        bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
+        rewrite_checksum(bytes);
+    });
+    assert!(decode_packet(truncated).is_err());
 }
 
 #[test]

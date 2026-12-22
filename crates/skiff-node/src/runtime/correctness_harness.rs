@@ -300,6 +300,7 @@ fn runtime_config() -> RuntimeConfig {
         heartbeat_interval: Duration::from_millis(25),
         transport_profile: TransportProfile::UdpUnicast,
         replicate_before_sync: false,
+        append_compression: false,
     }
 }
 
@@ -609,7 +610,7 @@ fn replaying_durable_entries_returns_one_cumulative_ack_per_receive_turn() {
     let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
     assert!(batch.try_push(&append(2)));
     assert!(batch.try_push(&append(3)));
-    let (frame, _) = batch.finish();
+    let (frame, _) = batch.finish().next().unwrap();
     let replay = [Datagram {
         destination: harness.addresses[&2],
         bytes: &frame,
@@ -904,7 +905,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
         entry: (index != 0).then(|| Entry {
             index,
             term: 1,
-            command: Bytes::from_static(b"command"),
+            command: Bytes::from_static(&[0x5a; 96]),
         }),
     };
     runtime
@@ -918,19 +919,18 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
         network.drop_datagram(packet.id).unwrap();
     }
 
-    let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
+    let mut batch = protocol::AppendBatch::new(append(1))
+        .unwrap()
+        .with_compression();
     assert!(batch.try_push(&append(2)));
     assert!(batch.try_push(&append(3)));
-    let (frame, _) = batch.finish();
-    assert_eq!(
-        leader
-            .try_send(&[Datagram {
-                destination: follower,
-                bytes: &frame
-            }])
-            .unwrap(),
-        1
-    );
+    let (frame, _) = batch.finish().next().unwrap();
+    assert!(frame.len() < 96);
+    let datagram = Datagram {
+        destination: follower,
+        bytes: &frame,
+    };
+    assert_eq!(leader.try_send(&[datagram]).unwrap(), 1);
     for packet in network.pending() {
         network.deliver(packet.id).unwrap();
     }

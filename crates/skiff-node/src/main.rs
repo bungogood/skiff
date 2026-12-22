@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{NodeConfig, Transport};
+use config::{AppendCompression, NodeConfig, Transport};
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, Storage};
@@ -63,6 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             heartbeat_interval: config.heartbeat_interval(),
             transport_profile: profile,
             replicate_before_sync: config.performance.replicate_before_sync,
+            append_compression: config.performance.append_compression == AppendCompression::Lz4,
         },
         telemetry.clone(),
     )?;

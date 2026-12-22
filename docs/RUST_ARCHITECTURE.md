@@ -85,7 +85,7 @@ successful reply for the replacement until storage confirms that entry.
 `DatagramTransport` is the runtime's message-oriented interface. UDP,
 length-prefixed TCP, and the simulator deliver the same complete frames.
 
-The v7 codec uses a 14-byte common prefix (magic, version, kind, and leader term), the
+The v8 codec uses a 14-byte common prefix (magic, version, kind, and leader term), the
 fields specific to the message kind, then a 4-byte CRC32C. The kind also
 distinguishes heartbeats from entries with empty commands, and carries vote and
 append response outcomes. An entry's index is its checked predecessor index
@@ -93,7 +93,7 @@ plus one; its term must still be sent because it can differ from the leader's
 term. UDP supplies the frame size, and TCP supplies a two-byte outer length;
 in a single-entry frame the command extends from the append fields to the CRC.
 
-| UDP payload | Wire v7 |
+| UDP payload | Wire v8, uncompressed |
 | --- | ---: |
 | Vote response | 18 B |
 | Receipt | 26 B |
@@ -118,6 +118,16 @@ The runtime packs consecutive live and repair appends with the same route
 until a term change, metadata change, or the MTU closes the frame. It adds no
 batching timer. A receiver validates the whole frame before feeding its
 entries through the usual Raft and persistence path.
+
+`[performance] append_compression = "lz4"` enables block compression for
+outbound append batches. The sender can gather up to six MTUs of logical
+data (at most 256 entries), pick prefixes that fit in a single compressed
+frame, and fall back to ordinary MTU-sized frames when compression saves
+less than 32 bytes. The batch header remains readable and carries a
+two-byte expanded payload size for compressed frames. The receiver checks
+the frame CRC before decoding and bounds each expanded block and record.
+Compression adds no batching timer and does not change the WAL format.
+All v8 nodes can receive compressed frames, whether or not they send them.
 
 [MoldUDP64]: https://www.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/moldudp64.pdf
 
@@ -417,6 +427,7 @@ earlier. Entry ceilings bound work even for empty records. Defaults:
 ```toml
 [performance]
 replicate_before_sync = false
+append_compression = "off"
 replication_window_bytes = 16384
 uncommitted_bytes = 262144
 wal_queue_bytes = 262144
@@ -737,6 +748,20 @@ replication. With v7, median leader sends through final apply fell from
 frame bytes (~23%), including control and retries. The median durable rate
 stayed around **1.14M entries/s**; the non-durable memory-writer control
 rose from **1.13M to 1.28M entries/s**.
+
+A v8 compression check used the same 524,288-command, three-voter Mac
+loopback burst. Each row compares one plain run with one LZ4 run; frame counts
+and encoded bytes include leader control traffic and retries.
+
+| 32-byte payload / storage | Leader frames, plain → LZ4 | Encoded MB, plain → LZ4 | Throughput, plain → LZ4 |
+| --- | ---: | ---: | ---: |
+| Sequence, 8 repeated bytes, 16 pseudorandom bytes / durable | 25,862 → 20,805 | 37.4 → 28.4 | 1.13M → 1.09M entries/s |
+| Same payload / memory writer | 26,029 → 22,803 | 37.3 → 30.8 | 1.25M → 1.13M entries/s |
+| Sequence and 24 repeated bytes / memory writer | 26,535 → 5,819 | 38.1 → 6.5 | 1.24M → 1.31M entries/s |
+
+Pseudorandom commands fell back to ordinary frames and did not benefit from
+wire compression. These short runs measure the tradeoff between codec work
+and traffic; they did not saturate a physical link or measure the RK1 CPU.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

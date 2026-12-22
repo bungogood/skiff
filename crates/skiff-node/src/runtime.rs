@@ -39,6 +39,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) heartbeat_interval: Duration,
     pub(crate) transport_profile: TransportProfile,
     pub(crate) replicate_before_sync: bool,
+    pub(crate) append_compression: bool,
 }
 
 impl TransportProfile {
@@ -176,6 +177,7 @@ pub(crate) struct Runtime<
     inbound_appends: Option<(NodeId, std::vec::IntoIter<Message>)>,
     submitted_log: Option<Event>,
     replicate_before_sync: bool,
+    append_compression: bool,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -264,6 +266,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             inbound_appends: None,
             submitted_log: None,
             replicate_before_sync: config.replicate_before_sync,
+            append_compression: config.append_compression,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -594,7 +597,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         continue;
                     }
                     self.finish_append_packet(pending.take())?;
-                    pending = Some((route, start_append_packet(message)?));
+                    pending = Some((
+                        route,
+                        start_append_packet(message, self.append_compression)?,
+                    ));
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -717,7 +723,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take())?;
         *pending = Some((
             AppendRoute::Peers(std::mem::take(recipients)),
-            start_append_packet(message)?,
+            start_append_packet(message, self.append_compression)?,
         ));
         Ok(())
     }
@@ -729,13 +735,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Some((route, batch)) = pending else {
             return Ok(());
         };
-        let (frame, entries) = batch.finish();
-        match route {
-            AppendRoute::Peers(peers) => self.route_unicast(&peers, frame, false, entries),
-            AppendRoute::Group(group) => {
-                self.enqueue_outbound(group, frame, false, entries * self.peers.len())
+        for (frame, entries) in batch.finish() {
+            match &route {
+                AppendRoute::Peers(peers) => self.route_unicast(peers, frame, false, entries)?,
+                AppendRoute::Group(group) => {
+                    self.enqueue_outbound(*group, frame, false, entries * self.peers.len())?;
+                }
             }
         }
+        Ok(())
     }
 
     fn route_unicast(
@@ -915,9 +923,14 @@ fn encode(message: &Message) -> Result<Frame, RuntimeError> {
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
-fn start_append_packet(message: Message) -> Result<AppendBatch, RuntimeError> {
-    AppendBatch::new(message)
-        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
+fn start_append_packet(message: Message, compress: bool) -> Result<AppendBatch, RuntimeError> {
+    let batch = AppendBatch::new(message)
+        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))?;
+    Ok(if compress {
+        batch.with_compression()
+    } else {
+        batch
+    })
 }
 
 #[cfg(test)]
@@ -993,6 +1006,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
+                append_compression: false,
             },
             Telemetry::default(),
         )
@@ -1018,6 +1032,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
+                append_compression: false,
             },
             Telemetry::default(),
         )
@@ -1172,6 +1187,7 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: profile,
                 replicate_before_sync: false,
+                append_compression: false,
             },
             Telemetry::default(),
         )
@@ -1262,6 +1278,32 @@ mod tests {
                 count - 1
             );
         }
+    }
+
+    #[test]
+    fn multicast_compression_packs_more_than_one_mtu_of_appends() {
+        let group = "239.192.0.1:9100".parse().unwrap();
+        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+        runtime.append_compression = true;
+        runtime
+            .execute_effects(
+                (1..=220)
+                    .map(|index| Effect::MulticastAppend(append(index)))
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!(runtime.outbound.len(), 1);
+        let frame = runtime.outbound.front().unwrap();
+        assert_eq!(frame.destination, group);
+        assert_eq!(frame.logical_deliveries, 660);
+        assert!(frame.frame.len() < MAX_DATAGRAM_BYTES);
+        assert_eq!(
+            protocol::decode_packet(frame.frame.clone())
+                .unwrap()
+                .1
+                .len(),
+            219
+        );
     }
 
     #[test]
