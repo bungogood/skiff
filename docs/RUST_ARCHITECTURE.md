@@ -906,6 +906,34 @@ memory-backed followers finished each run. The memory control removes
 WAL encoding, writes, and syncs, so the comparison measures the cost of
 the file-backed path in this VM, not the physical disk limit.
 
+### Durable bursts with Docker LGTM
+
+Three ARM64 Linux voters on the same Docker Desktop VM processed bursts
+of 2,621,440 queued 32-byte commands with file WALs. All runs below used a
+20 ms heartbeat, 4 ms WAL group delay, and early replication; WAL group
+and replication window sizes were swept together. Commit timing runs from
+the last zero leader-tail sample to the first sample showing full commit,
+with 100 ms production OTLP exports to Docker LGTM. This measures queued
+burst goodput, not scheduled or socket-to-ACK latency.
+
+| Transport / WAL cap / pacing target | Trials | Leader commit (M commands/s) | Last voter commit (s) | Leader encoded egress (MB) |
+| --- | ---: | ---: | ---: | ---: |
+| Multicast / 2 MiB / 700 Mbps | 2 | 1.25–1.53 | 2.57–2.77 | 142–152 |
+| Multicast / 2 MiB / 750 Mbps | 2 | 1.38–1.54 | 2.14–3.13 | 133–182 |
+| Multicast / 4 MiB / 700 Mbps | 3 | 0.64–1.38 | 1.96–4.71 | 118–272 |
+| Unicast / 2 MiB / 1,500 Mbps aggregate | 2 | 1.01–1.38 | 2.00–2.61 | 221–270 |
+| TCP / 2 MiB | 2 | 1.19–1.38 | 1.93–2.28 | 180–182 |
+
+The fastest repeated multicast setting for leader commit was 2 MiB at
+750 Mbps (44–49 MB/s of committed payload). TCP had the tightest
+all-voter finish across its two trials. In the 750 Mbps multicast runs,
+when the leader first showed full commit, the slow follower lacked
+626k–1.71M accepted entries, had at most 13k accepted but not durable,
+and had applied its durable prefix. Neither follower recorded more than
+88 UDP receive-buffer drops in either run. A small number of drops can
+coexist with a large replication backlog and substantial replay traffic;
+the traces do not attribute every missing range to a kernel drop.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,
