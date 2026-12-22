@@ -224,7 +224,8 @@ impl Node {
                 Vec::new()
             }
             (None, Event::Campaign | Event::ElectionTimeout) => self.start_campaign(),
-            (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(),
+            (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(true),
+            (None, Event::HeartbeatKeepalive) => self.heartbeat_timeout(false),
             (None, Event::ReportAppendProgress) => self.report_append_progress(),
             (None, Event::FlushRepairs) => self.flush_append_repairs(),
             (None, Event::Received { from, message }) => self.receive(from, message),

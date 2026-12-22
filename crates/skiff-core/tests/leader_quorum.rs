@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError,
-    RecoveredState, Role,
+    RecoveredState, Role, Timer,
 };
 
 fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
@@ -722,6 +722,27 @@ fn a_receipt_only_skips_a_prefix_for_one_retry() {
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 
+    let keepalive = Message::AppendEntries {
+        term: 1,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 0,
+        entry: None,
+    };
+    assert_eq!(
+        node.step(Event::HeartbeatKeepalive),
+        [
+            Effect::SendKeepalive {
+                recipient: 2,
+                message: keepalive.clone(),
+            },
+            Effect::SendKeepalive {
+                recipient: 3,
+                message: keepalive,
+            },
+            Effect::ResetTimer(Timer::Heartbeat),
+        ]
+    );
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(
         appends(&retry)

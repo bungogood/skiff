@@ -29,6 +29,7 @@ const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACED_OUTBOUND_DATAGRAMS: usize = 32_768;
 const PACED_SEND_BATCH: usize = 32;
 const PACED_FRAME_OVERHEAD: usize = 70;
+const MAX_DEFERRED_RETRIES: u8 = 3;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,12 +162,34 @@ struct Outbound {
 enum OutboundKind {
     Append,
     Heartbeat,
+    Keepalive,
     Control,
 }
 
 struct UdpPacing {
     megabits_per_second: std::num::NonZeroU32,
     next_send: Instant,
+    deferred_retries: u8,
+}
+
+impl UdpPacing {
+    fn send_time(&self, bytes: usize, datagrams: usize) -> Duration {
+        let wire_bytes = bytes + datagrams * PACED_FRAME_OVERHEAD;
+        let ns = (wire_bytes as u64 * 8_000).div_ceil(u64::from(self.megabits_per_second.get()));
+        Duration::from_nanos(ns)
+    }
+
+    fn heartbeat(&mut self, backlog: bool) -> Event {
+        if backlog && self.deferred_retries < MAX_DEFERRED_RETRIES {
+            self.deferred_retries += 1;
+            Event::HeartbeatKeepalive
+        } else {
+            // A lagging peer must get a retry opportunity even if another
+            // peer keeps the send queue continuously busy.
+            self.deferred_retries = 0;
+            Event::HeartbeatTimeout
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -312,6 +335,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.udp_pacing = Some(UdpPacing {
             megabits_per_second,
             next_send: Instant::now(),
+            deferred_retries: 0,
         });
         self
     }
@@ -374,12 +398,24 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
 
             self.flush_outbound()?;
-            let receive_batch_full = self.receive()?;
+            let receive_needs_poll = self.receive()?;
             let now = Instant::now();
             let mut proposal_batch_full = false;
             if self.node.role() == Role::Leader {
                 if now >= self.heartbeat_deadline {
-                    self.deliver(Event::HeartbeatTimeout)?;
+                    let backlog = self.udp_pacing.as_ref().is_some_and(|pacing| {
+                        self.outbound.len() > self.urgent_outbound
+                            && pacing.send_time(self.outbound_bytes, self.outbound.len())
+                                >= self.heartbeat_interval / 4
+                    });
+                    let heartbeat = self
+                        .udp_pacing
+                        .as_mut()
+                        .map_or(Event::HeartbeatTimeout, |pacing| pacing.heartbeat(backlog));
+                    if backlog && heartbeat == Event::HeartbeatTimeout {
+                        self.deliver(Event::HeartbeatKeepalive)?;
+                    }
+                    self.deliver(heartbeat)?;
                 }
                 let available = proposals.len();
                 for _ in 0..available.min(PROPOSAL_BATCH) {
@@ -397,7 +433,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             } else if now >= self.election_deadline && self.storage.ready() {
                 self.deliver(Event::ElectionTimeout)?;
             }
-            if (receive_batch_full || (proposal_batch_full && !proposals.is_empty()))
+            if (receive_needs_poll || (proposal_batch_full && !proposals.is_empty()))
                 && self.storage.ready()
             {
                 continue;
@@ -424,7 +460,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn receive(&mut self) -> Result<bool, RuntimeError> {
-        if self.storage.ready() && self.inbound.is_empty() && self.inbound_appends.is_none() {
+        let saved_work = !self.inbound.is_empty() || self.inbound_appends.is_some();
+        if self.storage.ready() && !saved_work {
             self.inbound = match self
                 .transport
                 .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
@@ -508,7 +545,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         self.flush_append_reply(&mut reply)?;
         self.flush_outbound()?;
-        Ok(full || processed == RECEIVE_WORK)
+        // A turn that drained a saved tail did not check the socket. Poll
+        // again before waiting on storage, which UDP arrivals cannot wake.
+        let drained_saved_work =
+            saved_work && self.inbound.is_empty() && self.inbound_appends.is_none();
+        Ok(full || processed == RECEIVE_WORK || drained_saved_work)
     }
 
     fn receive_message(
@@ -633,6 +674,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     )?;
                     continue;
                 }
+                Effect::SendKeepalive { recipient, message } => {
+                    self.queue_control(recipient, &message, OutboundKind::Keepalive)?;
+                    continue;
+                }
                 Effect::MulticastAppend(_) | Effect::MulticastRepair(_) => {
                     if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
@@ -740,9 +785,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn flush_append_reply(&mut self, reply: &mut Option<AppendReply>) -> Result<(), RuntimeError> {
         if let Some((recipient, message)) = reply.take() {
-            self.route_unicast(&[recipient], encode(&message)?, OutboundKind::Control, 1)?;
+            self.queue_control(recipient, &message, OutboundKind::Control)?;
         }
         Ok(())
+    }
+
+    fn queue_control(
+        &mut self,
+        recipient: NodeId,
+        message: &Message,
+        kind: OutboundKind,
+    ) -> Result<(), RuntimeError> {
+        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind, 1)
     }
 
     fn queue_unicast(
@@ -754,7 +808,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         pending: &mut Option<(AppendRoute, AppendBatch)>,
     ) -> Result<(), RuntimeError> {
         let Message::AppendEntries { entry, .. } = &message else {
-            return self.route_unicast(&[recipient], encode(&message)?, OutboundKind::Control, 1);
+            return self.queue_control(recipient, &message, OutboundKind::Control);
         };
         recipients.push(recipient);
         while let Some(Effect::Send { message: next, .. }) = effects.front() {
@@ -887,10 +941,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.urgent_outbound -= sent;
             } else if let Some(pacing) = &mut self.udp_pacing {
                 // Approximate tagged Ethernet time, including IPv4 and UDP headers.
-                let wire_bytes = sent_bytes + sent * PACED_FRAME_OVERHEAD;
-                let ns = (wire_bytes as u64 * 8_000)
-                    .div_ceil(u64::from(pacing.megabits_per_second.get()));
-                pacing.next_send = now + Duration::from_nanos(ns);
+                pacing.next_send = now + pacing.send_time(sent_bytes, sent);
             }
             self.outbound_bytes = self
                 .outbound_bytes
@@ -917,8 +968,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         kind: OutboundKind,
         logical_deliveries: usize,
     ) -> Result<(), RuntimeError> {
-        let heartbeat = kind == OutboundKind::Heartbeat;
-        let urgent = self.udp_pacing.is_some() && kind == OutboundKind::Control;
+        let heartbeat = kind == OutboundKind::Heartbeat || kind == OutboundKind::Keepalive;
+        let urgent = self.udp_pacing.is_some()
+            && (kind == OutboundKind::Control || kind == OutboundKind::Keepalive);
         let (max_datagrams, max_bytes) = if self.udp_pacing.is_some() {
             // Leave one batch of capacity for priority control messages.
             let reserve = if urgent { 0 } else { PACED_SEND_BATCH };
@@ -929,12 +981,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         } else {
             (MAX_OUTBOUND_DATAGRAMS, MAX_OUTBOUND_BYTES)
         };
+        let lane = if urgent {
+            0..self.urgent_outbound
+        } else {
+            self.urgent_outbound..self.outbound.len()
+        };
         if heartbeat
-            && let Some(existing) = self
-                .outbound
-                .iter_mut()
-                .rev()
-                .find(|outbound| outbound.destination == destination)
+            && let Some(existing) = self.outbound.range_mut(lane).rev().find(|outbound| {
+                outbound.destination == destination && (!urgent || outbound.heartbeat)
+            })
             && existing.heartbeat
         {
             let next_bytes = self
@@ -1067,8 +1122,8 @@ mod tests {
     };
 
     use super::{
-        MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, OutboundKind, PACED_SEND_BATCH, Runtime,
-        RuntimeConfig, TransportProfile,
+        MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, OutboundKind,
+        PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
     };
     use crate::telemetry::Telemetry;
 
@@ -1296,6 +1351,55 @@ mod tests {
         runtime.flush_outbound().unwrap();
         assert_eq!(network.pending().len(), PACED_SEND_BATCH + 2);
         assert_eq!(runtime.outbound_bytes, 0);
+    }
+
+    #[test]
+    fn paced_backlog_only_defers_retries_for_a_bounded_time() {
+        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let pacing = runtime.udp_pacing.as_mut().unwrap();
+        for _ in 0..MAX_DEFERRED_RETRIES {
+            assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
+        }
+        assert_eq!(pacing.heartbeat(true), Event::HeartbeatTimeout);
+        assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
+        assert_eq!(pacing.heartbeat(false), Event::HeartbeatTimeout);
+        assert_eq!(pacing.deferred_retries, 0);
+    }
+
+    #[test]
+    fn paced_keepalives_coalesce_without_displacing_other_control() {
+        let destination = "127.0.0.1:9102".parse().unwrap();
+        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        for (value, kind) in [
+            (1, OutboundKind::Keepalive),
+            (2, OutboundKind::Control),
+            (3, OutboundKind::Keepalive),
+            (4, OutboundKind::Append),
+        ] {
+            runtime
+                .enqueue_packet(destination, vec![value].into(), kind, 1)
+                .unwrap();
+        }
+        assert_eq!(runtime.urgent_outbound, 2);
+        assert!(
+            runtime
+                .outbound
+                .iter()
+                .map(|packet| packet.frame.as_ref()[0])
+                .eq([3, 2, 4])
+        );
+    }
+
+    #[test]
+    fn draining_saved_receive_work_requests_one_more_socket_poll() {
+        let mut runtime = runtime(WouldBlockTransport);
+        runtime.inbound.push_back(ReceivedDatagram {
+            source: "127.0.0.1:9102".parse().unwrap(),
+            bytes: vec![0].into(),
+            truncated: true,
+        });
+        assert!(runtime.receive().unwrap());
+        assert!(!runtime.receive().unwrap());
     }
 
     #[test]

@@ -481,6 +481,22 @@ fn lost_append_is_retransmitted_on_heartbeat() {
     harness.drop(&other);
     assert!(harness.pending().is_empty());
 
+    harness
+        .nodes
+        .get_mut(&1)
+        .unwrap()
+        .deliver(Event::HeartbeatKeepalive)
+        .unwrap();
+    assert_eq!(harness.pending().len(), 2);
+    assert!(
+        harness
+            .pending()
+            .iter()
+            .all(|frame| appended_entry(&frame.message).is_none())
+    );
+    harness.drain().unwrap();
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
+
     harness.heartbeat(1).unwrap();
     let retry = harness.frame(1, 2, |message| {
         appended_entry(message).is_some_and(|entry| entry.index == 1)

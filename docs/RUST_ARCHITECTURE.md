@@ -702,6 +702,14 @@ The slower targets allowed retries to build up behind unsent appends.
 The unpaced 2 MiB profile remained fastest on this host at **1.46–1.47M/s**.
 The pacing rates are loopback settings; they are not measured link rates.
 
+When a paced queue holds at least a quarter of a heartbeat interval's
+worth of wire time, the leader now sends priority empty appends instead
+of starting another full-window retry on that tick. Keepalives are
+coalesced by peer, and gap requests can still trigger targeted repair.
+After at most three deferrals, the next tick runs the existing retry even
+if the queue is still busy. This is a bounded queue heuristic; it does
+not track when each log range actually reached the UDP socket.
+
 The multicast comparison used three voters on an arm64 Linux Docker
 bridge, separate file-backed WAL directories in the same VM, and the
 same 1,048,576-command burst with early replication. Live and repair
@@ -754,6 +762,26 @@ With a 60 ms leader delay, lowering the follower delay from 60 to 4 ms
 increased the checkpoints per follower from 15–17 to 91–124 with no
 consistent p99 improvement. This varied the timer for all partial groups;
 it did not test a checkpoint triggered specifically by a replication gap.
+
+In a follow-up A/B on the same bridge, the new build combined bounded
+retry deferral with an extra socket poll after draining a saved receive
+batch. The workload and pacing targets were unchanged within each row.
+
+| WAL cap / pacing | Leader apply rate, old → new | Admission-to-apply p99, old → new | Leader encoded MB, old → new |
+| --- | ---: | ---: | ---: |
+| 2 MiB / 500 Mbps | 1.12–1.20 → 1.36–1.48M/s | 145–191 → 60–66 ms | 38–58 → 37 |
+| 8 MiB / 500 Mbps | 0.30 → 0.56M/s | 2.48 → 0.99 s | 133 → 64 |
+| 16 MiB / 600 Mbps | 0.34–0.42 → 0.73–0.77M/s | 1.99–2.38 → 0.78–0.89 s | 103–130 → 58–77 |
+
+There were two trials per build at 2 and 16 MiB and one at 8 MiB. All
+leaders applied the whole burst. One old 2 MiB follower was still behind
+at the deadline; all new followers completed. The 16 MiB sender's queue
+drops fell from 17.3–17.4k to zero; combined follower buffer drops fell
+from 6.7–7.5k to 2.1–2.6k. A separate 8 MiB trial of smaller pacing
+quanta, with retry deferral but before the receive repoll fix, reached
+0.34–0.36M/s at 8 frames, 0.46–0.54M/s at 16 frames, and 0.53–0.57M/s
+at 32 frames (two trials each). Smaller quanta were not a throughput
+win on this VM.
 
 ### Batching the runtime-to-writer handoff
 

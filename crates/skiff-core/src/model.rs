@@ -92,6 +92,8 @@ pub enum Event {
     Campaign,
     ElectionTimeout,
     HeartbeatTimeout,
+    /// Maintain leadership while the transport still has appends queued.
+    HeartbeatKeepalive,
     /// Flushes advisory receipts and gap requests after a receive batch.
     ReportAppendProgress,
     /// Routes the validated repair requests collected in one receive batch.
@@ -139,6 +141,12 @@ pub enum Effect {
         entry: Entry,
     },
     Send {
+        recipient: NodeId,
+        message: Message,
+    },
+    /// An empty append anchored at a known match or an active probe. It
+    /// need not wait behind queued log data.
+    SendKeepalive {
         recipient: NodeId,
         message: Message,
     },

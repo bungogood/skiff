@@ -196,7 +196,7 @@ impl Node {
         Ok((self.log.revision, entry))
     }
 
-    pub(super) fn heartbeat_timeout(&mut self) -> Vec<Effect> {
+    pub(super) fn heartbeat_timeout(&mut self, retry: bool) -> Vec<Effect> {
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -204,7 +204,18 @@ impl Node {
             progress.repaired_gap_this_tick = false;
         }
         let mut effects = Vec::new();
-        self.replicate_all(Replicate::Retry, &mut effects);
+        if retry {
+            self.replicate_all(Replicate::Retry, &mut effects);
+        } else {
+            let term = self.hard_state.current_term;
+            effects.extend(peers.iter().map(|(&recipient, progress)| {
+                let previous = progress.probe_previous.unwrap_or(progress.match_index);
+                Effect::SendKeepalive {
+                    recipient,
+                    message: Self::append_message(&self.log, term, previous, None),
+                }
+            }));
+        }
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
         effects
     }
