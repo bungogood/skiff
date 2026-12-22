@@ -683,6 +683,8 @@ Set `[performance] udp_pace_mbps` to pace UDP appends and ordered
 heartbeats independently of the replication window and WAL group size.
 The rate covers the node's aggregate sends, counting every unicast copy
 and estimating 70 bytes of overhead per frame for tagged IPv4 Ethernet.
+Each multicast data or repair frame is charged once at the sender,
+regardless of how many followers receive it.
 The runtime releases up to 32 frames per paced batch. Votes, ACKs,
 receipts and gap requests don't wait behind a paced batch. Pacing is off
 by default. The paced queue is bounded at 32 MiB and 32,768 frames;
@@ -699,6 +701,33 @@ overflowed the paced queue. At 400 Mbps both trials missed the deadline.
 The slower targets allowed retries to build up behind unsent appends.
 The unpaced 2 MiB profile remained fastest on this host at **1.46–1.47M/s**.
 The pacing rates are loopback settings; they are not measured link rates.
+
+The multicast comparison used three voters on an arm64 Linux Docker
+bridge, separate file-backed WAL directories in the same VM, and the
+same 1,048,576-command burst with early replication. Live and repair
+data used the multicast group; ACKs and gap requests were unicast.
+The multicast sender was paced at half the unicast rate for each WAL
+profile, since unicast sends two copies to the two followers. These
+targets match the nominal replication rate before repairs. The VM
+reported `SO_RCVBUF = 425984` after a 4 MiB request. An internal
+Docker bridge did not deliver multicast data in this setup; the test
+used a standard bridge without publishing any ports.
+
+| WAL group cap | UDP mode / pacing target | Leader apply rate | Leader encoded MB | Admission-to-apply p99 |
+| --- | --- | ---: | ---: | ---: |
+| 2 MiB | Multicast / 500 Mbps | 1.16–1.34M/s | 38–58 | 81–214 ms |
+| 2 MiB | Unicast / 1,000 Mbps | 0.85–1.20M/s | 76–80 | 118–234 ms |
+| 16 MiB | Multicast / 600 Mbps | 0.26–0.32M/s | 127–148 | 2.69–3.47 s |
+| 16 MiB | Unicast / 1,200 Mbps | 0.33–0.35M/s | 203–214 | 2.26–2.44 s |
+
+All measured paced bursts completed on the leader (three trials per
+mode at 2 MiB and two at 16 MiB); one 2 MiB multicast trial ended with a
+follower behind the leader. At 2 MiB, multicast halved the median leader
+traffic (38.7 versus 76.8 MB), with similar median throughput. At 16 MiB
+both modes dropped packets in the kernel and overflowed the paced queue.
+Multicast cut the leader's traffic but did not remove receiver pressure
+or retry buildup. These are single-host VM results, not physical-network
+goodput measurements.
 
 ### Batching the runtime-to-writer handoff
 
