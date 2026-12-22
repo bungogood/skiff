@@ -357,6 +357,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         break;
                     }
                 }
+                self.storage.flush()?;
                 if let Some(submitted) = self.submitted_log.take() {
                     self.deliver(submitted)?;
                 }
@@ -457,6 +458,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             let effects = self.node.step(Event::Received { from, message });
             self.execute_receive_effects(effects, &mut reply)?;
         }
+        self.storage.flush()?;
         if saw_append {
             let effects = self.node.step(Event::ReportAppendProgress);
             self.execute_receive_effects(effects, &mut reply)?;

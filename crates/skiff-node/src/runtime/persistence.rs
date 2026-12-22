@@ -16,6 +16,7 @@ use crate::telemetry::Telemetry;
 // completions the runtime has not processed yet.
 pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 4096;
 pub(crate) const MAX_QUEUE_ENTRIES: usize = 65_536;
+const SUBMISSION_BATCH: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriterLimits {
@@ -24,6 +25,7 @@ pub(crate) struct WriterLimits {
     pub(crate) queue_bytes: usize,
     pub(crate) group_bytes: usize,
     pub(crate) prepare_ahead: bool,
+    pub(crate) batch_submissions: bool,
 }
 
 pub(crate) fn max_wal_record_bytes() -> usize {
@@ -63,13 +65,19 @@ struct QueuedWrite {
     bytes: usize,
 }
 
+enum Request {
+    One(QueuedWrite),
+    Batch(std::vec::IntoIter<QueuedWrite>),
+}
+
 enum WriteGroup {
     Appends { revision: LogRevision, bytes: usize },
     Barrier(Write),
 }
 
 struct GroupCollector {
-    incoming: Receiver<QueuedWrite>,
+    incoming: Receiver<Request>,
+    chunk: std::vec::IntoIter<QueuedWrite>,
     next: Option<QueuedWrite>,
     entries: usize,
     bytes: usize,
@@ -77,13 +85,32 @@ struct GroupCollector {
 }
 
 impl GroupCollector {
+    fn receive<E>(
+        &mut self,
+        recv: impl FnOnce(&Receiver<Request>) -> Result<Request, E>,
+    ) -> Result<QueuedWrite, E> {
+        if let Some(write) = self.chunk.next() {
+            return Ok(write);
+        }
+        match recv(&self.incoming)? {
+            Request::One(write) => Ok(write),
+            Request::Batch(mut chunk) => {
+                let first = chunk.next().expect("submitted batches are nonempty");
+                self.chunk = chunk;
+                Ok(first)
+            }
+        }
+    }
+
     fn next_group(
         &mut self,
         disk_ready: impl Fn() -> bool,
         mut append: impl FnMut(Entry) -> Result<(), RuntimeError>,
     ) -> Result<Option<WriteGroup>, RuntimeError> {
-        let Some(QueuedWrite { write, mut bytes }) =
-            self.next.take().or_else(|| self.incoming.recv().ok())
+        let Some(QueuedWrite { write, mut bytes }) = self
+            .next
+            .take()
+            .or_else(|| self.receive(Receiver::recv).ok())
         else {
             return Ok(None);
         };
@@ -95,7 +122,7 @@ impl GroupCollector {
         let mut entries = 1;
         let min_record_bytes = record_bytes(0);
         while entries < self.entries && self.bytes.saturating_sub(bytes) >= min_record_bytes {
-            let request = match self.incoming.try_recv() {
+            let request = match self.receive(Receiver::try_recv) {
                 Ok(write) => write,
                 Err(TryRecvError::Empty) => {
                     let remaining = self.delay.saturating_sub(started.elapsed());
@@ -110,7 +137,7 @@ impl GroupCollector {
                     } else {
                         remaining
                     };
-                    match self.incoming.recv_timeout(wait) {
+                    match self.receive(|incoming| incoming.recv_timeout(wait)) {
                         Ok(write) => write,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -174,6 +201,10 @@ impl Completion {
 pub(crate) trait Persistence {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError>;
 
+    fn flush(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
     fn ready(&self) -> bool {
         true
     }
@@ -199,8 +230,10 @@ impl<S: Storage> Persistence for S {
 }
 
 pub(crate) struct Writer {
-    requests: SyncSender<QueuedWrite>,
+    requests: SyncSender<Request>,
     completions: Receiver<Result<Completion, RuntimeError>>,
+    staged: Vec<QueuedWrite>,
+    batch_submissions: bool,
     pending: usize,
     queue_entries: usize,
     pending_bytes: usize,
@@ -228,6 +261,7 @@ impl Writer {
         let (outgoing, completions) = mpsc::sync_channel(queue_entries);
         let mut groups = GroupCollector {
             incoming,
+            chunk: Vec::new().into_iter(),
             next: None,
             entries: limits.group_entries.get().min(queue_entries),
             bytes: limits.group_bytes,
@@ -268,12 +302,27 @@ impl Writer {
         Ok(Self {
             requests,
             completions,
+            staged: Vec::new(),
+            batch_submissions: limits.batch_submissions,
             pending: 0,
             queue_entries,
             pending_bytes: 0,
             byte_headroom_limit,
             barrier: false,
         })
+    }
+
+    fn send_request(&self, request: Request) -> Result<(), RuntimeError> {
+        self.requests
+            .try_send(request)
+            .map_err(|error| match error {
+                TrySendError::Disconnected(_) => self
+                    .completions
+                    .try_iter()
+                    .find_map(Result::err)
+                    .unwrap_or_else(|| RuntimeError::new("storage writer stopped unexpectedly")),
+                TrySendError::Full(_) => RuntimeError::new("storage queue capacity exceeded"),
+            })
     }
 }
 
@@ -380,20 +429,39 @@ impl Persistence for Writer {
         debug_assert!(self.ready());
         let barrier = write.is_barrier();
         let bytes = write.bytes();
-        if let Err(error) = self.requests.try_send(QueuedWrite { write, bytes }) {
-            return Err(match error {
-                TrySendError::Disconnected(_) => self
-                    .completions
-                    .try_iter()
-                    .find_map(Result::err)
-                    .unwrap_or_else(|| RuntimeError::new("storage writer stopped unexpectedly")),
-                TrySendError::Full(_) => RuntimeError::new("storage queue capacity exceeded"),
-            });
+        let queued = QueuedWrite { write, bytes };
+        if self.batch_submissions && !barrier {
+            if self.staged.is_empty() {
+                self.staged.reserve_exact(SUBMISSION_BATCH);
+            }
+            self.staged.push(queued);
+            if self.staged.len() == SUBMISSION_BATCH {
+                self.flush()?;
+            }
+        } else {
+            if barrier {
+                self.flush()?;
+            }
+            self.send_request(Request::One(queued))?;
         }
         self.pending += 1;
         self.pending_bytes += bytes;
         self.barrier = barrier;
         Ok(None)
+    }
+
+    fn flush(&mut self) -> Result<(), RuntimeError> {
+        match self.staged.len() {
+            0 => Ok(()),
+            1 => {
+                let queued = self.staged.pop().expect("one staged request");
+                self.send_request(Request::One(queued))
+            }
+            _ => {
+                let batch = std::mem::take(&mut self.staged);
+                self.send_request(Request::Batch(batch.into_iter()))
+            }
+        }
     }
 
     fn ready(&self) -> bool {
@@ -408,6 +476,7 @@ impl Persistence for Writer {
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {
+        self.flush()?;
         match self.completions.recv_timeout(timeout) {
             Ok(result) => {
                 let completion = result?;
@@ -508,14 +577,15 @@ mod tests {
                 command: Bytes::new(),
             };
             requests
-                .send(QueuedWrite {
+                .send(Request::One(QueuedWrite {
                     write: Write::Append(LogRevision::INITIAL, entry),
                     bytes: record_bytes(0),
-                })
+                }))
                 .unwrap();
         };
         let mut groups = GroupCollector {
             incoming,
+            chunk: Vec::new().into_iter(),
             next: None,
             entries: 8,
             bytes: 4096,
@@ -557,6 +627,7 @@ mod tests {
                 queue_bytes: max_wal_record_bytes() + 128,
                 group_bytes: 112,
                 prepare_ahead: true,
+                batch_submissions: true,
             },
             Duration::from_secs(30),
         )
@@ -613,6 +684,7 @@ mod tests {
                 queue_bytes: 4096,
                 group_bytes: 4096,
                 prepare_ahead: true,
+                batch_submissions: true,
             },
             Duration::from_secs(30),
         )

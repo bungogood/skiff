@@ -417,6 +417,7 @@ wal_queue_entries = 4096
 wal_group_entries = 4096
 wal_group_delay_us = 0
 wal_prepare_ahead = false
+wal_batch_submissions = false
 ```
 
 A bulk-throughput starting point for 32-byte commands can use:
@@ -453,6 +454,12 @@ publishes checkpoints, and executes hard-state and suffix-replacement
 barriers. A group crossing a segment boundary uses the normal rotation
 path. An I/O failure stops publication before any subsequent group can
 produce a durable completion.
+
+Set `wal_batch_submissions = true` to send up to 64 consecutive writes as one
+runtime-to-writer queue item. The runtime flushes partial submissions at the
+end of each receive or proposal turn, before polling storage, and before a
+barrier. This does not add a timer or change the WAL group limits, and staged
+entries consume the same writer credits as queued entries.
 
 Size the replication window from the desired encoded replication byte rate
 times the observed durable-ACK round trip. Size a WAL group from the desired
@@ -550,6 +557,38 @@ entries). All nodes finished all four runs.
 Preparation moved encoding off the serial path, but the prepared runs had
 more checkpoints and spent longer in those calls on the shared filesystem.
 The experiment remains opt-in pending measurements on separate disks.
+
+### Isolating shared-filesystem checkpoint cost
+
+A WAL-only Mac control wrote 524,288 32-byte commands in 32 groups of 16,384
+entries (1 MiB of encoded records per group), with one checkpoint per group.
+A single writer reached **1.84–2.50M entries/s** in two runs. With three
+independent writers on the same filesystem, each writer reached
+**0.99–1.10M entries/s** across two runs, with no networking or Raft. The
+aggregate checkpoint call time per writer rose from **144–148 ms** to
+**393–460 ms**. For scale, two three-voter sync-first Raft bursts on that
+host reached about **1.10M entries/s**. This measures contention in the
+shared-filesystem durable path, not the drive's sequential bandwidth or
+the behavior of three nodes on separate drives.
+
+### Batching the runtime-to-writer handoff
+
+With 524,288 queued 32-byte commands and the wide sync-first profile,
+`wal_batch_submissions` reduced queue items from about 524,000 to 8,200–8,650
+per node. The following are ranges from two completed bursts per setting:
+
+| Writer / group delay | One write per queue item | Batched queue items |
+| --- | ---: | ---: |
+| File / 4 ms | 1.09–1.10M entries/s | 1.03–1.18M entries/s |
+| File / zero | 922–969k entries/s | 928–988k entries/s |
+| Memory / 4 ms (non-durable) | 1.12–1.24M entries/s | 1.21–1.22M entries/s |
+| Memory / zero (non-durable) | 680–690k entries/s | 1.29–1.36M entries/s |
+
+In the zero-delay memory control, batched handoff also reduced follower
+completion groups from roughly 47k–49k to 6.4k–6.6k per burst, and leader
+admission-to-apply p99 moved from 5.1–6.5 ms to 2.0–4.8 ms. The durable
+results vary in direction across the matched runs. The setting remains
+opt-in.
 
 A local three-node UDP loopback sweep of the previous two-sync WAL with 65,536 queued 1,368-byte proposals
 and a fixed 8,192-write queue measured these medians over three runs per profile:

@@ -53,6 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 queue_bytes: config.performance.wal_queue_bytes.get(),
                 group_bytes: config.performance.wal_group_bytes.get(),
                 prepare_ahead: config.performance.wal_prepare_ahead,
+                batch_submissions: config.performance.wal_batch_submissions,
             },
             Duration::from_micros(config.performance.wal_group_delay_us),
         )?,

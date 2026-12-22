@@ -13,6 +13,7 @@ use skiff_transport::{
     Datagram, DatagramTransport, PendingDatagram, SimulatedNetwork, SimulatedTransport,
 };
 
+use super::persistence::Persistence;
 use super::{
     Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits,
 };
@@ -884,6 +885,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
                 queue_bytes: 4096,
                 group_bytes: 4096,
                 prepare_ahead: true,
+                batch_submissions: true,
             },
             Duration::ZERO,
         )
@@ -990,6 +992,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
                     queue_bytes: 64 * 1024,
                     group_bytes: 64 * 1024,
                     prepare_ahead: true,
+                    batch_submissions: true,
                 },
                 Duration::ZERO,
             )
@@ -1017,6 +1020,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
 
         let command = Bytes::from_static(b"pending");
         assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
+        runtime.storage.flush().unwrap();
         started.recv_timeout(timeout).unwrap();
         for _ in 1..QUEUE_ENTRIES {
             assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
