@@ -469,6 +469,61 @@ followers needed 36 each. The same wide replication budget fits 32,768
 starts after admission credit is available, so the latency excludes waiting
 for admission and the client's network hop.
 
+### Where 32-byte command latency goes
+
+Instrumented 524,288-entry bursts used the wide byte profile, 128 MiB WAL
+segments, and three voters on Mac loopback. Ranges are from two runs; the
+zero-delay disk row is a single run.
+
+| Setting | Committed entries/s | Leader admission-to-apply p99 |
+| --- | ---: | ---: |
+| Disk, sync-first, 4 ms group delay | 1.04–1.10M | 61–75 ms |
+| Disk, sync-first, 1 ms group delay | 938–940k | 79–83 ms |
+| Disk, sync-first, zero group delay | 907k | 86 ms |
+| Disk, replication during the leader sync, 4 ms group delay | 1.11–1.21M | 42–56 ms |
+| Memory writer, 4 ms group delay (non-durable control) | 1.13–1.14M | 25–33 ms |
+| Memory writer, zero group delay (non-durable control) | 624–666k | 33–36 ms |
+
+In the 4 ms sync-first runs, the mean per-command critical path was **7 ms**
+from admission to the start of its WAL write (queue and group formation),
+**9–10 ms** in leader WAL service, and **30–32 ms** from local durability to
+leader apply. The last interval includes replication scheduling, transfer,
+follower queueing and sync, the ACK, and commit. Checkpoint sync accounted for
+about 90% of aggregate WAL service time on each voter, excluding group
+formation. The placeholder application's `apply` calls consumed less than
+0.6 ms in total per node across each burst. Replication during the leader
+sync overlapped the two sides of the durable path; leaders still required
+their own durable prefix and a durable quorum to commit.
+
+Removing the group timer in the memory control produced roughly 46k–52k
+completion groups per follower per burst versus 90–92 with the timer. A
+separate one-second wall-clock stack sample of the zero-delay memory path
+frequently caught `sendto`, `recvfrom`, and semaphore waits. That sample
+identifies work to profile in the socket and wakeup paths; it does not give
+CPU shares for the disk configuration. For this workload, removing the
+timer increased completion traffic enough that lower batching wait did not
+translate into higher throughput.
+
+### What overlaps in the 32-byte pipeline
+
+A separate trace matched WAL groups by log-index range on the three-node Mac
+loopback setup. Across two sync-first bursts, **90–93%** of the leader's WAL
+sync-call time overlapped a follower sync call, but **zero entries** had
+their leader and follower sync calls overlap: the leader was syncing newer
+entries while the followers synced older ones. Also, **72–85%** of sampled
+leader writer submissions and **55–72%** of sampled follower submissions
+occurred while that node's writer was in its previous sync call (sampling
+every 256th entry).
+
+With replication during the leader sync, **19–28%** of sampled follower
+writer submissions happened before the leader's sync call for those entries
+ended. **9–11%** of entries per follower had their leader and follower sync
+calls overlap for the same indexes. The trace measures overlapping
+process-level calls on a shared filesystem, not device-level I/O
+concurrency. In either mode, a node can queue new entries on its runtime
+thread during sync, but its writer assembles and encodes the next WAL group
+only after that sync returns.
+
 A local three-node UDP loopback sweep of the previous two-sync WAL with 65,536 queued 1,368-byte proposals
 and a fixed 8,192-write queue measured these medians over three runs per profile:
 
