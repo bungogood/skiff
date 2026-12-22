@@ -729,6 +729,32 @@ Multicast cut the leader's traffic but did not remove receiver pressure
 or retry buildup. These are single-host VM results, not physical-network
 goodput measurements.
 
+An 8 MiB follow-up used the same burst and early replication with a 60 ms
+group delay. It completed all commands at **0.45–0.58M/s multicast** and
+**0.39–0.61M/s unicast**, across four runs per mode. The pacing targets
+were 500 and 600 Mbps for multicast and 1,000 and 1,200 Mbps for unicast.
+Multicast p50/p99 admission to apply was **521–680 / 1,077–1,307 ms**
+and the leader sent 78–99 MB. It averaged about 5.8–6.4 MiB per WAL
+checkpoint. Three of the four multicast trials had no sender-queue
+drops; the fourth dropped 1,517 frames. The followers still dropped
+2,244–5,822 frames combined across the trials. At 8 MiB the tail was
+shorter than at 16 MiB, but 2 MiB was still considerably faster.
+
+Holding the 8 MiB cap, windows, and multicast pacing target at 500 Mbps,
+two trials per setting varied the partial-group delay:
+
+| Leader / follower delay | Leader apply rate | Admission-to-apply p99 |
+| --- | ---: | ---: |
+| 60 / 60 ms | 0.46–0.50M/s | 1.16–1.31 s |
+| 60 / 20 ms | 0.42–0.54M/s | 1.21–1.78 s |
+| 60 / 4 ms | 0.39–0.57M/s | 1.17–1.96 s |
+| 4 / 4 ms | 0.43–0.58M/s | 1.13–1.72 s |
+
+With a 60 ms leader delay, lowering the follower delay from 60 to 4 ms
+increased the checkpoints per follower from 15–17 to 91–124 with no
+consistent p99 improvement. This varied the timer for all partial groups;
+it did not test a checkpoint triggered specifically by a replication gap.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,
