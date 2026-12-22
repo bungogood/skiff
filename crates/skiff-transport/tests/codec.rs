@@ -3,8 +3,8 @@ use crc32c::crc32c;
 use skiff_core::{Entry, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
-    APPEND_OVERHEAD_BYTES, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, MAX_ENTRIES, decode,
-    encode,
+    APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode,
+    decode_packet, encode,
 };
 
 const CHECKSUM_BYTES: usize = 4;
@@ -178,6 +178,15 @@ fn largest_single_entry_command_fills_the_datagram() {
 
     let encoded = encode(&message).unwrap();
     assert_eq!(encoded.len(), MAX_DATAGRAM_BYTES);
+    let mut batch = AppendBatch::new(message.clone()).unwrap();
+    assert!(!batch.try_push(&Message::AppendEntries {
+        term: 9,
+        prev_log_index: 11,
+        prev_log_term: 9,
+        leader_commit: 10,
+        entry: Some(entry(12, 9, b"")),
+    }));
+    assert_eq!(batch.finish(), (encoded.clone(), 1));
     assert_eq!(decode(encoded).unwrap(), message);
 }
 
@@ -185,7 +194,58 @@ fn largest_single_entry_command_fills_the_datagram() {
 fn datagram_and_single_command_limits_fit_ipv6_mtu() {
     assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
     assert_eq!(MAX_COMMAND_BYTES, 1_402);
-    assert_eq!(MAX_ENTRIES, 1);
+}
+
+#[test]
+fn packs_33_small_commands_and_preserves_per_entry_terms() {
+    let messages: Vec<_> = (1..=34)
+        .map(|index| Message::AppendEntries {
+            term: 9,
+            prev_log_index: index - 1,
+            prev_log_term: (index - 1) / 10,
+            leader_commit: 7,
+            entry: Some(entry(index, index / 10, &[0xab; 32])),
+        })
+        .collect();
+    let mut batch = AppendBatch::new(messages[0].clone()).unwrap();
+    for message in &messages[1..33] {
+        assert!(batch.try_push(message));
+    }
+    assert!(!batch.try_push(&messages[33]));
+    let (encoded, count) = batch.finish();
+    assert_eq!(count, 33);
+    assert_eq!(encoded.len(), 1_430);
+    let (first, rest) = decode_packet(encoded).unwrap();
+    assert!(
+        std::iter::once(first)
+            .chain(rest)
+            .eq(messages[..33].iter().cloned())
+    );
+}
+
+#[test]
+fn malformed_tail_rejects_the_whole_batch() {
+    let append = |index| Message::AppendEntries {
+        term: 9,
+        prev_log_index: index - 1,
+        prev_log_term: 9,
+        leader_commit: 0,
+        entry: Some(entry(index, 9, b"x")),
+    };
+    let mut batch = AppendBatch::new(append(1)).unwrap();
+    assert!(!batch.try_push(&append(3)));
+    assert!(batch.try_push(&append(2)));
+    let (packet, _) = batch.finish();
+    let truncated_record = edit(packet.clone(), |bytes| {
+        bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode_packet(truncated_record), Err(Error::InvalidLength));
+    let overflow_index = edit(packet, |bytes| {
+        bytes[14..22].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode_packet(overflow_index), Err(Error::InvalidEntries));
 }
 
 #[test]

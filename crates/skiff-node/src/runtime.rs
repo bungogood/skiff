@@ -7,7 +7,7 @@ use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Timer,
 };
-use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
+use skiff_transport::protocol::{self, AppendBatch, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
@@ -149,6 +149,12 @@ struct Outbound {
     logical_deliveries: usize,
 }
 
+#[derive(PartialEq)]
+enum AppendRoute {
+    Peers(Vec<NodeId>),
+    Group(SocketAddr),
+}
+
 pub(crate) struct Runtime<
     T: DatagramTransport,
     S: Persistence,
@@ -163,6 +169,7 @@ pub(crate) struct Runtime<
     repair_group: Option<SocketAddr>,
     application: A,
     inbound: VecDeque<ReceivedDatagram>,
+    inbound_appends: Option<(NodeId, std::vec::IntoIter<Message>)>,
     submitted_log: Option<Event>,
     replicate_before_sync: bool,
     outbound: VecDeque<Outbound>,
@@ -250,6 +257,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             repair_group: None,
             application,
             inbound: VecDeque::new(),
+            inbound_appends: None,
             submitted_log: None,
             replicate_before_sync: config.replicate_before_sync,
             outbound: VecDeque::new(),
@@ -373,7 +381,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn receive(&mut self) -> Result<bool, RuntimeError> {
-        if self.storage.ready() && self.inbound.is_empty() {
+        if self.storage.ready() && self.inbound.is_empty() && self.inbound_appends.is_none() {
             self.inbound = match self
                 .transport
                 .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
@@ -395,6 +403,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.execute_effects(effects.into())?;
                 continue;
             }
+            if let Some((from, appends)) = &mut self.inbound_appends {
+                let from = *from;
+                let message = appends.next().expect("only pending appends are retained");
+                if appends.len() == 0 {
+                    self.inbound_appends = None;
+                }
+                processed += 1;
+                saw_append = true;
+                self.telemetry.message_received();
+                self.deliver(Event::Received { from, message })?;
+                continue;
+            }
             let Some(datagram) = self.inbound.pop_front() else {
                 break;
             };
@@ -409,7 +429,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.unauthenticated_datagram();
                 continue;
             };
-            let Ok(message) = protocol::decode(datagram.bytes) else {
+            let Ok((message, appends)) = protocol::decode_packet(datagram.bytes) else {
                 self.telemetry.malformed_datagram();
                 continue;
             };
@@ -418,6 +438,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.telemetry.malformed_datagram();
                     continue;
                 };
+            }
+            if !appends.is_empty() {
+                self.inbound_appends = Some((from, appends.into_iter()));
             }
             self.telemetry.message_received();
             if let Message::AppendEntries { .. } = message {
@@ -484,7 +507,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn execute_effects(&mut self, mut effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
+        let mut pending = None;
+        let mut recipients = Vec::new();
         while let Some(effect) = effects.pop_front() {
+            match &effect {
+                Effect::Send {
+                    message: Message::AppendEntries { entry: Some(_), .. },
+                    ..
+                }
+                | Effect::MulticastAppend(_)
+                | Effect::MulticastRepair(_) => {}
+                _ => self.finish_append_packet(pending.take())?,
+            }
             let write = match effect {
                 Effect::PersistHardState(state) => Write::HardState(state),
                 Effect::PersistLog { revision, entry } => Write::Append(revision, entry),
@@ -492,21 +526,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     Write::ReplaceSuffix(revision, entry)
                 }
                 Effect::Send { recipient, message } => {
-                    if let Message::AppendEntries { entry, .. } = &message {
-                        let mut recipients = vec![recipient];
-                        while let Some(Effect::Send { message: next, .. }) = effects.front() {
-                            if next != &message {
-                                break;
-                            }
-                            let Some(Effect::Send { recipient, .. }) = effects.pop_front() else {
-                                unreachable!("matched send effect")
-                            };
-                            recipients.push(recipient);
-                        }
-                        self.route_unicast(&recipients, &message, entry.is_none())?;
-                    } else {
-                        self.route_unicast(std::slice::from_ref(&recipient), &message, false)?;
-                    }
+                    self.queue_unicast(
+                        recipient,
+                        message,
+                        &mut effects,
+                        &mut recipients,
+                        &mut pending,
+                    )?;
                     continue;
                 }
                 Effect::MulticastAppend(_) | Effect::MulticastRepair(_) => {
@@ -522,7 +548,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         }
                         _ => unreachable!("matched a multicast effect"),
                     };
-                    self.enqueue_outbound(destination, encode(&message)?, false, self.peers.len())?;
+                    let route = AppendRoute::Group(destination);
+                    if let Some((current, batch)) = &mut pending
+                        && *current == route
+                        && batch.try_push(&message)
+                    {
+                        continue;
+                    }
+                    self.finish_append_packet(pending.take())?;
+                    pending = Some((route, start_append_packet(message)?));
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -548,24 +582,84 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.observe_node_state();
             }
         }
+        self.finish_append_packet(pending)?;
         self.flush_outbound()
+    }
+
+    fn queue_unicast(
+        &mut self,
+        recipient: NodeId,
+        message: Message,
+        effects: &mut VecDeque<Effect>,
+        recipients: &mut Vec<NodeId>,
+        pending: &mut Option<(AppendRoute, AppendBatch)>,
+    ) -> Result<(), RuntimeError> {
+        let Message::AppendEntries { entry, .. } = &message else {
+            return self.route_unicast(&[recipient], encode(&message)?, false, 1);
+        };
+        recipients.push(recipient);
+        while let Some(Effect::Send { message: next, .. }) = effects.front() {
+            if next != &message {
+                break;
+            }
+            let Some(Effect::Send { recipient, .. }) = effects.pop_front() else {
+                unreachable!("matched send effect")
+            };
+            recipients.push(recipient);
+        }
+        if entry.is_none() {
+            self.route_unicast(recipients, encode(&message)?, true, 1)?;
+            recipients.clear();
+            return Ok(());
+        }
+        // The core groups equal sends. Share the encoded packet across the run
+        // as long as every append has the same recipients.
+        if let Some((AppendRoute::Peers(peers), batch)) = pending
+            && peers == recipients
+            && batch.try_push(&message)
+        {
+            recipients.clear();
+            return Ok(());
+        }
+        self.finish_append_packet(pending.take())?;
+        *pending = Some((
+            AppendRoute::Peers(std::mem::take(recipients)),
+            start_append_packet(message)?,
+        ));
+        Ok(())
+    }
+
+    fn finish_append_packet(
+        &mut self,
+        pending: Option<(AppendRoute, AppendBatch)>,
+    ) -> Result<(), RuntimeError> {
+        let Some((route, batch)) = pending else {
+            return Ok(());
+        };
+        let (frame, entries) = batch.finish();
+        match route {
+            AppendRoute::Peers(peers) => self.route_unicast(&peers, frame, false, entries),
+            AppendRoute::Group(group) => {
+                self.enqueue_outbound(group, frame, false, entries * self.peers.len())
+            }
+        }
     }
 
     fn route_unicast(
         &mut self,
         recipients: &[NodeId],
-        message: &Message,
+        frame: Frame,
         heartbeat: bool,
+        entries: usize,
     ) -> Result<(), RuntimeError> {
         let Some((&last, others)) = recipients.split_last() else {
             return Ok(());
         };
-        let frame = encode(message)?;
         for &recipient in others {
             let destination = self.peer_address(recipient)?;
-            self.enqueue_outbound(destination, frame.clone(), heartbeat, 1)?;
+            self.enqueue_outbound(destination, frame.clone(), heartbeat, entries)?;
         }
-        self.enqueue_outbound(self.peer_address(last)?, frame, heartbeat, 1)
+        self.enqueue_outbound(self.peer_address(last)?, frame, heartbeat, entries)
     }
 
     fn peer_address(&self, recipient: NodeId) -> Result<SocketAddr, RuntimeError> {
@@ -724,6 +818,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
 fn encode(message: &Message) -> Result<Frame, RuntimeError> {
     protocol::encode(message)
+        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
+}
+
+fn start_append_packet(message: Message) -> Result<AppendBatch, RuntimeError> {
+    AppendBatch::new(message)
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
@@ -989,7 +1088,7 @@ mod tests {
         Message::AppendEntries {
             term: 2,
             prev_log_index: index.saturating_sub(1),
-            prev_log_term: u64::from(index > 1),
+            prev_log_term: if index > 1 { 2 } else { 0 },
             leader_commit: 0,
             entry: Some(Entry {
                 index,
@@ -1034,6 +1133,41 @@ mod tests {
             .map(|item| item.frame.as_ref().as_ptr())
             .collect::<Vec<_>>();
         assert!(frames.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn contiguous_appends_share_packets_and_keep_logical_delivery_counts() {
+        let mut runtime = comparison_runtime(TransportProfile::UdpUnicast);
+        let effects = (1..=50)
+            .flat_map(|index| {
+                let mut message = append(index);
+                let Message::AppendEntries {
+                    entry: Some(entry), ..
+                } = &mut message
+                else {
+                    unreachable!();
+                };
+                entry.command = bytes::Bytes::from_static(&[0; 32]);
+                [2, 3, 4].map(|recipient| Effect::Send {
+                    recipient,
+                    message: message.clone(),
+                })
+            })
+            .collect();
+        runtime.execute_effects(effects).unwrap();
+
+        assert_eq!(runtime.outbound.len(), 6);
+        assert_eq!(runtime.outbound_logical_deliveries, 150);
+        for (packet, count) in runtime.outbound.iter().zip([33, 33, 33, 17, 17, 17]) {
+            assert_eq!(packet.logical_deliveries, count);
+            assert_eq!(
+                protocol::decode_packet(packet.frame.clone())
+                    .unwrap()
+                    .1
+                    .len(),
+                count - 1
+            );
+        }
     }
 
     #[test]

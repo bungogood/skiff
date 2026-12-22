@@ -49,8 +49,8 @@ durable before successful append responses, and confirm application before
 `applied_index` advances.
 
 The canonical RPC model contains `RequestVote`, `VoteResponse`, `AppendEntries`,
-and `AppendResponse`. Heartbeats are empty `AppendEntries` messages. Catch-up is
-streamed one entry at a time so core effects remain within the datagram bound.
+and `AppendResponse`. Heartbeats are empty `AppendEntries` messages. The core
+emits individual appends; the runtime can pack them together for transmission.
 
 ## Storage
 
@@ -85,24 +85,36 @@ successful reply for the replacement until storage confirms that entry.
 `DatagramTransport` is the runtime's message-oriented interface. UDP,
 length-prefixed TCP, and the simulator deliver the same complete frames.
 
-The v5 codec uses a 14-byte common prefix (magic, version, kind, and term), the
+The v6 codec uses a 14-byte common prefix (magic, version, kind, and term), the
 fields specific to the message kind, then a 4-byte CRC32C. The kind also
 distinguishes heartbeats from entries with empty commands, and carries vote and
 append response outcomes. An entry's index is its checked predecessor index
 plus one; its term must still be sent because it can differ from the leader's
 term. UDP supplies the frame size, and TCP supplies a two-byte outer length;
-the command is everything after the append fields up to the checksum.
+in a single-entry frame the command extends from the append fields to the CRC.
 
-| UDP payload | Wire v4 | Wire v5 |
-| --- | ---: | ---: |
-| Vote response | 64 B | 18 B |
-| Receipt | 64 B | 26 B |
-| Vote request, durable append response, or gap request | 64 B | 34 B |
-| Heartbeat | 64 B | 42 B |
-| Append with a command | 84 B + command | 50 B + command |
+| UDP payload | Wire v6 |
+| --- | ---: |
+| Vote response | 18 B |
+| Receipt | 26 B |
+| Vote request, durable append response, or gap request | 34 B |
+| Heartbeat | 42 B |
+| Single-entry append | 50 B + command |
+| Batched append | 44 B + 10 B per entry + commands |
+
+Following [MoldUDP64]’s whole-record packing, a batch shares the starting
+predecessor, leader term, commit watermark, and record count. Each record carries
+its term and command length; indexes follow from their position. A 1,430-byte
+packet holds 33 commands of 32 bytes each. The runtime opportunistically packs
+consecutive live and repair appends with the same route; it adds no batching
+timer. A receiver validates the whole frame and feeds its records, in order,
+through the usual Raft and persistence path. Large records use single-entry
+frames.
+
+[MoldUDP64]: https://www.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/moldudp64.pdf
 
 Frames are capped at 1,452 bytes across transports for the shared IPv6 MTU
-budget; the v5 command limit is 1,402 bytes. Voters must use the same wire
+budget; the command limit is 1,402 bytes. Voters must use the same wire
 version. Sender identity is established by the runtime's exact configured
 source address mapping; cryptographic peer authentication is not implemented.
 
@@ -458,6 +470,22 @@ runs. These are saturated loopback bursts; all three enabled runs sent fewer
 extra data packets and had a lower p99 than all three disabled runs. These
 comparisons used a temporary switch; receipts are now part of the wire protocol with no
 configuration option. Remove `append_receipts` from older TOML configurations.
+
+A three-node Mac UDP loopback comparison sent 65,536 queued 32-byte commands
+with sync-first replication, a 4,096-entry window, an 8,192-entry writer queue,
+up to 2,048 entries per WAL group with a 1 ms delay, 16 MiB WAL segments, and
+requested 4 MiB socket buffers. Every voter applied the entire burst in **2/3**
+single-entry v5 runs and **3/3** batched v6 runs within 4.5 seconds. Medians
+among completed runs:
+
+| | Single-entry v5 | Batched v6 |
+| --- | ---: | ---: |
+| Committed entries/s | 73,563 | 153,473 |
+| Leader UDP packets sent through final leader apply, including control and retries | 163,540 | 4,289 |
+| Leader admission-to-apply p50 / p99 | 220 / 378 ms | 79 / 125 ms |
+
+These are saturated loopback bursts with no client network hop; they do not
+measure sustained physical-network goodput or client latency.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

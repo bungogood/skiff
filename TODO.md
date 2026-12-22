@@ -119,9 +119,9 @@ under the same quorum and durability rules.
 - [ ] Evaluate [split multicast](docs/RUST_ARCHITECTURE.md#proposed-split-multicast-mode):
   compare gateway-multicast bodies and leader-multicast
   order references against full-entry multicast at the same durability.
-- [ ] Benchmark compact typed headers and multiple contiguous entries per
-  datagram for small commands. Evaluate MoldUDP64-style packet batching and
-  sequence-based gap repair without changing Raft's durable ACK rules.
+- [x] Pack contiguous live and repair appends into MTU-sized frames.
+- [ ] Benchmark small-command packing under sustained load, and evaluate
+  MoldUDP64-style next-sequence heartbeats for a missing final packet.
 - [ ] For large commands, measure scatter/gather before changing both formats.
   Then prototype a shared immutable wire/WAL entry record with the mutable RPC
   fields in a separate envelope. Compare copy counts, recovery, and suffix

@@ -285,7 +285,8 @@ impl Harness {
             id: datagram.id,
             from,
             to,
-            message: protocol::decode(datagram.bytes).unwrap(),
+            // A fault acts on the whole packet; its first message identifies it.
+            message: protocol::decode_packet(datagram.bytes).unwrap().0,
         }
     }
 }
@@ -416,6 +417,51 @@ fn losing_the_live_group_still_allows_repair_group_commit() {
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.applied_index(), 1);
+    }
+}
+
+#[test]
+fn lost_multicast_range_is_repaired_in_one_packet_and_commits_after_delivery() {
+    let entries = u64::from(Node::DEFAULT_REPLICATION_WINDOW.get());
+    let group = "239.192.0.1:19100".parse().unwrap();
+    let repair_group = "239.192.0.2:19104".parse().unwrap();
+    let mut harness =
+        Harness::with_profile(TransportProfile::UdpMulticast { group }, Some(repair_group));
+    harness.elect_one().unwrap();
+    for _ in 0..entries {
+        harness.propose(1, &[0x5a; 32]).unwrap();
+    }
+    for packet in harness.network.pending() {
+        assert_eq!(packet.destination, group);
+        harness.network.drop_datagram(packet.id).unwrap();
+    }
+    assert_eq!(harness.nodes[&1].node.durable_index(), entries);
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
+
+    harness.heartbeat(1).unwrap();
+    let repair = harness.network.pending();
+    assert_eq!(repair.len(), 1);
+    assert_eq!(repair[0].destination, repair_group);
+    let (first, rest) = protocol::decode_packet(repair[0].bytes.clone()).unwrap();
+    assert!(
+        std::iter::once(first)
+            .chain(rest)
+            .map(|message| { appended_entry(&message).unwrap().index })
+            .eq(1..=entries)
+    );
+    harness.network.drop_datagram(repair[0].id).unwrap();
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
+    harness.heartbeat(1).unwrap();
+    let retry = harness.network.pending();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].destination, repair_group);
+    assert_eq!(retry[0].bytes, repair[0].bytes);
+    harness.network.deliver(retry[0].id).unwrap();
+    harness.poll(2).unwrap();
+    harness.poll(3).unwrap();
+    harness.drain().unwrap();
+    for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.applied_index(), entries);
     }
 }
 
@@ -770,7 +816,7 @@ fn log_sync_failure_prevents_dependent_append_messages() {
 }
 
 #[test]
-fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
+fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     let network = SimulatedNetwork::default();
     let inline = failing_runtime(&network, false);
     let (sync_started, started) = mpsc::channel();
@@ -786,8 +832,8 @@ fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
         inline.transport,
         Writer::spawn(
             storage,
-            8_usize.try_into().unwrap(),
-            8_usize.try_into().unwrap(),
+            2_usize.try_into().unwrap(),
+            2_usize.try_into().unwrap(),
             Duration::ZERO,
         )
         .unwrap(),
@@ -819,12 +865,19 @@ fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
         network.drop_datagram(packet.id).unwrap();
     }
 
-    let frames = [1, 2].map(|index| protocol::encode(&append(index)).unwrap());
-    let datagrams = frames.each_ref().map(|frame| Datagram {
-        destination: follower,
-        bytes: frame,
-    });
-    assert_eq!(leader.try_send(&datagrams).unwrap(), 2);
+    let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
+    assert!(batch.try_push(&append(2)));
+    assert!(batch.try_push(&append(3)));
+    let (frame, _) = batch.finish();
+    assert_eq!(
+        leader
+            .try_send(&[Datagram {
+                destination: follower,
+                bytes: &frame
+            }])
+            .unwrap(),
+        1
+    );
     for packet in network.pending() {
         network.deliver(packet.id).unwrap();
     }
@@ -832,6 +885,7 @@ fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
     runtime.receive().unwrap();
     started.recv_timeout(timeout).unwrap();
     assert_eq!(runtime.node.durable_index(), 0);
+    assert_eq!(runtime.node.log().len(), 2);
     let pending = network.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!(
@@ -855,6 +909,9 @@ fn receive_batch_reports_a_receipt_while_the_follower_sync_is_blocked() {
                 retry_index: 3,
             }
     }));
+    runtime.receive().unwrap();
+    assert!(runtime.poll_storage(timeout).unwrap());
+    assert_eq!(runtime.node.durable_index(), 3);
 }
 
 #[test]
