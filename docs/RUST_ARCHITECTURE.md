@@ -391,8 +391,8 @@ heartbeat_ms = 100
 ```
 
 For throughput comparisons, use `[performance]` to set the leader's
-replication window (1–8,192 entries), each node's outstanding write limit
-(1–16,384), and its maximum entries per WAL group (up to the outstanding
+replication window (1–32,768 entries), each node's outstanding write limit
+(1–65,536), and its maximum entries per WAL group (up to the outstanding
 write limit). Defaults:
 
 ```toml
@@ -486,6 +486,77 @@ among completed runs:
 
 These are saturated loopback bursts with no client network hop; they do not
 measure sustained physical-network goodput or client latency.
+
+A v6 follow-up kept the 65,536-command UDP workload and used 32 MiB WAL
+segments. Ranges below cover two completed runs per setting:
+
+| Storage and pipeline | Committed entries/s | Admission-to-apply p99 |
+| --- | ---: | ---: |
+| Disk; 4,096 window, 8,192 writer credits, 2,048 max group, 1 ms delay | 146k–175k | 100–112 ms |
+| Memory writer; same pipeline (**non-durable control**) | 686k–772k | 20–23 ms |
+| Disk; 8,192 window, 16,384 writer credits, 8,192 max group, 1 ms delay | 273k | 125–131 ms |
+| Same wide disk pipeline, zero group delay | 251k–264k | 113–134 ms |
+| Same wide disk pipeline, 1 ms delay and `replicate_before_sync = true` | 259k–304k | 125–134 ms |
+
+The wide sync-first configuration roughly halved follower group counts from
+34–37 to 17–18 per burst (excluding the hard-state barrier). Checkpoint syncs
+accounted for 57–70% of the followers' measured time inside WAL groups at the
+wide setting; that fraction excludes queueing and time between groups.
+
+In a separate sweep with 524,288 queued 32-byte commands, 96 MiB segments,
+and the same three-node UDP loopback setup, all voters applied every command:
+
+| Replication window / writer credits / max group | Group delay | Committed entries/s | Payload Gbps | Admission-to-apply p50 / p99 |
+| --- | ---: | ---: | ---: | ---: |
+| 8,192 / 16,384 / 8,192 | 1 ms | 300k | 0.077 | 555 / 727 ms |
+| 16,384 / 32,768 / 16,384 | 1 ms | 592k | 0.152 | 306 / 397 ms |
+| 32,768 / 65,536 / 32,768 | 1 ms | 1.09M | 0.279 | 144 / 176 ms |
+| 32,768 / 65,536 / 32,768 | 4 ms | 1.17M | 0.301 | 104 / 139 ms |
+
+Each row is one sync-first run. At 1 ms, raising the window from 8,192 to
+32,768 reduced follower checkpoints from 130–131 to 36–37 per burst. The 4 ms
+profile uses the following opt-in settings:
+
+```toml
+[performance]
+replication_window = 32768
+wal_queue_entries = 65536
+wal_group_entries = 32768
+wal_group_delay_us = 4000
+udp_socket_buffer_bytes = 4194304
+```
+
+These are bulk settings: they increase the maximum outstanding work, and
+the group delay can increase low-load latency. Actual group fill and
+socket pressure will vary by workload, transport, and hardware.
+
+Short paced loopback runs with 192 MiB segments used two seconds of scheduled
+arrivals from a preallocated command buffer plus drain time. The timer starts
+at scheduled arrival inside the leader process and ends at leader apply:
+
+| Configuration | Offered entries/s | Committed entries/s through drain | Scheduled-arrival-to-apply p99 |
+| --- | ---: | ---: | ---: |
+| 8,192 window, 1 ms delay | 300k | 263k | 343 ms |
+| 32,768 window, 4 ms delay | 600k | 590k | 143 ms |
+| 32,768 window, 4 ms delay | 900k | 650k | 783 ms |
+
+One additional run offered 1M entries/s with the wide configuration. The
+leader had durably written all 2M entries but committed only 1.42M by the
+4.3-second node cutoff. A follow-up at the same offered load, with a
+6.1-second node cutoff, compared sync-first replication before and after
+coalescing cumulative replay ACKs and identical rejections emitted in a
+receive turn. With requested 4 MiB UDP buffers, the baseline leader committed
+509k of 2M entries; the updated cluster applied all 2M at **983k entries/s**
+with **79 ms** scheduled-arrival-to-apply p99. Combined follower sends fell
+from 1.93M to 65.7k, and the host-wide UDP socket-buffer drop count increased
+by 30.7k in the baseline and by zero in the updated run.
+
+With requested 512 KiB buffers, neither version completed within the cutoff.
+Coalescing still reduced combined follower sends from 1.66M to 63.4k; the
+leader reached 987k of 2M commits versus 887k before. Each comparison has one
+run per setting. These are local measurements with three processes sharing
+a filesystem; longer runs on physical nodes are needed to establish
+sustained throughput and latency.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

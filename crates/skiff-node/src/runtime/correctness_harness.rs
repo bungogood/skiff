@@ -588,6 +588,50 @@ fn duplicate_and_reordered_datagrams_are_idempotent() {
 }
 
 #[test]
+fn replaying_durable_entries_returns_one_cumulative_ack_per_receive_turn() {
+    let mut harness = Harness::new();
+    harness.elect_one().unwrap();
+    for command in [b"one", b"two", b"end"] {
+        harness.propose(1, command).unwrap();
+    }
+    harness.drain().unwrap();
+    let leader = harness.nodes.get_mut(&1).unwrap();
+    let append = |index: LogIndex| Message::AppendEntries {
+        term: 1,
+        prev_log_index: index - 1,
+        prev_log_term: u64::from(index > 1),
+        leader_commit: 3,
+        entry: Some(leader.node.log()[usize::try_from(index - 1).unwrap()].clone()),
+    };
+    let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
+    assert!(batch.try_push(&append(2)));
+    assert!(batch.try_push(&append(3)));
+    let (frame, _) = batch.finish();
+    let replay = [Datagram {
+        destination: harness.addresses[&2],
+        bytes: &frame,
+    }];
+    assert_eq!(leader.transport.try_send(&replay).unwrap(), 1);
+    assert_eq!(leader.transport.try_send(&replay).unwrap(), 1);
+    for packet in harness.network.pending() {
+        harness.network.deliver(packet.id).unwrap();
+    }
+    harness.poll(2).unwrap();
+
+    let replies = harness.pending();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].message,
+        Message::AppendResponse {
+            term: 1,
+            accepted: true,
+            match_index: 3,
+            retry_index: 4,
+        }
+    );
+}
+
+#[test]
 fn minority_partition_allows_majority_commit_and_healed_catch_up() {
     let mut harness = Harness::new();
     harness.campaign(1).unwrap();

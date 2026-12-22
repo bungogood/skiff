@@ -155,6 +155,8 @@ enum AppendRoute {
     Group(SocketAddr),
 }
 
+type AppendReply = (NodeId, Message);
+
 pub(crate) struct Runtime<
     T: DatagramTransport,
     S: Persistence,
@@ -395,12 +397,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_append = false;
         let mut saw_gap = false;
         let mut processed = 0;
+        let mut reply = None;
         while self.storage.ready() && processed < RECEIVE_BATCH {
             if let Some(effects) = self.node.resume_append() {
                 processed += 1;
                 saw_append = true;
-                self.observe_node_state();
-                self.execute_effects(effects.into())?;
+                self.execute_receive_effects(effects, &mut reply)?;
                 continue;
             }
             if let Some((from, appends)) = &mut self.inbound_appends {
@@ -412,7 +414,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 processed += 1;
                 saw_append = true;
                 self.telemetry.message_received();
-                self.deliver(Event::Received { from, message })?;
+                let effects = self.node.step(Event::Received { from, message });
+                self.execute_receive_effects(effects, &mut reply)?;
                 continue;
             }
             let Some(datagram) = self.inbound.pop_front() else {
@@ -449,15 +452,29 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            self.deliver(Event::Received { from, message })?;
+            let effects = self.node.step(Event::Received { from, message });
+            self.execute_receive_effects(effects, &mut reply)?;
         }
         if saw_append {
-            self.deliver(Event::ReportAppendProgress)?;
+            let effects = self.node.step(Event::ReportAppendProgress);
+            self.execute_receive_effects(effects, &mut reply)?;
         }
         if saw_gap {
-            self.deliver(Event::FlushRepairs)?;
+            let effects = self.node.step(Event::FlushRepairs);
+            self.execute_receive_effects(effects, &mut reply)?;
         }
+        self.flush_append_reply(&mut reply)?;
+        self.flush_outbound()?;
         Ok(full || processed == RECEIVE_BATCH)
+    }
+
+    fn execute_receive_effects(
+        &mut self,
+        effects: Vec<Effect>,
+        reply: &mut Option<AppendReply>,
+    ) -> Result<(), RuntimeError> {
+        self.observe_node_state();
+        self.queue_effects(effects.into(), Some(reply))
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
@@ -506,7 +523,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(true)
     }
 
-    fn execute_effects(&mut self, mut effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
+    fn execute_effects(&mut self, effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
+        self.queue_effects(effects, None)?;
+        self.flush_outbound()
+    }
+
+    fn queue_effects(
+        &mut self,
+        mut effects: VecDeque<Effect>,
+        mut receive_reply: Option<&mut Option<AppendReply>>,
+    ) -> Result<(), RuntimeError> {
         let mut pending = None;
         let mut recipients = Vec::new();
         while let Some(effect) = effects.pop_front() {
@@ -526,6 +552,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     Write::ReplaceSuffix(revision, entry)
                 }
                 Effect::Send { recipient, message } => {
+                    if let Some(reply) = receive_reply.as_deref_mut()
+                        && self.defer_append_reply(reply, recipient, &message)?
+                    {
+                        continue;
+                    }
                     self.queue_unicast(
                         recipient,
                         message,
@@ -536,6 +567,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     continue;
                 }
                 Effect::MulticastAppend(_) | Effect::MulticastRepair(_) => {
+                    if let Some(reply) = receive_reply.as_deref_mut() {
+                        self.flush_append_reply(reply)?;
+                    }
                     let TransportProfile::UdpMulticast { group } = self.profile else {
                         return Err(RuntimeError::new(
                             "multicast append requires a multicast group",
@@ -577,13 +611,68 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     continue;
                 }
             };
+            if write.is_barrier()
+                && let Some(reply) = receive_reply.as_deref_mut()
+            {
+                self.flush_append_reply(reply)?;
+            }
             if let Some(completion) = self.storage.submit(write)? {
                 effects.extend(self.node.step(completion.report(&self.telemetry)));
                 self.observe_node_state();
             }
         }
-        self.finish_append_packet(pending)?;
-        self.flush_outbound()
+        self.finish_append_packet(pending)
+    }
+
+    fn defer_append_reply(
+        &mut self,
+        reply: &mut Option<AppendReply>,
+        recipient: NodeId,
+        message: &Message,
+    ) -> Result<bool, RuntimeError> {
+        let Message::AppendResponse {
+            term,
+            accepted,
+            match_index,
+            ..
+        } = message
+        else {
+            self.flush_append_reply(reply)?;
+            return Ok(false);
+        };
+        if let Some((peer, previous @ Message::AppendResponse { .. })) = reply
+            && *peer == recipient
+        {
+            // Replays can produce one reply per entry. Keep identical replies
+            // once and retain the highest already-durable success in this term.
+            if previous == message {
+                return Ok(true);
+            }
+            if let Message::AppendResponse {
+                term: previous_term,
+                accepted: true,
+                match_index: previous_match,
+                ..
+            } = previous
+                && *accepted
+                && *previous_term == *term
+            {
+                if match_index > previous_match {
+                    *previous = message.clone();
+                }
+                return Ok(true);
+            }
+        }
+        self.flush_append_reply(reply)?;
+        *reply = Some((recipient, message.clone()));
+        Ok(true)
+    }
+
+    fn flush_append_reply(&mut self, reply: &mut Option<AppendReply>) -> Result<(), RuntimeError> {
+        if let Some((recipient, message)) = reply.take() {
+            self.route_unicast(&[recipient], encode(&message)?, false, 1)?;
+        }
+        Ok(())
     }
 
     fn queue_unicast(

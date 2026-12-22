@@ -12,7 +12,7 @@ use crate::telemetry::Telemetry;
 // Bounds all submitted writes, including the batch being synced and
 // completions the runtime has not processed yet.
 pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 64;
-pub(crate) const MAX_QUEUE_ENTRIES: usize = 16_384;
+pub(crate) const MAX_QUEUE_ENTRIES: usize = 65_536;
 
 pub(crate) enum Write {
     HardState(HardState),
@@ -21,7 +21,7 @@ pub(crate) enum Write {
 }
 
 impl Write {
-    fn is_barrier(&self) -> bool {
+    pub(super) fn is_barrier(&self) -> bool {
         match self {
             Self::Append(..) => false,
             Self::HardState(_) | Self::ReplaceSuffix(..) => true,

@@ -11,7 +11,7 @@ use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES};
 
-const MAX_REPLICATION_WINDOW: u16 = 8192;
+const MAX_REPLICATION_WINDOW: u16 = 32_768;
 const MAX_WAL_GROUP_DELAY_US: u64 = 10_000;
 
 #[derive(Debug, Deserialize)]
@@ -397,19 +397,19 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 1024\nwal_queue_entries = 4096\nwal_group_entries = 512\nwal_group_delay_us = 1000"
+            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 32768\nwal_queue_entries = 65536\nwal_group_entries = 32768\nwal_group_delay_us = 4000"
         ))
         .unwrap();
         config.validate().unwrap();
         assert!(config.performance.replicate_before_sync);
-        assert_eq!(config.performance.replication_window.get(), 1024);
-        assert_eq!(config.performance.wal_queue_entries.get(), 4096);
-        assert_eq!(config.performance.wal_group_entries.get(), 512);
-        assert_eq!(config.performance.wal_group_delay_us, 1000);
+        assert_eq!(config.performance.replication_window.get(), 32_768);
+        assert_eq!(config.performance.wal_queue_entries.get(), 65_536);
+        assert_eq!(config.performance.wal_group_entries.get(), 32_768);
+        assert_eq!(config.performance.wal_group_delay_us, 4000);
 
         for (key, invalid) in [
-            ("replication_window", 8193),
-            ("wal_queue_entries", 16_385),
+            ("replication_window", 32_769),
+            ("wal_queue_entries", 65_537),
             ("wal_group_entries", 65),
         ] {
             assert!(
