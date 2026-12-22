@@ -19,7 +19,7 @@ use super::{
 const MAX_REORDER_ENTRIES: u16 = 256;
 const MAX_REORDER_BYTES: usize = 256 * 1024;
 const MAX_GAP_REPAIR_ENTRIES: LogIndex = 16;
-const MAX_UNCOMMITTED_ENTRIES: LogIndex = 131_072;
+const MAX_UNCOMMITTED_ENTRIES: LogIndex = 1_048_576;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
@@ -108,6 +108,20 @@ impl FollowerProgress {
         }
     }
 
+    fn note_match(&mut self, through: LogIndex, leader_commit: LogIndex) {
+        self.matched_index = self.matched_index.max(through);
+        self.requested_commit = self.requested_commit.max(leader_commit);
+    }
+
+    fn wait_for_ack(&mut self, through: LogIndex) {
+        let indexes = &mut self.pending_ack_indexes;
+        if indexes.last().is_none_or(|&last| last < through) {
+            indexes.push(through);
+        } else if let Err(position) = indexes.binary_search(&through) {
+            indexes.insert(position, through);
+        }
+    }
+
     fn defer_append(&mut self, append: DeferredAppend) {
         let bytes = append.entry.command.len();
         if self.reordered.len() < usize::from(MAX_REORDER_ENTRIES)
@@ -129,6 +143,59 @@ pub(super) struct PendingReplacement {
 }
 
 impl Node {
+    /// Accepts an ordinary new entry from the already-established leader.
+    /// The caller must reserve write capacity and reset the election timer
+    /// on success, then report durability through the usual event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the unchanged message for processing with [`Self::step`] if
+    /// it needs term handling, repair, a barrier, or an immediate response.
+    pub fn accept_next_append(
+        &mut self,
+        from: NodeId,
+        message: Message,
+    ) -> Result<(LogRevision, Entry), Message> {
+        let Message::AppendEntries {
+            term,
+            prev_log_index,
+            prev_log_term,
+            leader_commit,
+            entry: Some(entry),
+        } = &message
+        else {
+            return Err(message);
+        };
+        if self.pending_write.is_some()
+            || *term == 0
+            || *term != self.hard_state.current_term
+            || *prev_log_index != self.last_log_index()
+            || self.log.term_at(*prev_log_index) != Some(*prev_log_term)
+            || prev_log_index.checked_add(1) != Some(entry.index)
+            || entry.term == 0
+            || entry.term > *term
+        {
+            return Err(message);
+        }
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            return Err(message);
+        };
+        if progress.leader != from {
+            return Err(message);
+        }
+        progress.note_match(entry.index, *leader_commit);
+        // The new index is beyond the log tail, so it cannot already be durable.
+        progress.wait_for_ack(entry.index);
+        self.log.push(entry.clone());
+        let Message::AppendEntries {
+            entry: Some(entry), ..
+        } = message
+        else {
+            unreachable!("validated next append");
+        };
+        Ok((self.log.revision, entry))
+    }
+
     pub(super) fn heartbeat_timeout(&mut self) -> Vec<Effect> {
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
@@ -187,7 +254,11 @@ impl Node {
         }
         let last = self.last_log_index();
         if prev_log_index > last {
-            let distance = LogIndex::from(self.replication_window.get().min(MAX_REORDER_ENTRIES));
+            let distance = LogIndex::from(
+                self.replication_window
+                    .get()
+                    .min(u32::from(MAX_REORDER_ENTRIES)),
+            );
             if let Some(entry) = entry
                 && prev_log_index.checked_add(1) == Some(entry.index)
                 && entry.index - last <= distance
@@ -315,8 +386,7 @@ impl Node {
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             unreachable!("append accepted without an active leader");
         };
-        progress.matched_index = progress.matched_index.max(through);
-        progress.requested_commit = progress.requested_commit.max(leader_commit);
+        progress.note_match(through, leader_commit);
         let mut effects = vec![Effect::ResetTimer(Timer::Election)];
         let matched = MatchedAppend {
             leader: progress.leader,
@@ -329,12 +399,7 @@ impl Node {
                 effects.extend(self.advance_follower_commit());
             }
             AppendAck::Wait => {
-                let indexes = &mut progress.pending_ack_indexes;
-                if indexes.last().is_none_or(|&last| last < through) {
-                    indexes.push(through);
-                } else if let Err(position) = indexes.binary_search(&through) {
-                    indexes.insert(position, through);
-                }
+                progress.wait_for_ack(through);
                 if let Some(entry) = new_entry {
                     effects.push(Effect::PersistLog {
                         revision: self.log.revision,

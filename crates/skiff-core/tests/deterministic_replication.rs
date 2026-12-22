@@ -114,6 +114,45 @@ fn follower_never_acknowledges_before_durability() {
 }
 
 #[test]
+fn in_order_append_fast_path_preserves_durable_ack_and_commit() {
+    let mut fast = follower();
+    let mut ordinary = follower();
+    let first = append(Some(entry(1)), 0);
+    assert_eq!(
+        fast.accept_next_append(1, first.clone()),
+        Err(first.clone())
+    );
+    receive(&mut fast, first.clone());
+    receive(&mut ordinary, first);
+
+    for index in 2..=4 {
+        let message = append(Some(entry(index)), 4);
+        assert_eq!(
+            fast.accept_next_append(3, message.clone()),
+            Err(message.clone())
+        );
+        assert_eq!(
+            fast.accept_next_append(1, message.clone()),
+            Ok((LogRevision::INITIAL, entry(index)))
+        );
+        receive(&mut ordinary, message);
+    }
+    assert_eq!(fast.log(), ordinary.log());
+    assert_eq!(fast.commit_index(), 0);
+    assert_eq!(
+        fast.step(Event::ReportAppendProgress),
+        ordinary.step(Event::ReportAppendProgress)
+    );
+    for through in [2, 4] {
+        assert_eq!(
+            fast.step(initial_durable(through)),
+            ordinary.step(initial_durable(through))
+        );
+        assert_eq!(fast.commit_index(), through);
+    }
+}
+
+#[test]
 fn conflicting_durable_suffix_requires_its_own_completion() {
     let mut node = follower();
     receive(&mut node, append(Some(entry(1)), 1));

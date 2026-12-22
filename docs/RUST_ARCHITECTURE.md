@@ -459,7 +459,11 @@ Set `replicate_before_sync = true` to test overlapping network replication with
 the leader's local sync, using the same window, WAL groups, and commit contract.
 
 `wal_group_delay_us` bounds how long the writer waits for another entry after
-starting a group, up to 10 ms. The optional socket buffer setting requests
+starting a group, up to 250 ms. For bulk profiles, the replication window and
+WAL queue allow up to 524,288 entries each; the group must fit in the queue.
+Large groups need enough replication and admission bytes to keep the writer
+fed, and a longer delay can increase commit latency when the group fills slowly.
+The optional socket buffer setting requests
 that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
@@ -620,6 +624,38 @@ final-sync WAL control measure bulk file writes and do not represent normal
 commit latency. The short 16 MiB burst was faster than the longer run.
 The WAL-only sweep allows groups larger than the current Raft flight limits
 can ordinarily supply for small commands.
+
+### Filling larger groups in Raft
+
+Three durable UDP unicast voters on Mac loopback processed 1,048,576
+queued 32-byte commands per trial. The old and new receive paths used the
+same settings within each row. The new path handles in-order appends from
+the established leader without allocating per-entry effects, and processes
+up to 256 receive work items per turn instead of 64. Latency is measured
+from admission to apply on the leader; ranges are from two trials.
+
+| WAL group cap and mode | Old commands/s | New commands/s | New p50 / p99 | New UDP buffer drops |
+| --- | ---: | ---: | ---: | ---: |
+| 2 MiB, sync-first | 1.22M | 1.31–1.34M | 40–41 / 56–67 ms | 0 |
+| 2 MiB, early replication | 1.24–1.34M | 1.42–1.45M | 32–34 / 48–52 ms | 0 |
+| 8 MiB, sync-first | 0.81–1.23M | 0.97–1.36M | 149–197 / 249–357 ms | 0 |
+| 16 MiB, early replication | 0.72–0.88M | 1.02–1.19M | 192–195 / 401–482 ms | 4,582–5,685 |
+
+The 8 and 16 MiB profiles used batched writer submissions and group delays
+of 60 and 150 ms, respectively (4 ms at 2 MiB). At 16 MiB the leader averaged
+12.8 MiB per checkpoint and spent 21–25 ms total inside checkpoint sync calls
+versus 400–416 ms with the faster 2 MiB early-replication profile. The 16 MiB
+profile sent 105–109 MB of encoded frames versus 71–72 MB at 2 MiB. Fewer syncs
+alone did not improve committed goodput under the larger burst and retry load.
+
+With two seconds of paced input at 1.0M commands/s, there were no UDP buffer
+drops. The 2 MiB early-replication profile applied all 2M commands at
+875k/s, including drain time, with scheduled-to-apply p50/p99 of 18/400 ms.
+The 16 MiB profile applied them at 904k/s with 135/402 ms latency. At 1.4M/s
+offered, the 2 MiB profile finished at 1.10M/s with 23/579 ms latency in one
+trial; the other reached 2.08M of 2.8M commits by the 4.7 s process deadline.
+These are in-process offered-load tests, with no external client or physical
+network.
 
 ### Batching the runtime-to-writer handoff
 

@@ -15,7 +15,7 @@ use crate::telemetry::Telemetry;
 // Bounds all submitted writes, including the batch being synced and
 // completions the runtime has not processed yet.
 pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 4096;
-pub(crate) const MAX_QUEUE_ENTRIES: usize = 65_536;
+pub(crate) const MAX_QUEUE_ENTRIES: usize = 524_288;
 const SUBMISSION_BATCH: usize = 64;
 
 #[derive(Clone, Copy)]

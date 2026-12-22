@@ -9,7 +9,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use core::num::{NonZeroU16, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{Effect, Entry, Event, HardState, LogIndex, LogRevision, Message, NodeId, Role, Term};
 use election::PendingHardState;
@@ -99,18 +99,18 @@ pub struct Node {
     role: RoleState,
     log: LogState,
     pending_write: Option<PendingWrite>,
-    replication_window: NonZeroU16,
+    replication_window: NonZeroU32,
     replication_window_bytes: u64,
     uncommitted_bytes: u64,
     multicast: Option<LiveStream>,
 }
 
 impl Node {
-    pub const DEFAULT_REPLICATION_WINDOW: NonZeroU16 = NonZeroU16::new(8).unwrap();
+    pub const DEFAULT_REPLICATION_WINDOW: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
     /// Sets the per-peer window and, in multicast mode, the live send window.
     #[must_use]
-    pub fn with_replication_window(mut self, window: NonZeroU16) -> Self {
+    pub fn with_replication_window(mut self, window: NonZeroU32) -> Self {
         self.replication_window = window;
         self
     }

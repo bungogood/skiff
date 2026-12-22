@@ -428,7 +428,7 @@ fn heartbeat_timeout_retransmits_a_lost_append() {
 
 #[test]
 fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
-    let window = 2u16.try_into().unwrap();
+    let window = 2u32.try_into().unwrap();
     let mut node = elect(
         Node::new(1, [2, 3])
             .unwrap()
@@ -498,7 +498,7 @@ fn gap_repair_is_bounded_and_does_not_advance_commit() {
         Node::new(1, [2, 3])
             .unwrap()
             .with_multicast_stream()
-            .with_replication_window(32u16.try_into().unwrap()),
+            .with_replication_window(32u32.try_into().unwrap()),
     );
     for _ in 0..32 {
         node.propose(Bytes::new()).unwrap();
@@ -613,7 +613,7 @@ fn inherited_suffix_does_not_block_a_new_terms_live_window() {
         )
         .unwrap()
         .with_multicast_stream()
-        .with_replication_window(2u16.try_into().unwrap()),
+        .with_replication_window(2u32.try_into().unwrap()),
     );
     for _ in 0..3 {
         node.propose(Bytes::new()).unwrap();

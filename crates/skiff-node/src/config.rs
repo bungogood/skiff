@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, max_wal_record_bytes};
 
-const MAX_REPLICATION_WINDOW: u16 = 32_768;
-const MAX_WAL_GROUP_DELAY_US: u64 = 10_000;
+const MAX_REPLICATION_WINDOW: u32 = 524_288;
+const MAX_WAL_GROUP_DELAY_US: u64 = 250_000;
 const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -93,7 +93,7 @@ impl Default for Timing {
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
     pub(crate) append_compression: AppendCompression,
-    pub(crate) replication_window: NonZeroU16,
+    pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
     pub(crate) uncommitted_bytes: NonZeroU64,
     pub(crate) wal_queue_entries: NonZeroUsize,
@@ -118,7 +118,7 @@ impl Default for Performance {
         Self {
             replicate_before_sync: false,
             append_compression: AppendCompression::Off,
-            replication_window: NonZeroU16::new(MAX_REPLICATION_WINDOW).unwrap(),
+            replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
             uncommitted_bytes: NonZeroU64::new(256 * 1024).unwrap(),
             wal_queue_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
@@ -450,7 +450,7 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 32768\nwal_queue_entries = 65536\nwal_group_entries = 32768\nwal_group_delay_us = 4000\nwal_prepare_ahead = true\nwal_batch_submissions = true\nappend_compression = \"lz4\""
+            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_entries = 524288\nwal_queue_bytes = 33556480\nwal_group_entries = 262144\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000\nwal_prepare_ahead = true\nwal_batch_submissions = true\nappend_compression = \"lz4\""
         ))
         .unwrap();
         config.validate().unwrap();
@@ -461,14 +461,14 @@ mod tests {
             config.performance.append_compression,
             super::AppendCompression::Lz4
         );
-        assert_eq!(config.performance.replication_window.get(), 32_768);
-        assert_eq!(config.performance.wal_queue_entries.get(), 65_536);
-        assert_eq!(config.performance.wal_group_entries.get(), 32_768);
-        assert_eq!(config.performance.wal_group_delay_us, 4000);
+        assert_eq!(config.performance.replication_window.get(), 524_288);
+        assert_eq!(config.performance.wal_queue_entries.get(), 524_288);
+        assert_eq!(config.performance.wal_group_entries.get(), 262_144);
+        assert_eq!(config.performance.wal_group_delay_us, 250_000);
 
         for (key, invalid) in [
-            ("replication_window", 32_769),
-            ("wal_queue_entries", 65_537),
+            ("replication_window", 524_289),
+            ("wal_queue_entries", 524_289),
             ("wal_group_entries", super::DEFAULT_QUEUE_ENTRIES + 1),
             ("replication_window_bytes", 67_108_865),
             ("uncommitted_bytes", 67_108_865),
@@ -483,6 +483,16 @@ mod tests {
                 toml::from_str(&format!("{UNICAST}\n[performance]\n{key} = {invalid}")).unwrap();
             assert!(too_large.validate().unwrap_err().contains(key));
         }
+        let too_slow: NodeConfig = toml::from_str(&format!(
+            "{UNICAST}\n[performance]\nwal_group_delay_us = 250001"
+        ))
+        .unwrap();
+        assert!(
+            too_slow
+                .validate()
+                .unwrap_err()
+                .contains("wal_group_delay_us")
+        );
     }
 
     #[test]

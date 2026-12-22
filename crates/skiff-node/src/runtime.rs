@@ -21,6 +21,7 @@ pub(crate) use persistence::{
 use persistence::{Persistence, Write};
 
 const RECEIVE_BATCH: usize = 64;
+const RECEIVE_WORK: usize = 256;
 const PROPOSAL_BATCH: usize = 256;
 const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
@@ -404,7 +405,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_gap = false;
         let mut processed = 0;
         let mut reply = None;
-        while self.storage.ready() && processed < RECEIVE_BATCH {
+        let mut reset_election = false;
+        while self.storage.ready() && processed < RECEIVE_WORK {
             if let Some(effects) = self.node.resume_append() {
                 processed += 1;
                 saw_append = true;
@@ -419,9 +421,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 processed += 1;
                 saw_append = true;
-                self.telemetry.message_received();
-                let effects = self.node.step(Event::Received { from, message });
-                self.execute_receive_effects(effects, &mut reply)?;
+                self.receive_message(from, message, &mut reply, &mut reset_election)?;
                 continue;
             }
             let Some(datagram) = self.inbound.pop_front() else {
@@ -451,15 +451,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if !appends.is_empty() {
                 self.inbound_appends = Some((from, appends.into_iter()));
             }
-            self.telemetry.message_received();
             if let Message::AppendEntries { .. } = message {
                 saw_append = true;
             }
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            let effects = self.node.step(Event::Received { from, message });
-            self.execute_receive_effects(effects, &mut reply)?;
+            self.receive_message(from, message, &mut reply, &mut reset_election)?;
+        }
+        if reset_election {
+            self.reset_election_timer(Instant::now());
+            self.observe_node_state();
         }
         self.storage.flush()?;
         if saw_append {
@@ -472,7 +474,31 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         self.flush_append_reply(&mut reply)?;
         self.flush_outbound()?;
-        Ok(full || processed == RECEIVE_BATCH)
+        Ok(full || processed == RECEIVE_WORK)
+    }
+
+    fn receive_message(
+        &mut self,
+        from: NodeId,
+        message: Message,
+        reply: &mut Option<AppendReply>,
+        reset_election: &mut bool,
+    ) -> Result<(), RuntimeError> {
+        self.telemetry.message_received();
+        match self.node.accept_next_append(from, message) {
+            Ok((revision, entry)) => {
+                *reset_election = true;
+                if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
+                    let effects = self.node.step(completion.report(&self.telemetry));
+                    self.execute_receive_effects(effects, reply)?;
+                }
+                Ok(())
+            }
+            Err(message) => {
+                let effects = self.node.step(Event::Received { from, message });
+                self.execute_receive_effects(effects, reply)
+            }
+        }
     }
 
     fn execute_receive_effects(
