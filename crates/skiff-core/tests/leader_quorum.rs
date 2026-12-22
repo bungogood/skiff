@@ -501,7 +501,7 @@ fn gap_repair_is_bounded_and_does_not_advance_commit() {
             .with_replication_window(32u32.try_into().unwrap()),
     );
     for _ in 0..32 {
-        node.propose(Bytes::new()).unwrap();
+        node.propose(Bytes::from_static(&[0; 118])).unwrap();
     }
     node.step(Event::LogDurable {
         revision: LogRevision::INITIAL,

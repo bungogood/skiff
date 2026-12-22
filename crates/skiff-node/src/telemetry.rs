@@ -21,6 +21,7 @@ struct Instruments {
     messages_received: Counter<u64>,
     datagrams_sent: Counter<u64>,
     paced_queue_drops: Counter<u64>,
+    priority_repairs_sent: Counter<u64>,
     oldest_sent_frame_age_ns: Histogram<u64>,
     receive_storage_blocked_ns: Counter<u64>,
     frame_bytes_sent: Counter<u64>,
@@ -116,6 +117,12 @@ impl Telemetry {
                 &meter,
                 "skiff.network.paced_queue.drops",
                 "Datagrams discarded because the paced UDP queue is full",
+                "{datagram}",
+            ),
+            priority_repairs_sent: counter(
+                &meter,
+                "skiff.network.gap_repairs.priority_sent",
+                "Gap repair datagrams accepted ahead of bulk replication",
                 "{datagram}",
             ),
             oldest_sent_frame_age_ns: duration_histogram(
@@ -273,6 +280,12 @@ impl Telemetry {
     pub(crate) fn paced_queue_drop(&self) {
         if let Some(inner) = &self.inner {
             inner.paced_queue_drops.add(1, &[]);
+        }
+    }
+
+    pub(crate) fn priority_repairs_sent(&self, count: usize) {
+        if let Some(inner) = &self.inner {
+            inner.priority_repairs_sent.add(as_u64(count), &[]);
         }
     }
 

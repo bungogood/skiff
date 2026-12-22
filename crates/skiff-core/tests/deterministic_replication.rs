@@ -84,6 +84,42 @@ fn buffered_appends_do_not_cross_a_term_change() {
 }
 
 #[test]
+fn a_discarded_out_of_order_append_still_reveals_a_gap() {
+    let mut node = follower();
+    let ahead = Entry {
+        index: 300,
+        term: 1,
+        command: Bytes::from_static(b"ahead"),
+    };
+    receive(&mut node, append(Some(ahead), 0));
+    assert!(node.log().is_empty());
+    assert!(node.resume_append().is_none());
+    assert_eq!(node.durable_index(), 0);
+    assert_eq!(
+        node.step(Event::ReportAppendProgress),
+        [Effect::Send {
+            recipient: 1,
+            message: Message::AppendGap {
+                term: 1,
+                first: 1,
+                through: 300,
+            },
+        }]
+    );
+    assert!(node.step(Event::ReportAppendProgress).is_empty());
+    receive(&mut node, append(None, 0));
+    let refreshed = node.step(Event::ReportAppendProgress);
+    assert!(refreshed.contains(&Effect::Send {
+        recipient: 1,
+        message: Message::AppendGap {
+            term: 1,
+            first: 1,
+            through: 300,
+        },
+    }));
+}
+
+#[test]
 fn follower_never_acknowledges_before_durability() {
     let mut node = follower();
     let effects = receive(&mut node, append(Some(entry(1)), 0));

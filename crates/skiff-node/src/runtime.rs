@@ -28,6 +28,7 @@ const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACED_OUTBOUND_DATAGRAMS: usize = 32_768;
 const PACED_SEND_BATCH: usize = 32;
+const PACED_PRIORITY_REPAIRS: usize = PACED_SEND_BATCH / 4;
 const PACED_FRAME_OVERHEAD: usize = 70;
 const MAX_DEFERRED_RETRIES: u8 = 3;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
@@ -162,6 +163,7 @@ struct Outbound {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OutboundKind {
     Append,
+    GapRepair,
     Heartbeat,
     Keepalive,
     Control,
@@ -171,6 +173,7 @@ struct UdpPacing {
     megabits_per_second: std::num::NonZeroU32,
     next_send: Instant,
     deferred_retries: u8,
+    priority_repairs_sent: usize,
 }
 
 impl UdpPacing {
@@ -223,6 +226,7 @@ pub(crate) struct Runtime<
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
     urgent_outbound: usize,
+    priority_repair_outbound: usize,
     udp_pacing: Option<UdpPacing>,
     profile: TransportProfile,
     election_min: Duration,
@@ -314,6 +318,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
             urgent_outbound: 0,
+            priority_repair_outbound: 0,
             udp_pacing: None,
             profile: config.transport_profile,
             election_min,
@@ -337,6 +342,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             megabits_per_second,
             next_send: Instant::now(),
             deferred_retries: 0,
+            priority_repairs_sent: 0,
         });
         self
     }
@@ -546,7 +552,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         if saw_gap {
             let effects = self.node.step(Event::FlushRepairs);
-            self.execute_receive_effects(effects, &mut reply)?;
+            self.queue_effects(effects.into(), Some(&mut reply), OutboundKind::GapRepair)?;
         }
         self.flush_append_reply(&mut reply)?;
         self.flush_outbound()?;
@@ -575,8 +581,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 Ok(())
             }
             Err(message) => {
+                let kind = if let Message::AppendGap { .. } = message {
+                    OutboundKind::GapRepair
+                } else {
+                    OutboundKind::Append
+                };
                 let effects = self.node.step(Event::Received { from, message });
-                self.execute_receive_effects(effects, reply)
+                self.observe_node_state();
+                self.queue_effects(effects.into(), Some(reply), kind)
             }
         }
     }
@@ -587,7 +599,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         reply: &mut Option<AppendReply>,
     ) -> Result<(), RuntimeError> {
         self.observe_node_state();
-        self.queue_effects(effects.into(), Some(reply))
+        self.queue_effects(effects.into(), Some(reply), OutboundKind::Append)
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
@@ -649,7 +661,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn execute_effects(&mut self, effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
-        self.queue_effects(effects, None)?;
+        self.queue_effects(effects, None, OutboundKind::Append)?;
         self.flush_outbound()
     }
 
@@ -657,6 +669,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         &mut self,
         mut effects: VecDeque<Effect>,
         mut receive_reply: Option<&mut Option<AppendReply>>,
+        append_kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
         let mut pending = None;
         let mut recipients = Vec::new();
@@ -668,7 +681,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 | Effect::MulticastAppend(_)
                 | Effect::MulticastRepair(_) => {}
-                _ => self.finish_append_packet(pending.take())?,
+                _ => self.finish_append_packet(pending.take(), append_kind)?,
             }
             let write = match effect {
                 Effect::PersistHardState(state) => Write::HardState(state),
@@ -688,6 +701,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         &mut effects,
                         &mut recipients,
                         &mut pending,
+                        append_kind,
                     )?;
                     continue;
                 }
@@ -718,7 +732,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     {
                         continue;
                     }
-                    self.finish_append_packet(pending.take())?;
+                    self.finish_append_packet(pending.take(), append_kind)?;
                     pending = Some((
                         route,
                         start_append_packet(message, self.append_compression)?,
@@ -753,7 +767,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.observe_node_state();
             }
         }
-        self.finish_append_packet(pending)
+        self.finish_append_packet(pending, append_kind)
     }
 
     fn defer_append_reply(
@@ -823,6 +837,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         effects: &mut VecDeque<Effect>,
         recipients: &mut Vec<NodeId>,
         pending: &mut Option<(AppendRoute, AppendBatch)>,
+        append_kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
         let Message::AppendEntries { entry, .. } = &message else {
             return self.queue_control(recipient, &message, OutboundKind::Control);
@@ -851,7 +866,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             recipients.clear();
             return Ok(());
         }
-        self.finish_append_packet(pending.take())?;
+        self.finish_append_packet(pending.take(), append_kind)?;
         *pending = Some((
             AppendRoute::Peers(std::mem::take(recipients)),
             start_append_packet(message, self.append_compression)?,
@@ -862,6 +877,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn finish_append_packet(
         &mut self,
         pending: Option<(AppendRoute, AppendBatch)>,
+        kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
         let Some((route, batch)) = pending else {
             return Ok(());
@@ -869,15 +885,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         for (frame, entries) in batch.finish() {
             match &route {
                 AppendRoute::Peers(peers) => {
-                    self.route_unicast(peers, frame, OutboundKind::Append, entries)?;
+                    self.route_unicast(peers, frame, kind, entries)?;
                 }
                 AppendRoute::Group(group) => {
-                    self.enqueue_packet(
-                        *group,
-                        frame,
-                        OutboundKind::Append,
-                        entries * self.peers.len(),
-                    )?;
+                    self.enqueue_packet(*group, frame, kind, entries * self.peers.len())?;
                 }
             }
         }
@@ -963,6 +974,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             {
                 self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
             }
+            if !sending_urgent && let Some(pacing) = &mut self.udp_pacing {
+                let repairs = sent.min(self.priority_repair_outbound);
+                self.priority_repair_outbound -= repairs;
+                if repairs != 0 {
+                    self.telemetry.priority_repairs_sent(repairs);
+                }
+                if repairs < sent {
+                    pacing.priority_repairs_sent = 0;
+                } else {
+                    pacing.priority_repairs_sent += repairs;
+                }
+            }
             self.outbound.drain(..sent);
             if sending_urgent {
                 self.urgent_outbound -= sent;
@@ -998,10 +1021,21 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let heartbeat = kind == OutboundKind::Heartbeat || kind == OutboundKind::Keepalive;
         let urgent = self.udp_pacing.is_some()
             && (kind == OutboundKind::Control || kind == OutboundKind::Keepalive);
+        let priority_repair = kind == OutboundKind::GapRepair
+            && self.udp_pacing.as_ref().is_some_and(|pacing| {
+                self.priority_repair_outbound + pacing.priority_repairs_sent
+                    < PACED_PRIORITY_REPAIRS
+            });
         let queued_at = self.telemetry.enabled().then(Instant::now);
         let (max_datagrams, max_bytes) = if self.udp_pacing.is_some() {
-            // Leave one batch of capacity for priority control messages.
-            let reserve = if urgent { 0 } else { PACED_SEND_BATCH };
+            // Preserve room for control and a bounded set of exact repairs.
+            let reserve = if urgent {
+                0
+            } else if priority_repair {
+                PACED_SEND_BATCH
+            } else {
+                PACED_SEND_BATCH + PACED_PRIORITY_REPAIRS
+            };
             (
                 MAX_PACED_OUTBOUND_DATAGRAMS - reserve,
                 MAX_PACED_OUTBOUND_BYTES - reserve * MAX_DATAGRAM_BYTES,
@@ -1048,19 +1082,61 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(());
         }
 
+        let Some(next_bytes) = self.reserve_outbound(frame.len(), max_datagrams, max_bytes)? else {
+            return Ok(());
+        };
+        let next_logical_deliveries = self
+            .outbound_logical_deliveries
+            .checked_add(logical_deliveries)
+            .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
+        let outbound = Outbound {
+            destination,
+            frame,
+            heartbeat,
+            logical_deliveries,
+            queued_at,
+        };
+        self.push_outbound(outbound, urgent, priority_repair);
+        self.outbound_bytes = next_bytes;
+        self.outbound_logical_deliveries = next_logical_deliveries;
+        self.observe_outbound_queue();
+        Ok(())
+    }
+
+    fn push_outbound(&mut self, outbound: Outbound, urgent: bool, priority_repair: bool) {
+        if urgent {
+            self.outbound.insert(self.urgent_outbound, outbound);
+            self.urgent_outbound += 1;
+        } else if priority_repair {
+            self.outbound.insert(
+                self.urgent_outbound + self.priority_repair_outbound,
+                outbound,
+            );
+            self.priority_repair_outbound += 1;
+        } else {
+            self.outbound.push_back(outbound);
+        }
+    }
+
+    fn reserve_outbound(
+        &mut self,
+        bytes: usize,
+        max_datagrams: usize,
+        max_bytes: usize,
+    ) -> Result<Option<usize>, RuntimeError> {
         // A large replication effect can exceed the queue even on a writable
         // socket. Send the queued prefix before applying the backlog limit.
         if self.outbound.len() >= max_datagrams
-            || self.outbound_bytes.saturating_add(frame.len()) > max_bytes
+            || self.outbound_bytes.saturating_add(bytes) > max_bytes
         {
             self.flush_outbound()?;
         }
-        let next_bytes = self.outbound_bytes.saturating_add(frame.len());
+        let next_bytes = self.outbound_bytes.saturating_add(bytes);
         if self.udp_pacing.is_some()
             && (self.outbound.len() >= max_datagrams || next_bytes > max_bytes)
         {
             self.telemetry.paced_queue_drop();
-            return Ok(());
+            return Ok(None);
         }
         if self.outbound.len() >= max_datagrams {
             return Err(RuntimeError::new(format!(
@@ -1073,27 +1149,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 "outbound byte limit exceeded: {next_bytes} > {max_bytes}"
             )));
         }
-        let next_logical_deliveries = self
-            .outbound_logical_deliveries
-            .checked_add(logical_deliveries)
-            .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
-        let outbound = Outbound {
-            destination,
-            frame,
-            heartbeat,
-            logical_deliveries,
-            queued_at,
-        };
-        if urgent {
-            self.outbound.insert(self.urgent_outbound, outbound);
-            self.urgent_outbound += 1;
-        } else {
-            self.outbound.push_back(outbound);
-        }
-        self.outbound_bytes = next_bytes;
-        self.outbound_logical_deliveries = next_logical_deliveries;
-        self.observe_outbound_queue();
-        Ok(())
+        Ok(Some(next_bytes))
     }
 
     fn observe_node_state(&self) {
@@ -1153,7 +1209,7 @@ mod tests {
 
     use super::{
         MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, OutboundKind,
-        PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
+        PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
     };
     use crate::telemetry::Telemetry;
 
@@ -1394,6 +1450,34 @@ mod tests {
         assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
         assert_eq!(pacing.heartbeat(false), Event::HeartbeatTimeout);
         assert_eq!(pacing.deferred_retries, 0);
+    }
+
+    #[test]
+    fn targeted_repairs_get_a_bounded_head_start() {
+        let destination = "127.0.0.1:9102".parse().unwrap();
+        let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 1 })
+            .with_udp_pacing(1000u32.try_into().unwrap());
+        runtime
+            .enqueue_packet(destination, vec![1].into(), OutboundKind::Append, 1)
+            .unwrap();
+        for _ in 0..PACED_PRIORITY_REPAIRS {
+            runtime
+                .enqueue_packet(destination, vec![2].into(), OutboundKind::GapRepair, 1)
+                .unwrap();
+        }
+        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS);
+        assert_eq!(runtime.outbound.back().unwrap().frame.as_ref(), [1]);
+        runtime.flush_outbound().unwrap();
+        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS - 1);
+        runtime
+            .enqueue_packet(destination, vec![3].into(), OutboundKind::GapRepair, 1)
+            .unwrap();
+        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS - 1);
+        assert_eq!(
+            runtime.outbound[PACED_PRIORITY_REPAIRS - 1].frame.as_ref(),
+            [1]
+        );
+        assert_eq!(runtime.outbound.back().unwrap().frame.as_ref(), [3]);
     }
 
     #[test]

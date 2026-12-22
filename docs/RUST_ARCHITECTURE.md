@@ -211,13 +211,19 @@ The leader probes for a common prefix on election when it has a retained log.
   command bytes. They resume these appends through the normal predecessor and
   persistence checks once the gap closes.
 - After a receive batch, a follower can request the missing range before its
-  first buffered entry. The leader serves at most 16 entries and one request
-  per peer between heartbeat ticks. In multicast mode, it unions requests from
+  first buffered entry. If it couldn't retain any of the later entries,
+  it can still request through the highest later index it observed. This
+  hint does not affect receipts, durability, or commit. The leader serves
+  one request per peer between heartbeat ticks, bounded by 2 KiB of nominal
+  replication bytes and 256 entries. With UDP pacing, up to eight exact
+  repair frames can move ahead of bulk sends before the next bulk frame
+  gets service. In multicast mode, the leader unions requests from
   the same receive batch and sends each requested index to the group once.
   In unicast mode, it sends repairs only to the requester. The range must be in the
-  active term, strictly above the peer's durable match, and already sent.
-  The normal heartbeat retry still covers lost repair traffic and losses
-  with no later buffered entry to reveal the gap.
+  active term, strictly above the peer's durable match, and already scheduled
+  for sending. An empty append lets the follower request a still-missing
+  range again. The normal heartbeat retry still covers losses with no
+  later entry at all to reveal the gap.
 
 [HovercRaft (EuroSys 2020)](https://marioskogias.github.io/docs/hovercraft.pdf)
 is a precedent for this split: HovercRaft++ uses a programmable switch to
@@ -799,6 +805,39 @@ at most 16 ms per follower. The prototype never read ahead while the
 followers were storage-gated and did not show a repeatable throughput win.
 The runtime only prefetches past a retained decoded tail when the writer
 is actually blocked. A stalled-writer test exercises that path directly.
+
+Exact periodic replay deduplication was also tested using the destination,
+term, and packet's log-index range. Suppressing a packet while an identical
+range was queued or had recently been accepted by UDP dropped 3–10.5k
+replay candidates in 16 MiB trials, but did not improve apply p99
+consistently and made both 2 MiB trials slower. It was not shipped. UDP
+acceptance is not evidence that the follower has the data, and equality
+of frame ranges does not identify all partially overlapping repairs.
+
+Priority alone sent no targeted repairs in an initial burst sweep. With
+index hints from discarded out-of-order packets, renewed requests on
+empty appends, and the byte-based repair cap, the 16 MiB multicast leader
+sent 17–26 priority repairs per trial. In two matched bursts per build,
+the old path reached 0.52–0.61M/s at 1.27–1.31 s p99; the new path reached
+0.60–0.77M/s at 0.89–1.34 s p99. The one 8 MiB comparison was slower with
+the new path (0.56 versus 0.74M/s), with similar p99. These are variable
+results, not an across-the-board throughput gain.
+
+A two-second open-loop multicast control at 1.30M commands/s offered
+used the same 2 MiB cap and 700 Mbps pacing target with both storage
+backends. Delivered goodput includes drain time; latency is measured
+from scheduled arrival to leader apply:
+
+| Storage | Leader applied goodput | p50 / p99 |
+| --- | ---: | ---: |
+| File WAL | 1.01–1.28M/s | 8–17 / 34–597 ms |
+| In-memory control | 1.16–1.30M/s | 4–5 / 13–248 ms |
+
+All leaders applied the full 2.6M commands. One file-backed follower
+was still at 0.96M and 1.39M applied at the two run deadlines; both
+memory-backed followers finished each run. The memory control removes
+WAL encoding, writes, and syncs, so the comparison measures the cost of
+the file-backed path in this VM, not the physical disk limit.
 
 ### Batching the runtime-to-writer handoff
 

@@ -18,7 +18,8 @@ use super::{
 
 const MAX_REORDER_ENTRIES: u16 = 256;
 const MAX_REORDER_BYTES: usize = 256 * 1024;
-const MAX_GAP_REPAIR_ENTRIES: LogIndex = 16;
+const MAX_GAP_REPAIR_ENTRIES: LogIndex = 256;
+const MAX_GAP_REPAIR_BYTES: u64 = 2 * 1024;
 const MAX_UNCOMMITTED_ENTRIES: LogIndex = 1_048_576;
 
 #[derive(Clone, Copy, Debug)]
@@ -83,6 +84,7 @@ pub(super) struct FollowerProgress {
     pub(super) pending_ack_indexes: Vec<LogIndex>,
     reported_receipt: LogIndex,
     reported_gap: LogIndex,
+    observed_ahead: LogIndex,
     reordered: BTreeMap<LogIndex, DeferredAppend>,
     reordered_bytes: usize,
 }
@@ -103,6 +105,7 @@ impl FollowerProgress {
             pending_ack_indexes: Vec::new(),
             reported_receipt: 0,
             reported_gap: 0,
+            observed_ahead: 0,
             reordered: BTreeMap::new(),
             reordered_bytes: 0,
         }
@@ -272,14 +275,18 @@ impl Node {
             );
             if let Some(entry) = entry
                 && prev_log_index.checked_add(1) == Some(entry.index)
-                && entry.index - last <= distance
                 && let RoleState::Follower(Some(progress)) = &mut self.role
             {
-                progress.defer_append(DeferredAppend {
-                    prev_log_term,
-                    leader_commit,
-                    entry,
-                });
+                // Even if the body is too far ahead to retain, it shows
+                // that the sender has reached beyond our missing prefix.
+                progress.observed_ahead = progress.observed_ahead.max(entry.index);
+                if entry.index - last <= distance {
+                    progress.defer_append(DeferredAppend {
+                        prev_log_term,
+                        leader_commit,
+                        entry,
+                    });
+                }
             }
             return self.reject_append(leader, last + 1);
         }
@@ -319,6 +326,13 @@ impl Node {
             ];
         }
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
+        if entry.is_none()
+            && let RoleState::Follower(Some(progress)) = &mut self.role
+        {
+            // A keepalive gives a new chance to ask for a gap if the
+            // previous request or repair was lost.
+            progress.reported_gap = 0;
+        }
         let new_entry = entry.filter(|entry| entry.index > self.last_log_index());
         if let Some(entry) = &new_entry {
             self.log.push(entry.clone());
@@ -382,6 +396,7 @@ impl Node {
         progress.pending_ack_indexes.clear();
         progress.reported_receipt = 0;
         progress.reported_gap = 0;
+        progress.observed_ahead = 0;
         progress.reordered.clear();
         progress.reordered_bytes = 0;
         self.finish_append(index, pending.leader_commit, None)
@@ -424,7 +439,8 @@ impl Node {
     }
 
     pub(super) fn report_append_progress(&mut self) -> Vec<Effect> {
-        let next = self.last_log_index().saturating_add(1);
+        let last = self.last_log_index();
+        let next = last.saturating_add(1);
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             return Vec::new();
         };
@@ -438,17 +454,22 @@ impl Node {
                 message: Message::AppendReceipt { term, through },
             });
         }
-        if let Some((&buffered, _)) = progress.reordered.first_key_value()
-            && next < buffered
-            && next > progress.reported_gap
-        {
+        // Prefer stopping before the first retained entry. If all later
+        // bodies were discarded, the observed index itself also needs repair.
+        let missing_through = progress
+            .reordered
+            .first_key_value()
+            .map_or(progress.observed_ahead, |(&buffered, _)| {
+                buffered.saturating_sub(1)
+            });
+        if missing_through > last && next > progress.reported_gap {
             progress.reported_gap = next;
             effects.push(Effect::Send {
                 recipient: progress.leader,
                 message: Message::AppendGap {
                     term,
                     first: next,
-                    through: buffered - 1,
+                    through: missing_through,
                 },
             });
         }
@@ -480,7 +501,11 @@ impl Node {
             return Vec::new();
         }
         progress.repaired_gap_this_tick = true;
-        let capped = through.min(first.saturating_add(MAX_GAP_REPAIR_ENTRIES - 1));
+        let capped = self.log.window_tip(
+            first - 1,
+            through.min(first.saturating_add(MAX_GAP_REPAIR_ENTRIES - 1)),
+            MAX_GAP_REPAIR_BYTES,
+        );
         if self.multicast.is_some() {
             progress.pending_gap = Some((first, capped));
             return Vec::new();
