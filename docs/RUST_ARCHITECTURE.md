@@ -277,6 +277,9 @@ and decoded messages are counted per turn. The same exporter publishes
 shutdown status and final progress before flushing. Without an OTLP
 endpoint, no exporter starts.
 
+Import the [Skiff Grafana dashboards](../examples/grafana/README.md) to
+see voter progress, WAL activity, and transport pressure together.
+
 Plot these gauges by `instance` together in Grafana:
 
 | Prometheus metric | What it measures |

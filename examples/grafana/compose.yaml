@@ -1,0 +1,16 @@
+name: skiff-observability
+
+services:
+  lgtm:
+    image: grafana/otel-lgtm
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "${SKIFF_OTLP_BIND:-127.0.0.1}:4318:4318"
+    volumes:
+      - lgtm-data:/data
+      - ./provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff.yaml:ro
+      - ./skiff-raft-progress.json:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff/skiff-raft-progress.json:ro
+      - ./skiff-wal-transport.json:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff/skiff-wal-transport.json:ro
+
+volumes:
+  lgtm-data:

@@ -1,0 +1,139 @@
+{
+  "uid": "skiff-wal-transport",
+  "title": "Skiff · WAL and transport",
+  "description": "WAL grouping and sync cost, encoded traffic, send queues, and backpressure.",
+  "tags": ["skiff", "performance"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "links": [{"title": "Raft progress", "type": "link", "url": "/d/skiff-raft-progress", "includeVars": true, "keepTime": true}],
+  "templating": {
+    "list": [
+      {"name": "prometheus", "label": "Metrics source", "type": "datasource", "query": "prometheus", "refresh": 1},
+      {
+        "name": "job", "label": "Cluster / run", "type": "query", "refresh": 1,
+        "datasource": {"type": "prometheus", "uid": "$prometheus"},
+        "query": "label_values(skiff_current_role, job)"
+      },
+      {"name": "window", "label": "Rate window", "type": "custom", "query": "1s,5s,15s,30s,1m,2m,5m", "current": {"text": "30s", "value": "30s"}}
+    ]
+  },
+  "panels": [
+    {
+      "id": 1, "title": "Durable WAL bandwidth", "type": "timeseries",
+      "description": "Encoded record bytes published by successful checkpoints, per voter. This includes WAL framing and is not the device's measured write bandwidth.",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "Bps", "min": 0, "custom": {"fillOpacity": 10}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_group_bytes_sum{job=\"$job\"}[$window])"}
+      ]
+    },
+    {
+      "id": 2, "title": "Encoded transport egress", "type": "timeseries",
+      "description": "Bits accepted by the transport, including replay and repair traffic but excluding outer headers. This is not NIC utilization.",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bps", "min": 0, "custom": {"fillOpacity": 10}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "8 * rate(skiff_network_frame_bytes_sent_total{job=\"$job\"}[$window])"}
+      ]
+    },
+    {
+      "id": 3, "title": "Actual WAL group size", "type": "timeseries",
+      "description": "Mean encoded bytes per completed group. Compare against the configured cap to see whether the group actually fills.",
+      "gridPos": {"x": 0, "y": 8, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_group_bytes_sum{job=\"$job\"}[$window]) / rate(skiff_wal_group_bytes_count{job=\"$job\"}[$window])"}
+      ]
+    },
+    {
+      "id": 4, "title": "WAL groups per second", "type": "timeseries",
+      "description": "Durable log groups completed per voter. Group completion counts do not include separate hard-state or rotation syncs.",
+      "gridPos": {"x": 8, "y": 8, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "cps", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_groups_total{job=\"$job\"}[$window])"}
+      ]
+    },
+    {
+      "id": 5, "title": "WAL checkpoint sync latency", "type": "timeseries",
+      "description": "Histogram estimates for the final checkpoint sync per WAL group. This does not include group formation or the wait for a durable quorum.",
+      "gridPos": {"x": 16, "y": 8, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ms", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} p50", "expr": "histogram_quantile(0.50, sum by(instance, le) (rate(skiff_wal_sync_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"},
+        {"refId": "B", "legendFormat": "{{instance}} p99", "expr": "histogram_quantile(0.99, sum by(instance, le) (rate(skiff_wal_sync_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"}
+      ]
+    },
+    {
+      "id": 6, "title": "Physical sends and logical deliveries", "type": "timeseries",
+      "description": "Compare actual transport datagrams with represented peer deliveries. One multicast frame may represent several deliveries; delivery itself is not confirmed here.",
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "cps", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} physical", "expr": "rate(skiff_network_datagrams_sent_total{job=\"$job\"}[$window])"},
+        {"refId": "B", "legendFormat": "{{instance}} logical", "expr": "rate(skiff_network_logical_deliveries_sent_total{job=\"$job\"}[$window])"}
+      ]
+    },
+    {
+      "id": 7, "title": "Outbound queue", "type": "timeseries",
+      "description": "Encoded bytes waiting in the runtime queue. This does not include data already handed to the kernel or buffered inside the TCP transport.",
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bytes", "min": 0, "custom": {"fillOpacity": 10}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_network_outbound_queued_bytes{job=\"$job\"}"}
+      ]
+    },
+    {
+      "id": 8, "title": "Outbound wait, oldest frame per send", "type": "timeseries",
+      "description": "p99 age of the oldest frame in each accepted transport send batch, from runtime enqueue to handoff. This is neither network latency nor a percentile over individual frames.",
+      "gridPos": {"x": 0, "y": 24, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ms", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "histogram_quantile(0.99, sum by(instance, le) (rate(skiff_network_outbound_oldest_sent_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"}
+      ]
+    },
+    {
+      "id": 9, "title": "Sender drops and priority repairs", "type": "timeseries",
+      "description": "Counts over the selected window: datagrams discarded by the paced sender queue and gap repairs given priority. Does not count kernel receive-buffer drops or all retry traffic.",
+      "gridPos": {"x": 8, "y": 24, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} sender drops", "expr": "increase(skiff_network_paced_queue_drops_total{job=\"$job\"}[$window]) or on(job, instance) (0 * skiff_current_role{job=\"$job\"})"},
+        {"refId": "B", "legendFormat": "{{instance}} priority repairs", "expr": "increase(skiff_network_gap_repairs_priority_sent_total{job=\"$job\"}[$window]) or on(job, instance) (0 * skiff_current_role{job=\"$job\"})"}
+      ]
+    },
+    {
+      "id": 10, "title": "Receive waiting on storage", "type": "timeseries",
+      "description": "Fraction of wall time spent in timed storage polls while Raft delivery was gated, broken down by reason. No series means no waits of that reason were recorded.",
+      "gridPos": {"x": 16, "y": 24, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} {{reason}}", "expr": "rate(skiff_network_receive_storage_blocked_nanoseconds_total{job=\"$job\"}[$window]) / 1e9"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,159 @@
+{
+  "uid": "skiff-raft-progress",
+  "title": "Skiff · Raft progress",
+  "description": "Quorum progress, follower catch-up, and the stage where a voter falls behind.",
+  "tags": ["skiff", "raft"],
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "timezone": "browser",
+  "refresh": "5s",
+  "time": {"from": "now-15m", "to": "now"},
+  "links": [{"title": "WAL and transport", "type": "link", "url": "/d/skiff-wal-transport", "includeVars": true, "keepTime": true}],
+  "templating": {
+    "list": [
+      {"name": "prometheus", "label": "Metrics source", "type": "datasource", "query": "prometheus", "refresh": 1},
+      {
+        "name": "job", "label": "Cluster / run", "type": "query", "refresh": 1,
+        "datasource": {"type": "prometheus", "uid": "$prometheus"},
+        "query": "label_values(skiff_current_role, job)"
+      },
+      {"name": "window", "label": "Rate window", "type": "custom", "query": "1s,5s,15s,30s,1m,2m,5m", "current": {"text": "30s", "value": "30s"}}
+    ]
+  },
+  "panels": [
+    {
+      "id": 1, "title": "Current leader", "type": "stat",
+      "description": "Only voters with a role sample newer than 15 seconds are shown. Multiple cards can appear around a leader change.",
+      "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "options": {"colorMode": "none", "graphMode": "none", "textMode": "name", "reduceOptions": {"calcs": ["lastNotNull"]}},
+      "targets": [
+        {"refId": "A", "instant": true, "legendFormat": "Voter {{instance}}", "expr": "(skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15)"}
+      ]
+    },
+    {
+      "id": 2, "title": "Voters reporting", "type": "stat",
+      "description": "Voters that exported a role sample in the last 15 seconds. This measures telemetry freshness, not quorum health.",
+      "gridPos": {"x": 6, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}},
+      "options": {"colorMode": "none", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
+      "targets": [
+        {"refId": "A", "instant": true, "expr": "count(time() - timestamp(skiff_current_role{job=\"$job\"}) < 15) or vector(0)"}
+      ]
+    },
+    {
+      "id": 3, "title": "Leader commit index", "type": "stat",
+      "description": "Highest quorum-committed index reported by a fresh leader sample.",
+      "gridPos": {"x": 12, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "locale", "decimals": 0}},
+      "options": {"colorMode": "none", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
+      "targets": [
+        {"refId": "A", "instant": true, "expr": "max(skiff_log_commit_index{job=\"$job\"} and on(job, instance) ((skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15)))"}
+      ]
+    },
+    {
+      "id": 4, "title": "Largest accepted-tail gap", "type": "stat",
+      "description": "Largest difference between leader commit and a reporting voter's accepted tail. Check sample age for voters that stopped exporting.",
+      "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "locale", "decimals": 0}},
+      "options": {"colorMode": "none", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
+      "targets": [
+        {"refId": "A", "instant": true, "expr": "max(clamp_min(max by(job) (skiff_log_commit_index{job=\"$job\"} and on(job, instance) ((skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15))) - on(job) group_right() (skiff_log_local_last_index{job=\"$job\"} and (time() - timestamp(skiff_log_local_last_index{job=\"$job\"}) < 15)), 0))"}
+      ]
+    },
+    {
+      "id": 5, "title": "Applied goodput", "type": "timeseries",
+      "description": "Slope of the applied index per voter. Do not sum voters: each applies the same replicated commands.",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "cps", "min": 0, "custom": {"fillOpacity": 10}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "clamp_min(deriv(skiff_log_apply_index{job=\"$job\"}[$window]), 0)"}
+      ]
+    },
+    {
+      "id": 6, "title": "Committed entries not yet accepted", "type": "timeseries",
+      "description": "Leader commit minus each voter's accepted tail. A growing gap is replication catch-up work; voters with stale progress samples are omitted.",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"fillOpacity": 10}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "clamp_min(max by(job) (skiff_log_commit_index{job=\"$job\"} and on(job, instance) ((skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15))) - on(job) group_right() (skiff_log_local_last_index{job=\"$job\"} and (time() - timestamp(skiff_log_local_last_index{job=\"$job\"}) < 15)), 0)"}
+      ]
+    },
+    {
+      "id": 7, "title": "Accepted, durable, and applied frontiers", "type": "timeseries",
+      "description": "Absolute indexes on every voter. Select a series in the legend to focus on a stage or voter.",
+      "gridPos": {"x": 0, "y": 12, "w": 24, "h": 9}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "custom": {"showPoints": "never"}}},
+      "options": {"legend": {"displayMode": "table", "placement": "right", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} accepted", "expr": "skiff_log_local_last_index{job=\"$job\"}"},
+        {"refId": "B", "legendFormat": "{{instance}} durable", "expr": "skiff_log_local_durable_index{job=\"$job\"}"},
+        {"refId": "C", "legendFormat": "{{instance}} applied", "expr": "skiff_log_apply_index{job=\"$job\"}"}
+      ]
+    },
+    {
+      "id": 8, "title": "Accepted entries awaiting durability", "type": "timeseries",
+      "description": "Accepted tail minus durable index, in entries. Compare this with the local WAL group size and replication window.",
+      "gridPos": {"x": 0, "y": 21, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "clamp_min(skiff_log_local_last_index{job=\"$job\"} - skiff_log_local_durable_index{job=\"$job\"}, 0)"}
+      ]
+    },
+    {
+      "id": 9, "title": "Commit and application backlogs", "type": "timeseries",
+      "description": "Durable minus known commit can be normal while waiting on a quorum or commit propagation. Known commit minus apply is local application work.",
+      "gridPos": {"x": 8, "y": 21, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} durable − commit", "expr": "clamp_min(skiff_log_local_durable_index{job=\"$job\"} - skiff_log_commit_index{job=\"$job\"}, 0)"},
+        {"refId": "B", "legendFormat": "{{instance}} commit − apply", "expr": "clamp_min(skiff_log_commit_index{job=\"$job\"} - skiff_log_apply_index{job=\"$job\"}, 0)"}
+      ]
+    },
+    {
+      "id": 10, "title": "Voter sample age", "type": "timeseries",
+      "description": "Time since the last role sample. During an outage, Prometheus can reuse old values until its lookback expires.",
+      "gridPos": {"x": 16, "y": 21, "w": 8, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s", "min": 0,
+          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 15}]},
+          "custom": {"thresholdsStyle": {"mode": "line"}}
+        }
+      },
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "time() - timestamp(skiff_current_role{job=\"$job\"})"}
+      ]
+    },
+    {
+      "id": 11, "title": "Role by voter", "type": "state-timeline",
+      "description": "Role changes and gaps in fresh telemetry. A paused voter stops reporting after the 15-second freshness cutoff.",
+      "gridPos": {"x": 0, "y": 29, "w": 24, "h": 5}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [{"type": "value", "options": {"0": {"text": "Follower", "color": "blue"}, "1": {"text": "Candidate", "color": "orange"}, "2": {"text": "Leader", "color": "green"}}}]
+        }
+      },
+      "options": {"mergeValues": true, "showValue": "auto", "legend": {"displayMode": "list", "placement": "bottom"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_current_role{job=\"$job\"} and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15)"}
+      ]
+    }
+  ]
+}
