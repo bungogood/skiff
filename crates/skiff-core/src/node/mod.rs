@@ -52,7 +52,7 @@ impl LogState {
     }
 
     fn entry_bytes(entry: &Entry) -> u64 {
-        // Charge the compact append record: entry term, length, and command.
+        // Charge an entry independently of how the transport packs it.
         10 + entry.command.len() as u64
     }
 

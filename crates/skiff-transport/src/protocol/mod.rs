@@ -2,7 +2,7 @@
 //!
 //! The common prefix is magic, version, kind, and term. The kind determines
 //! the fields that follow. A data frame carries one append or a contiguous
-//! run of length-prefixed entries under one header and checksum.
+//! run with a shared entry term and, when possible, an implicit command length.
 
 use bytes::{Buf, BufMut};
 use crc32c::crc32c;
@@ -19,14 +19,15 @@ pub const APPEND_OVERHEAD_BYTES: usize = COMMON_BYTES + 4 * INDEX_BYTES;
 pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
 
 const MAGIC: &[u8; 4] = b"SKIF";
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 const TAG_BYTES: usize = 6;
 const INDEX_BYTES: usize = size_of::<u64>();
 const CRC_BYTES: usize = size_of::<u32>();
 const COMMON_BYTES: usize = TAG_BYTES + INDEX_BYTES + CRC_BYTES;
 const LENGTH_BYTES: usize = size_of::<u16>();
 const BATCH_OVERHEAD: usize = COMMON_BYTES + 3 * INDEX_BYTES + LENGTH_BYTES;
-const RECORD_OVERHEAD: usize = INDEX_BYTES + LENGTH_BYTES;
+// Equal-size empty commands take no payload bytes; bound decode work separately.
+const MAX_BATCH_ENTRIES: u16 = 256;
 
 const REQUEST_VOTE: u8 = 1;
 const VOTE_GRANTED: u8 = 2;
@@ -37,7 +38,10 @@ const APPEND_ACCEPTED: u8 = 6;
 const APPEND_REJECTED: u8 = 7;
 const APPEND_RECEIPT: u8 = 8;
 const APPEND_GAP: u8 = 9;
-const DATA_BATCH: u8 = 10;
+const DATA_BATCH_CURRENT_FIXED: u8 = 10;
+const DATA_BATCH_CURRENT_VARIABLE: u8 = 11;
+const DATA_BATCH_INHERITED_FIXED: u8 = 12;
+const DATA_BATCH_INHERITED_VARIABLE: u8 = 13;
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 /// A protocol encoding or validation error.
@@ -182,8 +186,8 @@ fn encode_body(message: &Message, bytes: &mut Vec<u8>) {
 pub struct AppendBatch {
     first: Message,
     last_index: u64,
-    last_term: u64,
     count: u16,
+    variable_lengths: bool,
     bytes: Vec<u8>,
 }
 
@@ -210,8 +214,8 @@ impl AppendBatch {
         }
         Ok(Self {
             last_index: entry.index,
-            last_term: entry.term,
             count: 1,
+            variable_lengths: false,
             bytes: Vec::new(),
             first,
         })
@@ -239,42 +243,61 @@ impl AppendBatch {
         else {
             return false;
         };
+        let inherited = first.term != *term;
+        let overhead = BATCH_OVERHEAD + usize::from(inherited) * INDEX_BYTES;
+        let variable = self.variable_lengths || entry.command.len() != first.command.len();
         let used = if self.count == 1 {
-            BATCH_OVERHEAD + RECORD_OVERHEAD + first.command.len()
+            overhead + first.command.len()
         } else {
             self.bytes.len() + CRC_BYTES
         };
+        let promote = variable && !self.variable_lengths;
+        let previous_lengths = usize::from(promote) * usize::from(self.count) * LENGTH_BYTES;
+        let record_prefix = usize::from(variable) * LENGTH_BYTES;
         if term != next_term
             || leader_commit != next_commit
             || *next_prev != self.last_index
-            || *next_prev_term != self.last_term
+            || *next_prev_term != first.term
+            || entry.term != first.term
+            || self.count == MAX_BATCH_ENTRIES
             || self.last_index.checked_add(1) != Some(entry.index)
             || MAX_DATAGRAM_BYTES
-                .checked_sub(used + RECORD_OVERHEAD)
+                .checked_sub(used + previous_lengths + record_prefix)
                 .is_none_or(|remaining| entry.command.len() > remaining)
         {
             return false;
         }
+        let kind = match (inherited, variable) {
+            (false, false) => DATA_BATCH_CURRENT_FIXED,
+            (false, true) => DATA_BATCH_CURRENT_VARIABLE,
+            (true, false) => DATA_BATCH_INHERITED_FIXED,
+            (true, true) => DATA_BATCH_INHERITED_VARIABLE,
+        };
         if self.count == 1 {
             self.bytes = Vec::with_capacity(MAX_DATAGRAM_BYTES);
-            encode_header(&mut self.bytes, DATA_BATCH, *term);
+            encode_header(&mut self.bytes, kind, *term);
             self.bytes.put_u64(*prev_log_index);
             self.bytes.put_u64(*prev_log_term);
             self.bytes.put_u64(*leader_commit);
             self.bytes.put_u16(0); // Filled at finish.
-            Self::put_record(&mut self.bytes, first);
+            if inherited {
+                self.bytes.put_u64(first.term);
+            }
+            put_command(&mut self.bytes, &first.command, variable);
+        } else if promote {
+            add_command_lengths(
+                &mut self.bytes,
+                overhead - CRC_BYTES,
+                first.command.len(),
+                self.count,
+            );
+            self.bytes[TAG_BYTES - 1] = kind;
         }
-        Self::put_record(&mut self.bytes, entry);
+        put_command(&mut self.bytes, &entry.command, variable);
+        self.variable_lengths = variable;
         self.last_index = entry.index;
-        self.last_term = entry.term;
         self.count += 1;
         true
-    }
-
-    fn put_record(bytes: &mut Vec<u8>, entry: &Entry) {
-        bytes.put_u64(entry.term);
-        bytes.put_u16(u16::try_from(entry.command.len()).expect("command fits the MTU"));
-        bytes.extend_from_slice(&entry.command);
     }
 
     /// Returns the packet and the number of logical appends it carries.
@@ -291,6 +314,28 @@ impl AppendBatch {
         self.bytes[count_offset..count_offset + LENGTH_BYTES]
             .copy_from_slice(&self.count.to_be_bytes());
         (finish_frame(self.bytes), usize::from(self.count))
+    }
+}
+
+fn put_command(bytes: &mut Vec<u8>, command: &[u8], variable: bool) {
+    if variable {
+        bytes.put_u16(u16::try_from(command.len()).expect("command fits the MTU"));
+    }
+    bytes.extend_from_slice(command);
+}
+
+fn add_command_lengths(bytes: &mut Vec<u8>, start: usize, len: usize, count: u16) {
+    let count = usize::from(count);
+    let length = u16::try_from(len)
+        .expect("command fits the MTU")
+        .to_be_bytes();
+    bytes.resize(bytes.len() + count * LENGTH_BYTES, 0);
+    // Move backwards so inserting a length never overwrites an unread command.
+    for offset in (0..count).rev() {
+        let command = start + offset * len;
+        let target = command + offset * LENGTH_BYTES;
+        bytes.copy_within(command..command + len, target + LENGTH_BYTES);
+        bytes[target..target + LENGTH_BYTES].copy_from_slice(&length);
     }
 }
 
@@ -326,10 +371,14 @@ pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
         return Err(Error::Checksum);
     }
     let kind = bytes[TAG_BYTES - 1];
-    if kind == DATA_BATCH {
-        return decode_batch(&frame, payload_end);
-    }
-    decode_single(frame, kind, payload_end).map(|message| (message, Vec::new()))
+    let (inherited, variable) = match kind {
+        DATA_BATCH_CURRENT_FIXED => (false, false),
+        DATA_BATCH_CURRENT_VARIABLE => (false, true),
+        DATA_BATCH_INHERITED_FIXED => (true, false),
+        DATA_BATCH_INHERITED_VARIABLE => (true, true),
+        _ => return decode_single(frame, kind, payload_end).map(|message| (message, Vec::new())),
+    };
+    decode_batch(&frame, payload_end, inherited, variable)
 }
 
 fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, Error> {
@@ -406,8 +455,13 @@ fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, 
     }
 }
 
-fn decode_batch(frame: &Frame, payload_end: usize) -> Result<(Message, Vec<Message>), Error> {
-    if frame.len() < BATCH_OVERHEAD + 2 * RECORD_OVERHEAD {
+fn decode_batch(
+    frame: &Frame,
+    payload_end: usize,
+    inherited: bool,
+    variable: bool,
+) -> Result<(Message, Vec<Message>), Error> {
+    if frame.len() < BATCH_OVERHEAD + usize::from(inherited) * INDEX_BYTES {
         return Err(Error::InvalidLength);
     }
     let mut payload = &frame.as_ref()[TAG_BYTES..payload_end];
@@ -415,16 +469,32 @@ fn decode_batch(frame: &Frame, payload_end: usize) -> Result<(Message, Vec<Messa
     let mut prev_log_index = payload.get_u64();
     let mut prev_log_term = payload.get_u64();
     let leader_commit = payload.get_u64();
-    let count = usize::from(payload.get_u16());
-    if count < 2 || count > payload.len() / RECORD_OVERHEAD {
+    let count = payload.get_u16();
+    if !(2..=MAX_BATCH_ENTRIES).contains(&count) {
         return Err(Error::InvalidLength);
     }
-    let mut read_record = || {
-        if payload.len() < RECORD_OVERHEAD {
+    let entry_term = if inherited { payload.get_u64() } else { term };
+    let count = usize::from(count);
+    let fixed_len = if variable {
+        if count * LENGTH_BYTES > payload.len() {
             return Err(Error::InvalidLength);
         }
-        let entry_term = payload.get_u64();
-        let len = usize::from(payload.get_u16());
+        None
+    } else {
+        if !payload.len().is_multiple_of(count) {
+            return Err(Error::InvalidLength);
+        }
+        Some(payload.len() / count)
+    };
+    let mut read_record = || {
+        let len = if let Some(len) = fixed_len {
+            len
+        } else {
+            if payload.len() < LENGTH_BYTES {
+                return Err(Error::InvalidLength);
+            }
+            usize::from(payload.get_u16())
+        };
         if payload.len() < len {
             return Err(Error::InvalidLength);
         }

@@ -85,7 +85,7 @@ successful reply for the replacement until storage confirms that entry.
 `DatagramTransport` is the runtime's message-oriented interface. UDP,
 length-prefixed TCP, and the simulator deliver the same complete frames.
 
-The v6 codec uses a 14-byte common prefix (magic, version, kind, and term), the
+The v7 codec uses a 14-byte common prefix (magic, version, kind, and leader term), the
 fields specific to the message kind, then a 4-byte CRC32C. The kind also
 distinguishes heartbeats from entries with empty commands, and carries vote and
 append response outcomes. An entry's index is its checked predecessor index
@@ -93,23 +93,31 @@ plus one; its term must still be sent because it can differ from the leader's
 term. UDP supplies the frame size, and TCP supplies a two-byte outer length;
 in a single-entry frame the command extends from the append fields to the CRC.
 
-| UDP payload | Wire v6 |
+| UDP payload | Wire v7 |
 | --- | ---: |
 | Vote response | 18 B |
 | Receipt | 26 B |
 | Vote request, durable append response, or gap request | 34 B |
 | Heartbeat | 42 B |
 | Single-entry append | 50 B + command |
-| Batched append | 44 B + 10 B per entry + commands |
+| Fixed-size batch, current term | 44 B + commands |
+| Variable-size batch, current term | 44 B + 2 B per entry + commands |
+| Batch of inherited entries | Same layout + one 8 B entry term |
 
 Following [MoldUDP64]’s whole-record packing, a batch shares the starting
-predecessor, leader term, commit watermark, and record count. Each record carries
-its term and command length; indexes follow from their position. A 1,430-byte
-packet holds 33 commands of 32 bytes each. The runtime opportunistically packs
-consecutive live and repair appends with the same route; it adds no batching
-timer. A receiver validates the whole frame and feeds its records, in order,
-through the usual Raft and persistence path. Large records use single-entry
-frames.
+predecessor, leader term, commit watermark, and record count. Indexes follow
+from their position. All entries in a batch have the same 64-bit term, using
+the leader term for current entries and one explicit term for inherited runs.
+Equal-size commands infer their length from the payload size and count.
+When a length changes, the encoder adds two-byte command lengths if the
+records still fit. The batch is bounded to 256 entries even for empty
+commands. Current-term packets can hold 44 commands of 32 bytes (1,452 UDP
+payload bytes), up from 33 in v6.
+
+The runtime packs consecutive live and repair appends with the same route
+until a term change, metadata change, or the MTU closes the frame. It adds no
+batching timer. A receiver validates the whole frame before feeding its
+entries through the usual Raft and persistence path.
 
 [MoldUDP64]: https://www.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/moldudp64.pdf
 
@@ -391,10 +399,11 @@ heartbeat_ms = 100
 ```
 
 `[performance]` sets separate byte budgets for the network, leader
-admission, and disk. The replication window counts the 10-byte packed
-record prefix plus command bytes ahead of each peer's durable match
+admission, and disk. The replication window charges a fixed 10 bytes
+plus the command size ahead of each peer's durable match
 (ahead of quorum commit for multicast live data). It does not charge packet
-headers or retries. `uncommitted_bytes` uses the same charge ahead of quorum
+headers or retries, and is independent of wire packing.
+`uncommitted_bytes` uses the same charge ahead of quorum
 commit. A new leader can admit one current-term entry past a full inherited
 suffix so it can reestablish commit. An otherwise empty window can admit
 one entry larger than its byte budget.
@@ -719,6 +728,15 @@ leader reached 987k of 2M commits versus 887k before. Each comparison has one
 run per setting. These are local measurements with three processes sharing
 a filesystem; longer runs on physical nodes are needed to establish
 sustained throughput and latency.
+
+A matched v6/v7 comparison used two 524,288-command bursts of 32-byte
+commands per wire version, with three UDP unicast voters on Mac loopback.
+The durable runs used the wide byte profile, 128 MiB segments, and sync-first
+replication. With v7, median leader sends through final apply fell from
+**33,723 to 25,457 frames** (~25%) and from **48.1 to 36.8 MB** of encoded
+frame bytes (~23%), including control and retries. The median durable rate
+stayed around **1.14M entries/s**; the non-durable memory-writer control
+rose from **1.13M to 1.28M entries/s**.
 
 For multicast, set the top-level `bind` to `"0.0.0.0:9000"` and add this
 table:

@@ -1252,7 +1252,7 @@ mod tests {
 
         assert_eq!(runtime.outbound.len(), 6);
         assert_eq!(runtime.outbound_logical_deliveries, 150);
-        for (packet, count) in runtime.outbound.iter().zip([33, 33, 33, 17, 17, 17]) {
+        for (packet, count) in runtime.outbound.iter().zip([44, 44, 44, 6, 6, 6]) {
             assert_eq!(packet.logical_deliveries, count);
             assert_eq!(
                 protocol::decode_packet(packet.frame.clone())

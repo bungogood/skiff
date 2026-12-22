@@ -184,7 +184,7 @@ fn largest_single_entry_command_fills_the_datagram() {
         prev_log_index: 11,
         prev_log_term: 9,
         leader_commit: 10,
-        entry: Some(entry(12, 9, b"")),
+        entry: Some(entry(12, 9, b"wide")),
     }));
     assert_eq!(batch.finish(), (encoded.clone(), 1));
     assert_eq!(decode(encoded).unwrap(), message);
@@ -197,30 +197,109 @@ fn datagram_and_single_command_limits_fit_ipv6_mtu() {
 }
 
 #[test]
-fn packs_33_small_commands_and_preserves_per_entry_terms() {
-    let messages: Vec<_> = (1..=34)
+fn packs_44_small_commands_with_one_term_and_implicit_lengths() {
+    let messages: Vec<_> = (1..=45)
         .map(|index| Message::AppendEntries {
             term: 9,
             prev_log_index: index - 1,
-            prev_log_term: (index - 1) / 10,
+            prev_log_term: if index == 1 { 0 } else { 9 },
             leader_commit: 7,
-            entry: Some(entry(index, index / 10, &[0xab; 32])),
+            entry: Some(entry(index, 9, &[u8::try_from(index).unwrap(); 32])),
         })
         .collect();
     let mut batch = AppendBatch::new(messages[0].clone()).unwrap();
-    for message in &messages[1..33] {
+    for message in &messages[1..44] {
         assert!(batch.try_push(message));
     }
-    assert!(!batch.try_push(&messages[33]));
+    assert!(!batch.try_push(&messages[44]));
     let (encoded, count) = batch.finish();
-    assert_eq!(count, 33);
-    assert_eq!(encoded.len(), 1_430);
+    assert_eq!(count, 44);
+    assert_eq!(encoded.len(), MAX_DATAGRAM_BYTES);
     let (first, rest) = decode_packet(encoded).unwrap();
     assert!(
         std::iter::once(first)
             .chain(rest)
-            .eq(messages[..33].iter().cloned())
+            .eq(messages[..44].iter().cloned())
     );
+}
+
+#[test]
+fn switching_to_variable_lengths_keeps_every_command() {
+    let messages = [b"red".as_slice(), b"dry", b"", b"potato"]
+        .into_iter()
+        .enumerate()
+        .map(|(offset, command)| Message::AppendEntries {
+            term: 9,
+            prev_log_index: offset as u64,
+            prev_log_term: if offset == 0 { 0 } else { 9 },
+            leader_commit: 0,
+            entry: Some(entry(offset as u64 + 1, 9, command)),
+        })
+        .collect::<Vec<_>>();
+    let mut batch = AppendBatch::new(messages[0].clone()).unwrap();
+    for message in &messages[1..] {
+        assert!(batch.try_push(message));
+    }
+    let (frame, count) = batch.finish();
+    assert_eq!(count, 4);
+    assert_eq!(frame.len(), 44 + 4 * 2 + 12);
+    let malformed = edit(frame.clone(), |bytes| {
+        bytes[40..42].copy_from_slice(&u16::MAX.to_be_bytes());
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
+    let (first, rest) = decode_packet(frame).unwrap();
+    assert!(std::iter::once(first).chain(rest).eq(messages));
+}
+
+#[test]
+fn inherited_batches_preserve_the_full_term_and_split_at_term_changes() {
+    let old_term = 1 << 40;
+    let leader_term = old_term + 1;
+    let append = |index, prev_log_term, entry_term, command: &[u8]| Message::AppendEntries {
+        term: leader_term,
+        prev_log_index: index - 1,
+        prev_log_term,
+        leader_commit: 1,
+        entry: Some(entry(index, entry_term, command)),
+    };
+    for command in [b"a".as_slice(), b"bc"] {
+        let first = append(2, old_term - 1, old_term, b"a");
+        let second = append(3, old_term, old_term, command);
+        let mut batch = AppendBatch::new(first.clone()).unwrap();
+        assert!(batch.try_push(&second));
+        assert!(!batch.try_push(&append(4, old_term, leader_term, b"d")));
+        let (encoded, count) = batch.finish();
+        assert_eq!(count, 2);
+        let length_prefixes = if command.len() == 1 { 0 } else { 4 };
+        assert_eq!(encoded.len(), 44 + 8 + length_prefixes + 1 + command.len());
+        assert_eq!(decode_packet(encoded).unwrap(), (first, vec![second]));
+    }
+}
+
+#[test]
+fn compact_empty_commands_cannot_expand_an_unbounded_number_of_records() {
+    let append = |index| Message::AppendEntries {
+        term: 9,
+        prev_log_index: index - 1,
+        prev_log_term: 9,
+        leader_commit: 0,
+        entry: Some(entry(index, 9, b"")),
+    };
+    let mut batch = AppendBatch::new(append(1)).unwrap();
+    for index in 2..=256 {
+        assert!(batch.try_push(&append(index)));
+    }
+    assert!(!batch.try_push(&append(257)));
+    let (frame, count) = batch.finish();
+    assert_eq!(count, 256);
+    assert_eq!(frame.len(), 44);
+    assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
+    let malformed = edit(frame, |bytes| {
+        bytes[38..40].copy_from_slice(&u16::MAX.to_be_bytes());
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
 }
 
 #[test]
