@@ -67,6 +67,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         telemetry.clone(),
     )?;
+    if let Some(rate) = config.performance.udp_pace_mbps {
+        runtime = runtime.with_udp_pacing(rate);
+    }
     if let Transport::UdpMulticast {
         repair: Some(repair),
         ..

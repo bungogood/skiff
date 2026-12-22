@@ -25,6 +25,10 @@ const RECEIVE_WORK: usize = 256;
 const PROPOSAL_BATCH: usize = 256;
 const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
+const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PACED_OUTBOUND_DATAGRAMS: usize = 32_768;
+const PACED_SEND_BATCH: usize = 32;
+const PACED_FRAME_OVERHEAD: usize = 70;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +157,18 @@ struct Outbound {
     logical_deliveries: usize,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutboundKind {
+    Append,
+    Heartbeat,
+    Control,
+}
+
+struct UdpPacing {
+    megabits_per_second: std::num::NonZeroU32,
+    next_send: Instant,
+}
+
 #[derive(PartialEq)]
 enum AppendRoute {
     Peers(Vec<NodeId>),
@@ -182,6 +198,8 @@ pub(crate) struct Runtime<
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
+    urgent_outbound: usize,
+    udp_pacing: Option<UdpPacing>,
     profile: TransportProfile,
     election_min: Duration,
     election_span_ms: u128,
@@ -271,6 +289,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
+            urgent_outbound: 0,
+            udp_pacing: None,
             profile: config.transport_profile,
             election_min,
             election_span_ms,
@@ -286,6 +306,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             .node_state(&runtime.node, runtime.node.applied_index());
         runtime.telemetry.outbound_queue(0, 0, 0);
         Ok(runtime)
+    }
+
+    pub(crate) fn with_udp_pacing(mut self, megabits_per_second: std::num::NonZeroU32) -> Self {
+        self.udp_pacing = Some(UdpPacing {
+            megabits_per_second,
+            next_send: Instant::now(),
+        });
+        self
     }
 
     pub(crate) fn with_repair_group(
@@ -374,9 +402,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             {
                 continue;
             }
-            let wait = end.map_or(IDLE_SLEEP, |deadline| {
+            let mut wait = end.map_or(IDLE_SLEEP, |deadline| {
                 IDLE_SLEEP.min(deadline.saturating_duration_since(Instant::now()))
             });
+            if let Some(pacing) = &self.udp_pacing
+                && self.outbound.len() > self.urgent_outbound
+                && let Some(until_send) = pacing.next_send.checked_duration_since(Instant::now())
+            {
+                wait = wait.min(until_send);
+            }
             self.poll_storage(wait)?;
         }
     }
@@ -706,7 +740,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn flush_append_reply(&mut self, reply: &mut Option<AppendReply>) -> Result<(), RuntimeError> {
         if let Some((recipient, message)) = reply.take() {
-            self.route_unicast(&[recipient], encode(&message)?, false, 1)?;
+            self.route_unicast(&[recipient], encode(&message)?, OutboundKind::Control, 1)?;
         }
         Ok(())
     }
@@ -720,7 +754,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         pending: &mut Option<(AppendRoute, AppendBatch)>,
     ) -> Result<(), RuntimeError> {
         let Message::AppendEntries { entry, .. } = &message else {
-            return self.route_unicast(&[recipient], encode(&message)?, false, 1);
+            return self.route_unicast(&[recipient], encode(&message)?, OutboundKind::Control, 1);
         };
         recipients.push(recipient);
         while let Some(Effect::Send { message: next, .. }) = effects.front() {
@@ -733,7 +767,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             recipients.push(recipient);
         }
         if entry.is_none() {
-            self.route_unicast(recipients, encode(&message)?, true, 1)?;
+            self.route_unicast(recipients, encode(&message)?, OutboundKind::Heartbeat, 1)?;
             recipients.clear();
             return Ok(());
         }
@@ -763,9 +797,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         for (frame, entries) in batch.finish() {
             match &route {
-                AppendRoute::Peers(peers) => self.route_unicast(peers, frame, false, entries)?,
+                AppendRoute::Peers(peers) => {
+                    self.route_unicast(peers, frame, OutboundKind::Append, entries)?;
+                }
                 AppendRoute::Group(group) => {
-                    self.enqueue_outbound(*group, frame, false, entries * self.peers.len())?;
+                    self.enqueue_packet(
+                        *group,
+                        frame,
+                        OutboundKind::Append,
+                        entries * self.peers.len(),
+                    )?;
                 }
             }
         }
@@ -776,7 +817,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         &mut self,
         recipients: &[NodeId],
         frame: Frame,
-        heartbeat: bool,
+        kind: OutboundKind,
         entries: usize,
     ) -> Result<(), RuntimeError> {
         let Some((&last, others)) = recipients.split_last() else {
@@ -784,9 +825,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         for &recipient in others {
             let destination = self.peer_address(recipient)?;
-            self.enqueue_outbound(destination, frame.clone(), heartbeat, entries)?;
+            self.enqueue_packet(destination, frame.clone(), kind, entries)?;
         }
-        self.enqueue_outbound(self.peer_address(last)?, frame, heartbeat, entries)
+        self.enqueue_packet(self.peer_address(last)?, frame, kind, entries)
     }
 
     fn peer_address(&self, recipient: NodeId) -> Result<SocketAddr, RuntimeError> {
@@ -798,9 +839,22 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
         while !self.outbound.is_empty() {
+            let now = Instant::now();
+            let sending_urgent = self.urgent_outbound != 0;
+            let count = if sending_urgent {
+                self.urgent_outbound
+            } else if let Some(pacing) = &self.udp_pacing {
+                if now < pacing.next_send {
+                    break;
+                }
+                PACED_SEND_BATCH
+            } else {
+                self.outbound.len()
+            };
             let datagrams = self
                 .outbound
                 .iter()
+                .take(count)
                 .map(|outbound| Datagram {
                     destination: outbound.destination,
                     bytes: &outbound.frame,
@@ -829,6 +883,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .map(|outbound| outbound.logical_deliveries)
                 .sum::<usize>();
             self.outbound.drain(..sent);
+            if sending_urgent {
+                self.urgent_outbound -= sent;
+            } else if let Some(pacing) = &mut self.udp_pacing {
+                // Approximate tagged Ethernet time, including IPv4 and UDP headers.
+                let wire_bytes = sent_bytes + sent * PACED_FRAME_OVERHEAD;
+                let ns = (wire_bytes as u64 * 8_000)
+                    .div_ceil(u64::from(pacing.megabits_per_second.get()));
+                pacing.next_send = now + Duration::from_nanos(ns);
+            }
             self.outbound_bytes = self
                 .outbound_bytes
                 .checked_sub(sent_bytes)
@@ -840,17 +903,32 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.telemetry
                 .datagrams_sent(sent, logical_deliveries, sent_bytes);
             self.observe_outbound_queue();
+            if self.udp_pacing.is_some() && !sending_urgent {
+                break;
+            }
         }
         Ok(())
     }
 
-    fn enqueue_outbound(
+    fn enqueue_packet(
         &mut self,
         destination: SocketAddr,
         frame: Frame,
-        heartbeat: bool,
+        kind: OutboundKind,
         logical_deliveries: usize,
     ) -> Result<(), RuntimeError> {
+        let heartbeat = kind == OutboundKind::Heartbeat;
+        let urgent = self.udp_pacing.is_some() && kind == OutboundKind::Control;
+        let (max_datagrams, max_bytes) = if self.udp_pacing.is_some() {
+            // Leave one batch of capacity for priority control messages.
+            let reserve = if urgent { 0 } else { PACED_SEND_BATCH };
+            (
+                MAX_PACED_OUTBOUND_DATAGRAMS - reserve,
+                MAX_PACED_OUTBOUND_BYTES - reserve * MAX_DATAGRAM_BYTES,
+            )
+        } else {
+            (MAX_OUTBOUND_DATAGRAMS, MAX_OUTBOUND_BYTES)
+        };
         if heartbeat
             && let Some(existing) = self
                 .outbound
@@ -869,9 +947,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .checked_sub(existing.logical_deliveries)
                 .and_then(|total| total.checked_add(logical_deliveries))
                 .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
-            if next_bytes > MAX_OUTBOUND_BYTES {
+            if next_bytes > max_bytes && next_bytes > self.outbound_bytes {
+                if self.udp_pacing.is_some() {
+                    self.telemetry.paced_queue_drop();
+                    return Ok(());
+                }
                 return Err(RuntimeError::new(format!(
-                    "outbound byte limit exceeded: {next_bytes} > {MAX_OUTBOUND_BYTES}"
+                    "outbound byte limit exceeded: {next_bytes} > {max_bytes}"
                 )));
             }
             existing.frame = frame;
@@ -884,36 +966,45 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
         // A large replication effect can exceed the queue even on a writable
         // socket. Send the queued prefix before applying the backlog limit.
-        if self.outbound.len() >= MAX_OUTBOUND_DATAGRAMS
-            || self.outbound_bytes.saturating_add(frame.len()) > MAX_OUTBOUND_BYTES
+        if self.outbound.len() >= max_datagrams
+            || self.outbound_bytes.saturating_add(frame.len()) > max_bytes
         {
             self.flush_outbound()?;
         }
-        if self.outbound.len() >= MAX_OUTBOUND_DATAGRAMS {
+        let next_bytes = self.outbound_bytes.saturating_add(frame.len());
+        if self.udp_pacing.is_some()
+            && (self.outbound.len() >= max_datagrams || next_bytes > max_bytes)
+        {
+            self.telemetry.paced_queue_drop();
+            return Ok(());
+        }
+        if self.outbound.len() >= max_datagrams {
             return Err(RuntimeError::new(format!(
-                "outbound datagram limit exceeded: {} >= {MAX_OUTBOUND_DATAGRAMS}",
+                "outbound datagram limit exceeded: {} >= {max_datagrams}",
                 self.outbound.len()
             )));
         }
-        let next_bytes = self
-            .outbound_bytes
-            .checked_add(frame.len())
-            .ok_or_else(|| RuntimeError::new("outbound byte count overflow"))?;
-        if next_bytes > MAX_OUTBOUND_BYTES {
+        if next_bytes > max_bytes {
             return Err(RuntimeError::new(format!(
-                "outbound byte limit exceeded: {next_bytes} > {MAX_OUTBOUND_BYTES}"
+                "outbound byte limit exceeded: {next_bytes} > {max_bytes}"
             )));
         }
         let next_logical_deliveries = self
             .outbound_logical_deliveries
             .checked_add(logical_deliveries)
             .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
-        self.outbound.push_back(Outbound {
+        let outbound = Outbound {
             destination,
             frame,
             heartbeat,
             logical_deliveries,
-        });
+        };
+        if urgent {
+            self.outbound.insert(self.urgent_outbound, outbound);
+            self.urgent_outbound += 1;
+        } else {
+            self.outbound.push_back(outbound);
+        }
         self.outbound_bytes = next_bytes;
         self.outbound_logical_deliveries = next_logical_deliveries;
         self.observe_outbound_queue();
@@ -966,7 +1057,7 @@ mod correctness_harness;
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::net::SocketAddr;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use skiff_core::{Effect, Entry, Event, HardState, Message, Node};
     use skiff_storage::{MemoryStorage, Storage};
@@ -976,7 +1067,8 @@ mod tests {
     };
 
     use super::{
-        MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, Runtime, RuntimeConfig, TransportProfile,
+        MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, OutboundKind, PACED_SEND_BATCH, Runtime,
+        RuntimeConfig, TransportProfile,
     };
     use crate::telemetry::Telemetry;
 
@@ -1117,7 +1209,7 @@ mod tests {
         let mut count_runtime = runtime(WouldBlockTransport);
         for _ in 0..MAX_OUTBOUND_DATAGRAMS {
             count_runtime
-                .enqueue_outbound(destination, vec![0].into(), false, 1)
+                .enqueue_packet(destination, vec![0].into(), OutboundKind::Append, 1)
                 .unwrap();
         }
         count_runtime.flush_outbound().unwrap();
@@ -1125,7 +1217,7 @@ mod tests {
         assert_eq!(count_runtime.outbound_bytes, MAX_OUTBOUND_DATAGRAMS);
         assert!(
             count_runtime
-                .enqueue_outbound(destination, vec![0].into(), false, 1)
+                .enqueue_packet(destination, vec![0].into(), OutboundKind::Append, 1)
                 .unwrap_err()
                 .to_string()
                 .contains("outbound datagram limit exceeded")
@@ -1134,7 +1226,12 @@ mod tests {
         let mut byte_runtime = runtime(WouldBlockTransport);
         for _ in 0..MAX_OUTBOUND_BYTES / MAX_DATAGRAM_BYTES {
             byte_runtime
-                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false, 1)
+                .enqueue_packet(
+                    destination,
+                    vec![0; MAX_DATAGRAM_BYTES].into(),
+                    OutboundKind::Append,
+                    1,
+                )
                 .unwrap();
         }
         byte_runtime.flush_outbound().unwrap();
@@ -1142,7 +1239,12 @@ mod tests {
         assert_eq!(byte_runtime.outbound_bytes, retained_bytes);
         assert!(
             byte_runtime
-                .enqueue_outbound(destination, vec![0; MAX_DATAGRAM_BYTES].into(), false, 1)
+                .enqueue_packet(
+                    destination,
+                    vec![0; MAX_DATAGRAM_BYTES].into(),
+                    OutboundKind::Append,
+                    1
+                )
                 .unwrap_err()
                 .to_string()
                 .contains("outbound byte limit exceeded")
@@ -1155,7 +1257,7 @@ mod tests {
         let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 2 });
         for size in [10, 20, 30] {
             runtime
-                .enqueue_outbound(destination, vec![0; size].into(), false, 1)
+                .enqueue_packet(destination, vec![0; size].into(), OutboundKind::Append, 1)
                 .unwrap();
         }
 
@@ -1166,27 +1268,58 @@ mod tests {
     }
 
     #[test]
+    fn udp_pacing_limits_append_bursts_without_blocking_control() {
+        let destination = "127.0.0.1:9102".parse().unwrap();
+        let network = SimulatedNetwork::default();
+        let sender = network.bind("127.0.0.1:9101".parse().unwrap()).unwrap();
+        let _receiver = network.bind(destination).unwrap();
+        let mut runtime = runtime(sender).with_udp_pacing(1000u32.try_into().unwrap());
+        for _ in 0..=PACED_SEND_BATCH {
+            runtime
+                .enqueue_packet(destination, vec![1; 1024].into(), OutboundKind::Append, 1)
+                .unwrap();
+        }
+        runtime.flush_outbound().unwrap();
+        assert_eq!(network.pending().len(), PACED_SEND_BATCH);
+        assert_eq!(runtime.outbound_bytes, 1024);
+
+        runtime.udp_pacing.as_mut().unwrap().next_send = Instant::now() + Duration::from_secs(60);
+        runtime
+            .enqueue_packet(destination, vec![2].into(), OutboundKind::Control, 1)
+            .unwrap();
+        runtime.flush_outbound().unwrap();
+        assert_eq!(network.pending().len(), PACED_SEND_BATCH + 1);
+        assert_eq!(runtime.urgent_outbound, 0);
+        assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 1);
+
+        runtime.udp_pacing.as_mut().unwrap().next_send = Instant::now();
+        runtime.flush_outbound().unwrap();
+        assert_eq!(network.pending().len(), PACED_SEND_BATCH + 2);
+        assert_eq!(runtime.outbound_bytes, 0);
+    }
+
+    #[test]
     fn coalesces_only_consecutive_per_recipient_heartbeats() {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
         let mut runtime = runtime(WouldBlockTransport);
         runtime
-            .enqueue_outbound(destination, vec![1; 64].into(), true, 1)
+            .enqueue_packet(destination, vec![1; 64].into(), OutboundKind::Heartbeat, 1)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![2; 72].into(), true, 1)
+            .enqueue_packet(destination, vec![2; 72].into(), OutboundKind::Heartbeat, 1)
             .unwrap();
         assert_eq!(runtime.outbound.len(), 1);
         assert_eq!(runtime.outbound_bytes, 72);
         assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 2);
 
         runtime
-            .enqueue_outbound(destination, vec![3; 84].into(), false, 1)
+            .enqueue_packet(destination, vec![3; 84].into(), OutboundKind::Append, 1)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![4; 64].into(), true, 1)
+            .enqueue_packet(destination, vec![4; 64].into(), OutboundKind::Heartbeat, 1)
             .unwrap();
         runtime
-            .enqueue_outbound(destination, vec![5; 64].into(), false, 1)
+            .enqueue_packet(destination, vec![5; 64].into(), OutboundKind::Append, 1)
             .unwrap();
 
         assert_eq!(runtime.outbound.len(), 4);

@@ -104,6 +104,7 @@ pub(crate) struct Performance {
     pub(crate) wal_prepare_ahead: bool,
     pub(crate) wal_batch_submissions: bool,
     pub(crate) udp_socket_buffer_bytes: Option<NonZeroUsize>,
+    pub(crate) udp_pace_mbps: Option<NonZeroU32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -129,6 +130,7 @@ impl Default for Performance {
             wal_prepare_ahead: false,
             wal_batch_submissions: false,
             udp_socket_buffer_bytes: None,
+            udp_pace_mbps: None,
         }
     }
 }
@@ -202,6 +204,11 @@ impl NodeConfig {
             && self.performance.udp_socket_buffer_bytes.is_some()
         {
             return Err("performance.udp_socket_buffer_bytes is only valid for UDP".into());
+        }
+        if let Transport::Tcp {} = self.transport
+            && self.performance.udp_pace_mbps.is_some()
+        {
+            return Err("performance.udp_pace_mbps is only valid for UDP".into());
         }
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
@@ -400,6 +407,12 @@ mod tests {
         let Transport::Tcp {} = config.transport else {
             panic!("expected TCP");
         };
+
+        let paced: NodeConfig = toml::from_str(&format!(
+            "{UNICAST}\n[transport]\nmode = \"tcp\"\n[performance]\nudp_pace_mbps = 1200"
+        ))
+        .unwrap();
+        assert!(paced.validate().unwrap_err().contains("udp_pace_mbps"));
     }
 
     #[test]

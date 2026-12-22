@@ -677,6 +677,29 @@ Neither dropped packets at 2 MiB. At 16 MiB, both paths still dropped
 packets and throughput varied across runs. These tests do not establish
 the effect of Linux syscall batching on durable Raft over a physical link.
 
+### Pacing UDP replication
+
+Set `[performance] udp_pace_mbps` to pace UDP appends and ordered
+heartbeats independently of the replication window and WAL group size.
+The rate covers the node's aggregate sends, counting every unicast copy
+and estimating 70 bytes of overhead per frame for tagged IPv4 Ethernet.
+The runtime releases up to 32 frames per paced batch. Votes, ACKs,
+receipts and gap requests don't wait behind a paced batch. Pacing is off
+by default. The paced queue is bounded at 32 MiB and 32,768 frames;
+overflow is counted in `skiff.network.paced_queue.drops` and recovered
+through ordinary Raft retries.
+
+For the same million-command Mac UDP unicast burst at a 16 MiB WAL group
+cap, two unpaced runs applied **1.03M commands/s**, with **2,569–4,135**
+kernel buffer drops and **433–456 ms** admission-to-apply p99. A
+**1,200 Mbps** aggregate pacing target applied **1.18–1.24M/s** with
+**157–188 ms p50 / 251–313 ms p99** and no kernel or paced-queue drops.
+At 800 Mbps, the 16 MiB workload completed at just **0.59–0.66M/s** and
+overflowed the paced queue. At 400 Mbps both trials missed the deadline.
+The slower targets allowed retries to build up behind unsent appends.
+The unpaced 2 MiB profile remained fastest on this host at **1.46–1.47M/s**.
+The pacing rates are loopback settings; they are not measured link rates.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,

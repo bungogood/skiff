@@ -20,6 +20,7 @@ struct Instruments {
     provider: SdkMeterProvider,
     messages_received: Counter<u64>,
     datagrams_sent: Counter<u64>,
+    paced_queue_drops: Counter<u64>,
     frame_bytes_sent: Counter<u64>,
     logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
@@ -106,6 +107,12 @@ impl Telemetry {
                 &meter,
                 "skiff.network.datagrams.sent",
                 "Physical datagrams sent by the transport",
+                "{datagram}",
+            ),
+            paced_queue_drops: counter(
+                &meter,
+                "skiff.network.paced_queue.drops",
+                "Datagrams discarded because the paced UDP queue is full",
                 "{datagram}",
             ),
             frame_bytes_sent: counter(
@@ -246,6 +253,12 @@ impl Telemetry {
             inner
                 .logical_deliveries_sent
                 .add(as_u64(logical_deliveries), &[]);
+        }
+    }
+
+    pub(crate) fn paced_queue_drop(&self) {
+        if let Some(inner) = &self.inner {
+            inner.paced_queue_drops.add(1, &[]);
         }
     }
 
