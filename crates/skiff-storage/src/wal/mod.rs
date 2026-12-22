@@ -1,4 +1,5 @@
 pub(crate) mod format;
+pub use format::wal_record_bytes;
 mod segment;
 mod truncate;
 

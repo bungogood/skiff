@@ -13,7 +13,9 @@ use skiff_transport::{
     Datagram, DatagramTransport, PendingDatagram, SimulatedNetwork, SimulatedTransport,
 };
 
-use super::{Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer};
+use super::{
+    Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits,
+};
 use crate::telemetry::Telemetry;
 
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
@@ -876,8 +878,12 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
         inline.transport,
         Writer::spawn(
             storage,
-            2_usize.try_into().unwrap(),
-            2_usize.try_into().unwrap(),
+            WriterLimits {
+                queue_entries: 2_usize.try_into().unwrap(),
+                group_entries: 2_usize.try_into().unwrap(),
+                queue_bytes: 4096,
+                group_bytes: 4096,
+            },
             Duration::ZERO,
         )
         .unwrap(),
@@ -977,8 +983,12 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
             inline.transport,
             Writer::spawn(
                 storage,
-                QUEUE_ENTRIES.try_into().unwrap(),
-                GROUP_ENTRIES.try_into().unwrap(),
+                WriterLimits {
+                    queue_entries: QUEUE_ENTRIES.try_into().unwrap(),
+                    group_entries: GROUP_ENTRIES.try_into().unwrap(),
+                    queue_bytes: 64 * 1024,
+                    group_bytes: 64 * 1024,
+                },
                 Duration::ZERO,
             )
             .unwrap(),

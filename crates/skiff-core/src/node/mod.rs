@@ -9,7 +9,7 @@ use alloc::{
     collections::{BTreeMap, BTreeSet},
     vec::Vec,
 };
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, NonZeroU64};
 
 use crate::{Effect, Entry, Event, HardState, LogIndex, LogRevision, Message, NodeId, Role, Term};
 use election::PendingHardState;
@@ -33,6 +33,9 @@ enum PendingWrite {
 #[derive(Debug)]
 struct LogState {
     entries: Vec<Entry>,
+    // Exclusive byte end of each entry. Index zero is the empty prefix.
+    byte_ends: Vec<u64>,
+    inherited_index: LogIndex,
     revision: LogRevision,
     replication_index: LogIndex,
     durable_index: LogIndex,
@@ -42,6 +45,39 @@ struct LogState {
 }
 
 impl LogState {
+    fn push(&mut self, entry: Entry) {
+        let end = self.byte_end(self.entries.len() as LogIndex) + Self::entry_bytes(&entry);
+        self.byte_ends.push(end);
+        self.entries.push(entry);
+    }
+
+    fn entry_bytes(entry: &Entry) -> u64 {
+        // Charge the compact append record: entry term, length, and command.
+        10 + entry.command.len() as u64
+    }
+
+    fn byte_end(&self, index: LogIndex) -> u64 {
+        if index == 0 {
+            return 0;
+        }
+        self.byte_ends[usize::try_from(index - 1).expect("log index fits usize")]
+    }
+
+    fn window_tip(&self, after: LogIndex, through: LogIndex, bytes: u64) -> LogIndex {
+        if through <= after {
+            return through;
+        }
+        let end = self.byte_end(after).saturating_add(bytes);
+        if self.byte_end(through) <= end {
+            return through;
+        }
+        let start = usize::try_from(after).expect("log index fits usize");
+        let limit = usize::try_from(through).expect("log index fits usize");
+        let fit = self.byte_ends[start..limit].partition_point(|&offset| offset <= end);
+        // A configured budget smaller than one entry must still allow progress.
+        after + fit.max(1) as LogIndex
+    }
+
     fn term_at(&self, index: LogIndex) -> Option<Term> {
         if index == 0 {
             return Some(0);
@@ -64,6 +100,8 @@ pub struct Node {
     log: LogState,
     pending_write: Option<PendingWrite>,
     replication_window: NonZeroU16,
+    replication_window_bytes: u64,
+    uncommitted_bytes: u64,
     multicast: Option<LiveStream>,
 }
 
@@ -74,6 +112,22 @@ impl Node {
     #[must_use]
     pub fn with_replication_window(mut self, window: NonZeroU16) -> Self {
         self.replication_window = window;
+        self
+    }
+
+    /// Bounds the append-record bytes sent ahead of durable peer progress
+    /// (ahead of commit for multicast), allowing a lone oversize entry.
+    #[must_use]
+    pub fn with_replication_window_bytes(mut self, bytes: NonZeroU64) -> Self {
+        self.replication_window_bytes = bytes.get();
+        self
+    }
+
+    /// Bounds admission ahead of commit. A new leader may admit its first
+    /// current-term entry even if the inherited suffix already fills the budget.
+    #[must_use]
+    pub fn with_uncommitted_bytes(mut self, bytes: NonZeroU64) -> Self {
+        self.uncommitted_bytes = bytes.get();
         self
     }
 

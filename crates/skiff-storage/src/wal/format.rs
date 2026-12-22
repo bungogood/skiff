@@ -93,15 +93,15 @@ fn decode_header_slot(bytes: &[u8]) -> Option<SegmentHeader> {
 }
 
 pub(super) fn record_len(entry: &Entry) -> Result<u32, Error> {
-    let unaligned = RECORD_HEADER_BYTES
-        .checked_add(entry.command.len())
-        .and_then(|bytes| bytes.checked_add(RECORD_TRAILER_BYTES))
-        .ok_or(Error::RecordTooLarge { index: entry.index })?;
-    let total = unaligned
-        .checked_add(7)
-        .map(|bytes| bytes & !7)
-        .ok_or(Error::RecordTooLarge { index: entry.index })?;
-    u32::try_from(total).map_err(|_| Error::RecordTooLarge { index: entry.index })
+    wal_record_bytes(entry.command.len()).ok_or(Error::RecordTooLarge { index: entry.index })
+}
+
+/// Encoded WAL record bytes, including its checksum and alignment padding.
+/// Returns `None` if the record length cannot be represented on disk.
+#[must_use]
+pub fn wal_record_bytes(command_bytes: usize) -> Option<u32> {
+    let padded = command_bytes.checked_add(MIN_RECORD_BYTES + 7)? & !7;
+    u32::try_from(padded).ok()
 }
 
 /// Appends a record whose length has already been checked by `record_len`.

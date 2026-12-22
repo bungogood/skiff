@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use config::{NodeConfig, Transport};
-use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer};
+use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, Storage};
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
@@ -37,7 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
     let recovered = Storage::recovered_state(&storage);
     let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?
-        .with_replication_window(config.performance.replication_window);
+        .with_replication_window(config.performance.replication_window)
+        .with_replication_window_bytes(config.performance.replication_window_bytes)
+        .with_uncommitted_bytes(config.performance.uncommitted_bytes);
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::new(
@@ -45,8 +47,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         transport,
         Writer::spawn(
             storage,
-            config.performance.wal_queue_entries,
-            config.performance.wal_group_entries,
+            WriterLimits {
+                queue_entries: config.performance.wal_queue_entries,
+                group_entries: config.performance.wal_group_entries,
+                queue_bytes: config.performance.wal_queue_bytes.get(),
+                group_bytes: config.performance.wal_group_bytes.get(),
+            },
             Duration::from_micros(config.performance.wal_group_delay_us),
         )?,
         peers,

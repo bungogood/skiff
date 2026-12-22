@@ -1,18 +1,19 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
-use skiff_core::{Node, NodeId};
+use skiff_core::NodeId;
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
-use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES};
+use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, max_wal_record_bytes};
 
 const MAX_REPLICATION_WINDOW: u16 = 32_768;
 const MAX_WAL_GROUP_DELAY_US: u64 = 10_000;
+const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,8 +93,12 @@ impl Default for Timing {
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
     pub(crate) replication_window: NonZeroU16,
+    pub(crate) replication_window_bytes: NonZeroU64,
+    pub(crate) uncommitted_bytes: NonZeroU64,
     pub(crate) wal_queue_entries: NonZeroUsize,
     pub(crate) wal_group_entries: NonZeroUsize,
+    pub(crate) wal_queue_bytes: NonZeroUsize,
+    pub(crate) wal_group_bytes: NonZeroUsize,
     pub(crate) wal_group_delay_us: u64,
     pub(crate) udp_socket_buffer_bytes: Option<NonZeroUsize>,
 }
@@ -102,9 +107,13 @@ impl Default for Performance {
     fn default() -> Self {
         Self {
             replicate_before_sync: false,
-            replication_window: Node::DEFAULT_REPLICATION_WINDOW,
+            replication_window: NonZeroU16::new(MAX_REPLICATION_WINDOW).unwrap(),
+            replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
+            uncommitted_bytes: NonZeroU64::new(256 * 1024).unwrap(),
             wal_queue_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
             wal_group_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
+            wal_queue_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
+            wal_group_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
             wal_group_delay_us: 0,
             udp_socket_buffer_bytes: None,
         }
@@ -139,6 +148,37 @@ impl NodeConfig {
         }
         if self.performance.wal_group_entries > self.performance.wal_queue_entries {
             return Err("performance.wal_group_entries must not exceed wal_queue_entries".into());
+        }
+        for (key, bytes, minimum) in [
+            (
+                "replication_window_bytes",
+                self.performance.replication_window_bytes.get(),
+                1,
+            ),
+            (
+                "uncommitted_bytes",
+                self.performance.uncommitted_bytes.get(),
+                1,
+            ),
+            (
+                "wal_queue_bytes",
+                self.performance.wal_queue_bytes.get() as u64,
+                max_wal_record_bytes() as u64,
+            ),
+            (
+                "wal_group_bytes",
+                self.performance.wal_group_bytes.get() as u64,
+                max_wal_record_bytes() as u64,
+            ),
+        ] {
+            if !(minimum..=MAX_BUDGET_BYTES).contains(&bytes) {
+                return Err(format!(
+                    "performance.{key} must be between {minimum} and {MAX_BUDGET_BYTES}"
+                ));
+            }
+        }
+        if self.performance.wal_group_bytes > self.performance.wal_queue_bytes {
+            return Err("performance.wal_group_bytes must not exceed wal_queue_bytes".into());
         }
         if self.performance.wal_group_delay_us > MAX_WAL_GROUP_DELAY_US {
             return Err(format!(
@@ -410,7 +450,11 @@ mod tests {
         for (key, invalid) in [
             ("replication_window", 32_769),
             ("wal_queue_entries", 65_537),
-            ("wal_group_entries", 65),
+            ("wal_group_entries", super::DEFAULT_QUEUE_ENTRIES + 1),
+            ("replication_window_bytes", 67_108_865),
+            ("uncommitted_bytes", 67_108_865),
+            ("wal_queue_bytes", 67_108_865),
+            ("wal_group_bytes", 67_108_865),
         ] {
             assert!(
                 toml::from_str::<NodeConfig>(&format!("{UNICAST}\n[performance]\n{key} = 0"))

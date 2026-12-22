@@ -15,7 +15,9 @@ use skiff_transport::{
 use crate::telemetry::Telemetry;
 
 mod persistence;
-pub(crate) use persistence::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, Writer};
+pub(crate) use persistence::{
+    DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, Writer, WriterLimits, max_wal_record_bytes,
+};
 use persistence::{Persistence, Write};
 
 const RECEIVE_BATCH: usize = 64;
@@ -799,7 +801,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .outbound_logical_deliveries
                 .checked_sub(logical_deliveries)
                 .expect("outbound logical delivery accounting remains consistent");
-            self.telemetry.datagrams_sent(sent, logical_deliveries);
+            self.telemetry
+                .datagrams_sent(sent, logical_deliveries, sent_bytes);
             self.observe_outbound_queue();
         }
         Ok(())

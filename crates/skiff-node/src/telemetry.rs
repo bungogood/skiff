@@ -20,6 +20,7 @@ struct Instruments {
     provider: SdkMeterProvider,
     messages_received: Counter<u64>,
     datagrams_sent: Counter<u64>,
+    frame_bytes_sent: Counter<u64>,
     logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
     unauthenticated_datagrams: Counter<u64>,
@@ -28,6 +29,7 @@ struct Instruments {
     wal_groups: Counter<u64>,
     wal_entries: Counter<u64>,
     wal_group_duration_ns: Histogram<u64>,
+    wal_group_bytes: Histogram<u64>,
     wal_sync_duration_ns: Histogram<u64>,
     local_durable_index: Gauge<u64>,
     commit_index: Gauge<u64>,
@@ -106,6 +108,12 @@ impl Telemetry {
                 "Physical datagrams sent by the transport",
                 "{datagram}",
             ),
+            frame_bytes_sent: counter(
+                &meter,
+                "skiff.network.frame_bytes.sent",
+                "Encoded frame bytes taken by the transport, excluding outer headers",
+                "By",
+            ),
             logical_deliveries_sent: counter(
                 &meter,
                 "skiff.network.logical_deliveries.sent",
@@ -152,6 +160,22 @@ impl Telemetry {
                 "skiff.wal.group.duration",
                 "Log append and synchronization duration per persistence group",
             ),
+            wal_group_bytes: meter
+                .u64_histogram("skiff.wal.group.bytes")
+                .with_description("Encoded log record bytes made durable per persistence group")
+                .with_unit("By")
+                .with_boundaries(vec![
+                    1024.0,
+                    4096.0,
+                    16_384.0,
+                    65_536.0,
+                    262_144.0,
+                    1_048_576.0,
+                    4_194_304.0,
+                    16_777_216.0,
+                    67_108_864.0,
+                ])
+                .build(),
             wal_sync_duration_ns: duration_histogram(
                 &meter,
                 "skiff.wal.sync.duration",
@@ -215,9 +239,10 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn datagrams_sent(&self, datagrams: usize, logical_deliveries: usize) {
+    pub(crate) fn datagrams_sent(&self, datagrams: usize, logical_deliveries: usize, bytes: usize) {
         if let Some(inner) = &self.inner {
             inner.datagrams_sent.add(as_u64(datagrams), &[]);
+            inner.frame_bytes_sent.add(as_u64(bytes), &[]);
             inner
                 .logical_deliveries_sent
                 .add(as_u64(logical_deliveries), &[]);
@@ -250,10 +275,17 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn log_persisted(&self, duration: Duration, durable_index: LogIndex, entries: u64) {
+    pub(crate) fn log_persisted(
+        &self,
+        duration: Duration,
+        durable_index: LogIndex,
+        entries: u64,
+        bytes: usize,
+    ) {
         if let Some(inner) = &self.inner {
             inner.wal_groups.add(1, &[]);
             inner.wal_entries.add(entries, &[]);
+            inner.wal_group_bytes.record(as_u64(bytes), &[]);
             inner
                 .wal_group_duration_ns
                 .record(duration_ns(duration), &[]);

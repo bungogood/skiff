@@ -390,28 +390,46 @@ election_max_ms = 600
 heartbeat_ms = 100
 ```
 
-For throughput comparisons, use `[performance]` to set the leader's
-replication window (1–32,768 entries), each node's outstanding write limit
-(1–65,536), and its maximum entries per WAL group (up to the outstanding
-write limit). Defaults:
+`[performance]` sets separate byte budgets for the network, leader
+admission, and disk. The replication window counts the 10-byte packed
+record prefix plus command bytes ahead of each peer's durable match
+(ahead of quorum commit for multicast live data). It does not charge packet
+headers or retries. `uncommitted_bytes` uses the same charge ahead of quorum
+commit. A new leader can admit one current-term entry past a full inherited
+suffix so it can reestablish commit. An otherwise empty window can admit
+one entry larger than its byte budget.
+
+The WAL budgets count actual encoded record bytes, including alignment and
+checksums. `wal_queue_bytes` includes submitted records, the group being
+synced, and completions not yet drained. `wal_group_bytes` limits the record
+bytes accumulated for one ordinary sync; time and entry limits can close it
+earlier. Entry ceilings bound work even for empty records. Defaults:
 
 ```toml
 [performance]
 replicate_before_sync = false
-replication_window = 8
-wal_queue_entries = 64
-wal_group_entries = 64
+replication_window_bytes = 16384
+uncommitted_bytes = 262144
+wal_queue_bytes = 262144
+wal_group_bytes = 65536
+replication_window = 32768
+wal_queue_entries = 4096
+wal_group_entries = 4096
 wal_group_delay_us = 0
 ```
 
-A bulk-throughput test profile can use:
+A bulk-throughput starting point for 32-byte commands can use:
 
 ```toml
 [performance]
-replication_window = 4096
-wal_queue_entries = 8192
-wal_group_entries = 2048
-wal_group_delay_us = 1000
+replication_window_bytes = 1376256
+uncommitted_bytes = 2752512
+wal_queue_bytes = 6291456
+wal_group_bytes = 2097152
+replication_window = 32768
+wal_queue_entries = 65536
+wal_group_entries = 32768
+wal_group_delay_us = 4000
 udp_socket_buffer_bytes = 4194304
 ```
 
@@ -424,9 +442,32 @@ that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
 
-For WAL tuning, `skiff.wal.sync.duration` reports the final checkpoint sync of
-each append group. The group-duration metric also includes encoding, writing,
-and any segment rotation.
+Size the replication window from the desired encoded replication byte rate
+times the observed durable-ACK round trip. Size a WAL group from the desired
+encoded WAL byte rate times the measured checkpoint time, then check
+the additional delay allowed by the latency budget. Use `skiff.wal.group.bytes`
+alongside `skiff.wal.sync.duration` to see actual group fill and final checkpoint
+time. The group-duration metric also includes encoding, writing, and any segment
+rotation. `skiff.network.frame_bytes.sent` counts encoded frames and retries
+taken by the transport, before outer headers. For TCP that includes frames
+discarded by a full or disconnected peer queue.
+
+An instrumented three-node sync-first Mac loopback check used 128 MiB WAL
+segments, a 4 ms group delay, and the bulk byte profile above. The narrow
+variant divided all four byte budgets by four and left the entry ceilings
+unchanged. Each row is one completed queued burst:
+
+| Commands | Replication / WAL group budget | Committed entries/s | Payload Gbps | Admission-to-apply p50 / p99 |
+| --- | --- | ---: | ---: | ---: |
+| 524,288 × 32 B | 336 KiB / 512 KiB | 419k | 0.107 | 37 / 54 ms |
+| 524,288 × 32 B | 1,344 KiB / 2 MiB | 1.08M | 0.275 | 49 / 71 ms |
+| 65,536 × 1,368 B | 1,344 KiB / 2 MiB | 52.8k | 0.578 | 35 / 53 ms |
+
+For 32-byte commands the narrow followers needed 95–97 WAL groups; the wide
+followers needed 36 each. The same wide replication budget fits 32,768
+32-byte commands or 998 1,368-byte commands per peer. Admission-to-apply
+starts after admission credit is available, so the latency excludes waiting
+for admission and the client's network hop.
 
 A local three-node UDP loopback sweep of the previous two-sync WAL with 65,536 queued 1,368-byte proposals
 and a fixed 8,192-write queue measured these medians over three runs per profile:
@@ -515,7 +556,7 @@ and the same three-node UDP loopback setup, all voters applied every command:
 
 Each row is one sync-first run. At 1 ms, raising the window from 8,192 to
 32,768 reduced follower checkpoints from 130–131 to 36–37 per burst. The 4 ms
-profile uses the following opt-in settings:
+profile used the following entry limits before byte budgets were added:
 
 ```toml
 [performance]

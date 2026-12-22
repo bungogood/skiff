@@ -14,7 +14,7 @@ mod wal;
 pub use file_storage::FileStorage;
 pub use hard_state::HardStateStore;
 pub use memory::MemoryStorage;
-pub use wal::SegmentedWal;
+pub use wal::{SegmentedWal, wal_record_bytes};
 
 use wal::format::{MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES};
 

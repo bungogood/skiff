@@ -55,6 +55,15 @@ impl Node {
         let voters = validate_voters(id, peer_ids)?;
         validate_recovered_state(&voters, &recovered)?;
         let durable_index = recovered.log.last().map_or(0, |entry| entry.index);
+        let mut offset = 0;
+        let byte_ends = recovered
+            .log
+            .iter()
+            .map(|entry| {
+                offset += LogState::entry_bytes(entry);
+                offset
+            })
+            .collect();
         Ok(Self {
             id,
             voters,
@@ -62,6 +71,8 @@ impl Node {
             role: RoleState::Follower(None),
             log: LogState {
                 entries: recovered.log,
+                byte_ends,
+                inherited_index: 0,
                 revision: LogRevision::INITIAL,
                 replication_index: durable_index,
                 durable_index,
@@ -71,6 +82,8 @@ impl Node {
             },
             pending_write: None,
             replication_window: Self::DEFAULT_REPLICATION_WINDOW,
+            replication_window_bytes: u64::MAX,
+            uncommitted_bytes: u64::MAX,
             multicast: None,
         })
     }

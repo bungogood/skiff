@@ -19,6 +19,7 @@ use super::{
 const MAX_REORDER_ENTRIES: u16 = 256;
 const MAX_REORDER_BYTES: usize = 256 * 1024;
 const MAX_GAP_REPAIR_ENTRIES: LogIndex = 16;
+const MAX_UNCOMMITTED_ENTRIES: LogIndex = 131_072;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
@@ -33,11 +34,21 @@ pub(super) struct PeerProgress {
 }
 
 impl PeerProgress {
-    fn eligible(&self, available: LogIndex, window: LogIndex) -> LogIndex {
+    fn eligible(
+        &self,
+        log: &LogState,
+        available: LogIndex,
+        window: LogIndex,
+        bytes: u64,
+    ) -> LogIndex {
         if self.probe_previous.is_some() {
             available
         } else {
-            available.min(self.match_index.saturating_add(window))
+            log.window_tip(
+                self.match_index,
+                available.min(self.match_index.saturating_add(window)),
+                bytes,
+            )
         }
     }
 }
@@ -228,7 +239,7 @@ impl Node {
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
         let new_entry = entry.filter(|entry| entry.index > self.last_log_index());
         if let Some(entry) = &new_entry {
-            self.log.entries.push(entry.clone());
+            self.log.push(entry.clone());
         }
         self.finish_append(through, leader_commit, new_entry)
     }
@@ -276,7 +287,8 @@ impl Node {
         let index = pending.entry.index;
         let keep = usize::try_from(index - 1).expect("replacement is within the log");
         self.log.entries.truncate(keep);
-        self.log.entries.push(pending.entry);
+        self.log.byte_ends.truncate(keep);
+        self.log.push(pending.entry);
         self.log.revision = revision;
         self.log.replication_index = index;
         self.log.durable_index = index;
@@ -547,7 +559,18 @@ impl Node {
             term: self.hard_state.current_term,
             command,
         };
-        self.log.entries.push(entry.clone());
+        let committed = self.log.commit_index;
+        let outstanding = self.log.byte_end(index - 1) - self.log.byte_end(committed);
+        // A current-term entry can establish commit across an inherited suffix.
+        if index - 1 != self.log.inherited_index
+            && (index - committed > MAX_UNCOMMITTED_ENTRIES
+                || (outstanding != 0
+                    && LogState::entry_bytes(&entry)
+                        > self.uncommitted_bytes.saturating_sub(outstanding)))
+        {
+            return Err(ProposalError::Retry(entry.command));
+        }
+        self.log.push(entry.clone());
         Ok(Effect::PersistLog {
             revision: self.log.revision,
             entry,
@@ -556,6 +579,7 @@ impl Node {
 
     pub(super) fn become_leader(&mut self) -> Vec<Effect> {
         let durable = self.log.durable_index;
+        self.log.inherited_index = self.last_log_index();
         if let Some(live) = &mut self.multicast {
             *live = LiveStream {
                 start: durable,
@@ -620,14 +644,17 @@ impl Node {
             return;
         };
         let window = self.replication_window.get().into();
+        let bytes = self.replication_window_bytes;
         let term = self.hard_state.current_term;
         let mut available = self.log.replication_index;
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
             } else {
+                let base = self.log.commit_index.max(live.start);
                 let through =
-                    available.min(self.log.commit_index.max(live.start).saturating_add(window));
+                    self.log
+                        .window_tip(base, available.min(base.saturating_add(window)), bytes);
                 let after = live.sent.max(live.start);
                 if after < through {
                     for index in (after + 1)..=through {
@@ -653,7 +680,7 @@ impl Node {
             Self::emit_appends(
                 &self.log,
                 term,
-                progress.eligible(available, window),
+                progress.eligible(&self.log, available, window, bytes),
                 peer,
                 progress,
                 mode,
@@ -697,7 +724,12 @@ impl Node {
             Self::emit_appends(
                 &self.log,
                 self.hard_state.current_term,
-                progress.eligible(available, self.replication_window.get().into()),
+                progress.eligible(
+                    &self.log,
+                    available,
+                    self.replication_window.get().into(),
+                    self.replication_window_bytes,
+                ),
                 peer,
                 progress,
                 mode,

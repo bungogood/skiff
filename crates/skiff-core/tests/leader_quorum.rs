@@ -123,6 +123,114 @@ fn leader_commits_after_one_follower_acknowledges_durability() {
 }
 
 #[test]
+fn byte_window_blocks_large_entries_until_durable_progress() {
+    for multicast in [false, true] {
+        let node = Node::new(1, [2, 3])
+            .unwrap()
+            .with_replication_window_bytes(84.try_into().unwrap());
+        let mut node = elect(if multicast {
+            node.with_multicast_stream()
+        } else {
+            node
+        });
+        let sent = |effects: &[Effect]| {
+            if multicast {
+                live_indexes(effects).collect::<Vec<_>>()
+            } else {
+                appends(effects)
+                    .filter(|(recipient, _, _)| *recipient == 2)
+                    .filter_map(|(_, _, entry)| entry.map(|entry| entry.index))
+                    .collect()
+            }
+        };
+        for len in [32, 32, 100, 0] {
+            node.propose(vec![0; len].into()).unwrap();
+        }
+        assert_eq!(
+            sent(&node.step(Event::LogDurable {
+                revision: LogRevision::INITIAL,
+                through: 4
+            })),
+            [1, 2]
+        );
+        assert!(
+            node.step(Event::Received {
+                from: 2,
+                message: Message::AppendReceipt {
+                    term: 1,
+                    through: 2
+                },
+            })
+            .is_empty()
+        );
+        assert_eq!(node.commit_index(), 0);
+        for (matched, next) in [(2, 3), (3, 4)] {
+            let effects = node.step(Event::Received {
+                from: 2,
+                message: Message::AppendResponse {
+                    term: 1,
+                    accepted: true,
+                    match_index: matched,
+                    retry_index: matched + 1,
+                },
+            });
+            assert_eq!(sent(&effects), [next]);
+        }
+    }
+}
+
+#[test]
+fn uncommitted_bytes_allow_a_new_term_entry_past_an_inherited_suffix() {
+    let mut node = elect(
+        Node::recover(
+            1,
+            [2, 3],
+            RecoveredState {
+                hard_state: HardState {
+                    current_term: 1,
+                    voted_for: None,
+                },
+                log: vec![Entry {
+                    index: 1,
+                    term: 1,
+                    command: vec![0; 100].into(),
+                }],
+            },
+        )
+        .unwrap()
+        .with_multicast_stream()
+        .with_uncommitted_bytes(42.try_into().unwrap()),
+    );
+    node.propose(vec![0; 32].into()).unwrap();
+    let Err(ProposalError::Retry(_)) = node.propose(Bytes::new()) else {
+        panic!("admission exceeded the byte budget");
+    };
+    node.step(Event::LogSubmitted {
+        revision: LogRevision::INITIAL,
+        through: 2,
+    });
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term: 2,
+            accepted: true,
+            match_index: 2,
+            retry_index: 3,
+        },
+    });
+    assert_eq!(node.commit_index(), 0);
+    let Err(ProposalError::Retry(_)) = node.propose(Bytes::new()) else {
+        panic!("remote durability must not release local admission credit");
+    };
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 2,
+    });
+    assert_eq!(node.commit_index(), 2);
+    node.propose(Bytes::new()).unwrap();
+}
+
+#[test]
 fn leader_does_not_commit_without_its_own_durability() {
     let mut node = leader();
     node.propose(Bytes::from_static(b"command")).unwrap();
