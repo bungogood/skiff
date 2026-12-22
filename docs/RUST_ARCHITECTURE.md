@@ -591,6 +591,36 @@ host reached about **1.10M entries/s**. This measures contention in the
 shared-filesystem durable path, not the drive's sequential bandwidth or
 the behavior of three nodes on separate drives.
 
+A separate APFS test on the Mac's internal Apple AP0512R SSD measured
+**3.94–4.76 GB/s** for one sequential file and **2.13–3.22 GB/s aggregate**
+for three. Each file was preallocated, written in 4 MiB chunks with
+`F_NOCACHE`, and synced once after 384 MiB. A separate 192 MiB-per-stream
+Skiff WAL sweep used 64-byte records (32 command bytes plus framing) and a
+checkpoint after every group. Three streams reached **202–213 MB/s** with
+1 MiB groups, **396–401 MB/s** with 2 MiB groups, and **2.49–2.52 GB/s**
+with 16 MiB groups. Rates are aggregate across the three files. The WAL
+test includes record encoding and publication, but no Raft or networking.
+
+The longer three-stream sweep wrote 768 MiB per WAL file without rotation.
+The raw control wrote 640 MiB per file with one final sync.
+
+| Three-stream operation | Aggregate throughput | WAL sync p99 |
+| --- | ---: | ---: |
+| Raw sequential, one final sync | 2.21–2.31 GB/s | — |
+| WAL, sync every 2 MiB | 0.384 GB/s | 23.9 ms |
+| WAL, sync every 4 MiB | 0.952 GB/s | 18.8 ms |
+| WAL, sync every 8 MiB | 1.60 GB/s | 16.7 ms |
+| WAL, sync every 16 MiB | 1.80–1.86 GB/s | 21.2–22.4 ms |
+| WAL, sync every 32 MiB | 1.63–1.93 GB/s | 30.4–57.2 ms |
+| WAL, sync every 64 MiB | 2.00 GB/s | 50.6 ms |
+| WAL, one final sync | 2.33 GB/s | — |
+
+Ranges are two trials; single values are one trial. The raw control and
+final-sync WAL control measure bulk file writes and do not represent normal
+commit latency. The short 16 MiB burst was faster than the longer run.
+The WAL-only sweep allows groups larger than the current Raft flight limits
+can ordinarily supply for small commands.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,
