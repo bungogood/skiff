@@ -88,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|proposal| Bytes::copy_from_slice(proposal.as_bytes()))
         .collect();
     let run_result = runtime.run(config.run_duration(), proposals);
+    runtime.observe_metrics();
     let telemetry_result = telemetry.finish(run_result.is_ok());
     match (run_result, telemetry_result) {
         (Err(run), Err(telemetry)) => {

@@ -186,8 +186,8 @@ pub(crate) struct Completion {
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
-        if let Some(index) = self.durable {
-            telemetry.log_persisted(self.elapsed, index, self.writes as u64, self.bytes);
+        if self.durable.is_some() {
+            telemetry.log_persisted(self.elapsed, self.writes as u64, self.bytes);
             if let Some(sync_ns) = self.checkpoint_sync_ns {
                 telemetry.wal_checkpoint(sync_ns);
             }

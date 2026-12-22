@@ -35,6 +35,7 @@ struct Instruments {
     wal_group_duration_ns: Histogram<u64>,
     wal_group_bytes: Histogram<u64>,
     wal_sync_duration_ns: Histogram<u64>,
+    local_log_index: Gauge<u64>,
     local_durable_index: Gauge<u64>,
     commit_index: Gauge<u64>,
     apply_index: Gauge<u64>,
@@ -58,7 +59,7 @@ impl Telemetry {
             .build()
             .map_err(|error| format!("build OTLP metrics exporter: {error}"))?;
         let reader = PeriodicReader::builder(exporter)
-            .with_interval(EXPORT_INTERVAL)
+            .with_interval(export_interval())
             .build();
         let resource = Resource::builder()
             .with_service_name("skiff-node")
@@ -209,6 +210,11 @@ impl Telemetry {
                 "skiff.wal.sync.duration",
                 "Time spent synchronizing WAL data and its published checkpoint",
             ),
+            local_log_index: index_gauge(
+                &meter,
+                "skiff.log.local.last.index",
+                "Highest accepted local log index, including entries awaiting durability",
+            ),
             local_durable_index: index_gauge(
                 &meter,
                 "skiff.log.local.durable.index",
@@ -261,9 +267,11 @@ impl Telemetry {
         })
     }
 
-    pub(crate) fn message_received(&self) {
-        if let Some(inner) = &self.inner {
-            inner.messages_received.add(1, &[]);
+    pub(crate) fn messages_received(&self, count: usize) {
+        if count != 0
+            && let Some(inner) = &self.inner
+        {
+            inner.messages_received.add(as_u64(count), &[]);
         }
     }
 
@@ -319,9 +327,11 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn proposal(&self) {
-        if let Some(inner) = &self.inner {
-            inner.proposals.add(1, &[]);
+    pub(crate) fn proposals_admitted(&self, count: usize) {
+        if count != 0
+            && let Some(inner) = &self.inner
+        {
+            inner.proposals.add(as_u64(count), &[]);
         }
     }
 
@@ -333,13 +343,7 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn log_persisted(
-        &self,
-        duration: Duration,
-        durable_index: LogIndex,
-        entries: u64,
-        bytes: usize,
-    ) {
+    pub(crate) fn log_persisted(&self, duration: Duration, entries: u64, bytes: usize) {
         if let Some(inner) = &self.inner {
             inner.wal_groups.add(1, &[]);
             inner.wal_entries.add(entries, &[]);
@@ -347,7 +351,6 @@ impl Telemetry {
             inner
                 .wal_group_duration_ns
                 .record(duration_ns(duration), &[]);
-            inner.local_durable_index.record(durable_index, &[]);
         }
     }
 
@@ -359,6 +362,9 @@ impl Telemetry {
 
     pub(crate) fn node_state(&self, node: &Node, applied_index: LogIndex) {
         if let Some(inner) = &self.inner {
+            inner
+                .local_log_index
+                .record(node.log().last().map_or(0, |entry| entry.index), &[]);
             inner.local_durable_index.record(node.durable_index(), &[]);
             inner.commit_index.record(node.commit_index(), &[]);
             inner.apply_index.record(applied_index, &[]);
@@ -447,4 +453,13 @@ fn role_value(role: Role) -> u64 {
 fn export_configured() -> bool {
     env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some()
         || env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
+}
+
+fn export_interval() -> Duration {
+    env::var("OTEL_METRIC_EXPORT_INTERVAL")
+        .ok()
+        .and_then(|value| value.parse::<std::num::NonZeroU64>().ok())
+        .map_or(EXPORT_INTERVAL, |millis| {
+            Duration::from_millis(millis.get())
+        })
 }

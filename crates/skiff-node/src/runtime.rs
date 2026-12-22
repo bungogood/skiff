@@ -32,6 +32,7 @@ const PACED_PRIORITY_REPAIRS: usize = PACED_SEND_BATCH / 4;
 const PACED_FRAME_OVERHEAD: usize = 70;
 const MAX_DEFERRED_RETRIES: u8 = 3;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
+const METRICS_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TransportProfile {
@@ -330,10 +331,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             telemetry,
         };
         runtime.reset_election_timer(now);
-        runtime
-            .telemetry
-            .node_state(&runtime.node, runtime.node.applied_index());
-        runtime.telemetry.outbound_queue(0, 0, 0);
+        runtime.observe_metrics();
         Ok(runtime)
     }
 
@@ -382,6 +380,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             })
             .transpose()?;
         let mut proposals = VecDeque::from(proposals);
+        let mut next_snapshot = started;
         loop {
             while self.poll_storage(Duration::ZERO)? {}
             if end.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -410,19 +409,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             let mut proposal_batch_full = false;
             if self.node.role() == Role::Leader {
                 if now >= self.heartbeat_deadline {
-                    let backlog = self.udp_pacing.as_ref().is_some_and(|pacing| {
-                        self.outbound.len() > self.urgent_outbound
-                            && pacing.send_time(self.outbound_bytes, self.outbound.len())
-                                >= self.heartbeat_interval / 4
-                    });
-                    let heartbeat = self
-                        .udp_pacing
-                        .as_mut()
-                        .map_or(Event::HeartbeatTimeout, |pacing| pacing.heartbeat(backlog));
-                    if backlog && heartbeat == Event::HeartbeatTimeout {
-                        self.deliver(Event::HeartbeatKeepalive)?;
-                    }
-                    self.deliver(heartbeat)?;
+                    self.heartbeat()?;
                 }
                 let available = proposals.len();
                 for _ in 0..available.min(PROPOSAL_BATCH) {
@@ -436,9 +423,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 if let Some(submitted) = self.submitted_log.take() {
                     self.deliver(submitted)?;
                 }
-                proposal_batch_full = available - proposals.len() == PROPOSAL_BATCH;
+                let admitted = available - proposals.len();
+                self.telemetry.proposals_admitted(admitted);
+                proposal_batch_full = admitted == PROPOSAL_BATCH;
             } else if now >= self.election_deadline && self.storage.ready() {
                 self.deliver(Event::ElectionTimeout)?;
+            }
+            if self.telemetry.enabled() && now >= next_snapshot {
+                self.observe_metrics();
+                next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
             }
             if (receive_needs_poll || (proposal_batch_full && !proposals.is_empty()))
                 && self.storage.ready()
@@ -456,6 +449,22 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             self.poll_storage(wait)?;
         }
+    }
+
+    fn heartbeat(&mut self) -> Result<(), RuntimeError> {
+        let backlog = self.udp_pacing.as_ref().is_some_and(|pacing| {
+            self.outbound.len() > self.urgent_outbound
+                && pacing.send_time(self.outbound_bytes, self.outbound.len())
+                    >= self.heartbeat_interval / 4
+        });
+        let heartbeat = self
+            .udp_pacing
+            .as_mut()
+            .map_or(Event::HeartbeatTimeout, |pacing| pacing.heartbeat(backlog));
+        if backlog && heartbeat == Event::HeartbeatTimeout {
+            self.deliver(Event::HeartbeatKeepalive)?;
+        }
+        self.deliver(heartbeat)
     }
 
     pub(crate) fn node(&self) -> &Node {
@@ -486,6 +495,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_append = false;
         let mut saw_gap = false;
         let mut processed = 0;
+        let mut decoded = 0;
         let mut reply = None;
         let mut reset_election = false;
         while self.storage.ready() && processed < RECEIVE_WORK {
@@ -502,6 +512,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.inbound_appends = None;
                 }
                 processed += 1;
+                decoded += 1;
                 saw_append = true;
                 self.receive_message(from, message, &mut reply, &mut reset_election)?;
                 continue;
@@ -539,11 +550,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
+            decoded += 1;
             self.receive_message(from, message, &mut reply, &mut reset_election)?;
         }
+        self.telemetry.messages_received(decoded);
         if reset_election {
             self.reset_election_timer(Instant::now());
-            self.observe_node_state();
         }
         self.storage.flush()?;
         if saw_append {
@@ -570,7 +582,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         reply: &mut Option<AppendReply>,
         reset_election: &mut bool,
     ) -> Result<(), RuntimeError> {
-        self.telemetry.message_received();
         match self.node.accept_next_append(from, message) {
             Ok((revision, entry)) => {
                 *reset_election = true;
@@ -587,7 +598,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     OutboundKind::Append
                 };
                 let effects = self.node.step(Event::Received { from, message });
-                self.observe_node_state();
                 self.queue_effects(effects.into(), Some(reply), kind)
             }
         }
@@ -598,13 +608,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         effects: Vec<Effect>,
         reply: &mut Option<AppendReply>,
     ) -> Result<(), RuntimeError> {
-        self.observe_node_state();
         self.queue_effects(effects.into(), Some(reply), OutboundKind::Append)
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
         let effects = VecDeque::from(self.node.step(event));
-        self.observe_node_state();
         self.execute_effects(effects)
     }
 
@@ -614,8 +622,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         match self.node.propose(command) {
             Ok(effect) => {
-                self.telemetry.proposal();
-                self.observe_node_state();
                 let submitted = if self.replicate_before_sync
                     && let Effect::PersistLog { revision, entry } = &effect
                 {
@@ -753,7 +759,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         .apply(&entries)
                         .map_err(RuntimeError::application)?;
                     effects.extend(self.node.step(Event::ApplicationCompleted(completed)));
-                    self.observe_node_state();
                     continue;
                 }
             };
@@ -764,7 +769,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             if let Some(completion) = self.storage.submit(write)? {
                 effects.extend(self.node.step(completion.report(&self.telemetry)));
-                self.observe_node_state();
             }
         }
         self.finish_append_packet(pending, append_kind)
@@ -1003,7 +1007,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .expect("outbound logical delivery accounting remains consistent");
             self.telemetry
                 .datagrams_sent(sent, logical_deliveries, sent_bytes);
-            self.observe_outbound_queue();
             if self.udp_pacing.is_some() && !sending_urgent {
                 break;
             }
@@ -1078,7 +1081,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             existing.queued_at = queued_at;
             self.outbound_bytes = next_bytes;
             self.outbound_logical_deliveries = next_logical_deliveries;
-            self.observe_outbound_queue();
             return Ok(());
         }
 
@@ -1099,7 +1101,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.push_outbound(outbound, urgent, priority_repair);
         self.outbound_bytes = next_bytes;
         self.outbound_logical_deliveries = next_logical_deliveries;
-        self.observe_outbound_queue();
         Ok(())
     }
 
@@ -1152,12 +1153,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(Some(next_bytes))
     }
 
-    fn observe_node_state(&self) {
+    pub(crate) fn observe_metrics(&self) {
         self.telemetry
             .node_state(&self.node, self.node.applied_index());
-    }
-
-    fn observe_outbound_queue(&self) {
         self.telemetry.outbound_queue(
             self.outbound.len(),
             self.outbound_logical_deliveries,

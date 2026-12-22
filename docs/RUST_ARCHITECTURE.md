@@ -258,12 +258,76 @@ limits. Empty heartbeats can be replaced under backpressure. Telemetry reports
 physical datagrams and logical deliveries separately and includes the bounded
 `skiff.transport.profile` resource attribute.
 
-The runtime records low-cardinality OpenTelemetry metrics at real event,
-effect, persistence, application, receive/send, and queue transitions. Node ID
-is a resource attribute and role is a gauge. Export is enabled only when an OTLP
-metrics endpoint environment variable is present; otherwise telemetry is a
-zero-cost optional path with no exporter. Timed completion and runtime failures
-both publish shutdown status and synchronously flush the provider.
+Skiff sends OpenTelemetry metrics over OTLP/HTTP to a collector such as
+the one in `grafana/otel-lgtm`. Set the same `service.namespace` on every
+voter in a cluster or benchmark run; Skiff sets `service.instance.id` to
+the voter ID. In Prometheus these identify the `job` (`namespace/skiff-node`)
+and `instance` (voter ID).
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm-host:4318
+export OTEL_RESOURCE_ATTRIBUTES=service.namespace=skiff-rk1
+export OTEL_METRIC_EXPORT_INTERVAL=1000
+```
+
+The interval is in milliseconds and defaults to 5,000. Use a shorter
+interval for short experiments; Skiff samples progress and queue gauges
+at runtime turn boundaries, at most once per 10 ms. Accepted proposals
+and decoded messages are counted per turn. The same exporter publishes
+shutdown status and final progress before flushing. Without an OTLP
+endpoint, no exporter starts.
+
+Plot these gauges by `instance` together in Grafana:
+
+| Prometheus metric | What it measures |
+| --- | --- |
+| `skiff_log_local_last_index` | Accepted local tail, including entries awaiting WAL completion |
+| `skiff_log_local_durable_index` | Locally durable prefix |
+| `skiff_log_commit_index` | Commit known to this voter |
+| `skiff_log_apply_index` | Completed application prefix |
+
+Compare the leader's commit with each follower's accepted tail to find
+replication lag. On the follower, subtract durable from accepted for
+pending WAL work and applied from commit for application lag. If the
+follower's durable index is ahead of its commit, look at commit
+propagation instead of blaming its disk. Check sample freshness during
+an outage: Prometheus can keep displaying the last value after a voter
+stops exporting. These gauges show backlog, not per-command latency.
+
+At the same 100 ms export cadence, two Mac bursts with the old per-event
+gauge updates took 1.2–1.7 s from the first proposal sample to full leader
+apply. With turn-batched counters and snapshots they took 0.8–1.0 s.
+WAL sync time varied between runs, so this small comparison does not
+isolate telemetry's CPU cost.
+
+For example, graph committed entries the voter has yet to accept:
+
+```promql
+clamp_min(
+  max by (job) (
+    skiff_log_commit_index and on (job, instance) (skiff_current_role == 2)
+  ) - on (job) group_right skiff_log_local_last_index,
+  0
+)
+```
+
+In a three-process durable Mac loopback trace with 100 ms OTLP exports,
+two clean 1,048,576-command bursts reached full apply on all voters
+within 1.7–1.8 s of the first positive leader tail sample. In a separate
+run one follower was paused before the burst. The leader finished at
+1.5 s and the resumed follower finished at 2.3 s. While catching up, its
+accepted tail was up to 859k entries behind leader commit; the gap
+between its own accepted and durable indexes never exceeded the
+32,768-entry window. Its applied index tracked its durable index. WAL
+sync calls still occupied about 0.67 s of its 1.2 s catch-up interval:
+there was no application backlog, but the repair stream still depended
+on disk durability to reopen its window.
+
+The trace used the production exporter and LGTM's metrics path
+(OTLP Collector forwarding into Prometheus), run natively because
+Docker's store was read-only. It verifies series names, per-voter
+identity and time-series queries. It does not reproduce a prolonged
+minority lag or establish a physical-network ceiling.
 
 ## Proposed split multicast mode
 
