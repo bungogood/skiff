@@ -10,7 +10,7 @@ use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role,
 use skiff_storage::{MemoryStorage, Storage};
 use skiff_transport::protocol;
 use skiff_transport::{
-    Datagram, DatagramTransport, PendingDatagram, SimulatedNetwork, SimulatedTransport,
+    Datagram, DatagramTransport, Frame, PendingDatagram, SimulatedNetwork, SimulatedTransport,
 };
 
 use super::persistence::Persistence;
@@ -879,6 +879,29 @@ fn log_sync_failure_prevents_dependent_append_messages() {
     assert_eq!(runtime.node.log().len(), 1);
 }
 
+fn send_to_simulated_follower(
+    network: &SimulatedNetwork,
+    leader: &mut SimulatedTransport,
+    follower: SocketAddr,
+    frame: &Frame,
+) {
+    assert_eq!(
+        leader
+            .try_send(&[Datagram {
+                destination: follower,
+                bytes: frame
+            }])
+            .unwrap(),
+        1
+    );
+    let packet = network
+        .pending()
+        .into_iter()
+        .find(|packet| packet.destination == follower)
+        .unwrap();
+    network.deliver(packet.id).unwrap();
+}
+
 #[test]
 fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     let network = SimulatedNetwork::default();
@@ -942,14 +965,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     assert!(batch.try_push(&append(3)));
     let (frame, _) = batch.finish().next().unwrap();
     assert!(frame.len() < 96);
-    let datagram = Datagram {
-        destination: follower,
-        bytes: &frame,
-    };
-    assert_eq!(leader.try_send(&[datagram]).unwrap(), 1);
-    for packet in network.pending() {
-        network.deliver(packet.id).unwrap();
-    }
+    send_to_simulated_follower(&network, &mut leader, follower, &frame);
 
     runtime.receive().unwrap();
     started.recv_timeout(timeout).unwrap();
@@ -964,6 +980,13 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
             through: 2
         }
     );
+
+    let next = protocol::encode(&append(4)).unwrap();
+    send_to_simulated_follower(&network, &mut leader, follower, &next);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.inbound.len(), 1);
+    assert_eq!(runtime.node.log().len(), 2);
+    assert_eq!(runtime.node.durable_index(), 0);
 
     release.send(()).unwrap();
     while runtime.node.durable_index() < 2 {
@@ -980,7 +1003,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     }));
     runtime.receive().unwrap();
     assert!(runtime.poll_storage(timeout).unwrap());
-    assert_eq!(runtime.node.durable_index(), 3);
+    assert_eq!(runtime.node.durable_index(), 4);
 }
 
 #[test]

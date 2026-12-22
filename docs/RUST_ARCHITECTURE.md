@@ -783,6 +783,23 @@ quanta, with retry deferral but before the receive repoll fix, reached
 at 32 frames (two trials each). Smaller quanta were not a throughput
 win on this VM.
 
+UDP receive can hold one raw batch (up to 64 datagrams) while the WAL
+writer is blocked, in addition to the remainder of one decoded packet.
+The runtime still waits for write credit before delivering any of those
+messages to Raft. `skiff.network.receive.storage_blocked` reports time
+spent in timed storage polls while gated, labeled by barrier, entry
+credit, or byte credit. `skiff.network.outbound.oldest_sent.duration`
+measures the oldest frame in the prefix accepted by each transport
+send, from runtime enqueue to handoff.
+
+A more eager read-ahead prototype was A/B tested at 2 and 16 MiB in the
+same VM. Across both followers and all eight runs there was no timed
+receive wait for entry or byte credits; hard-state barrier waits totaled
+at most 16 ms per follower. The prototype never read ahead while the
+followers were storage-gated and did not show a repeatable throughput win.
+The runtime only prefetches past a retained decoded tail when the writer
+is actually blocked. A stalled-writer test exercises that path directly.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,

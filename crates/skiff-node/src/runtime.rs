@@ -156,6 +156,7 @@ struct Outbound {
     frame: Frame,
     heartbeat: bool,
     logical_deliveries: usize,
+    queued_at: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -460,8 +461,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn receive(&mut self) -> Result<bool, RuntimeError> {
-        let saved_work = !self.inbound.is_empty() || self.inbound_appends.is_some();
-        if self.storage.ready() && !saved_work {
+        let polled_socket =
+            self.inbound.is_empty() && (self.inbound_appends.is_none() || !self.storage.ready());
+        // Keep one raw batch in userspace even if the writer is full or
+        // has paused a decoded packet partway through. Only delivery into
+        // the Raft core is allowed to consume writer credit.
+        if polled_socket {
             self.inbound = match self
                 .transport
                 .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
@@ -548,7 +553,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         // A turn that drained a saved tail did not check the socket. Poll
         // again before waiting on storage, which UDP arrivals cannot wake.
         let drained_saved_work =
-            saved_work && self.inbound.is_empty() && self.inbound_appends.is_none();
+            !polled_socket && self.inbound.is_empty() && self.inbound_appends.is_none();
         Ok(full || processed == RECEIVE_WORK || drained_saved_work)
     }
 
@@ -623,7 +628,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_storage(&mut self, timeout: Duration) -> Result<bool, RuntimeError> {
-        let Some(completion) = self.storage.poll(timeout)? else {
+        let blocked = if !timeout.is_zero() && self.telemetry.enabled() {
+            self.storage
+                .blocked_reason()
+                .map(|reason| (reason, Instant::now()))
+        } else {
+            None
+        };
+        let completion = self.storage.poll(timeout);
+        if let Some((reason, started)) = blocked {
+            self.telemetry
+                .receive_storage_blocked(reason, started.elapsed());
+        }
+        let Some(completion) = completion? else {
             return Ok(false);
         };
         let event = completion.report(&self.telemetry);
@@ -936,6 +953,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .take(sent)
                 .map(|outbound| outbound.logical_deliveries)
                 .sum::<usize>();
+            if self.telemetry.enabled()
+                && let Some(queued_at) = self
+                    .outbound
+                    .iter()
+                    .take(sent)
+                    .filter_map(|frame| frame.queued_at)
+                    .min()
+            {
+                self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
+            }
             self.outbound.drain(..sent);
             if sending_urgent {
                 self.urgent_outbound -= sent;
@@ -971,6 +998,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let heartbeat = kind == OutboundKind::Heartbeat || kind == OutboundKind::Keepalive;
         let urgent = self.udp_pacing.is_some()
             && (kind == OutboundKind::Control || kind == OutboundKind::Keepalive);
+        let queued_at = self.telemetry.enabled().then(Instant::now);
         let (max_datagrams, max_bytes) = if self.udp_pacing.is_some() {
             // Leave one batch of capacity for priority control messages.
             let reserve = if urgent { 0 } else { PACED_SEND_BATCH };
@@ -1013,6 +1041,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             existing.frame = frame;
             existing.logical_deliveries = logical_deliveries;
+            existing.queued_at = queued_at;
             self.outbound_bytes = next_bytes;
             self.outbound_logical_deliveries = next_logical_deliveries;
             self.observe_outbound_queue();
@@ -1053,6 +1082,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             frame,
             heartbeat,
             logical_deliveries,
+            queued_at,
         };
         if urgent {
             self.outbound.insert(self.urgent_outbound, outbound);

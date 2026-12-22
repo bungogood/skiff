@@ -209,6 +209,10 @@ pub(crate) trait Persistence {
         true
     }
 
+    fn blocked_reason(&self) -> Option<&'static str> {
+        (!self.ready()).then_some("other")
+    }
+
     fn pending(&self) -> usize {
         0
     }
@@ -465,10 +469,20 @@ impl Persistence for Writer {
     }
 
     fn ready(&self) -> bool {
+        self.blocked_reason().is_none()
+    }
+
+    fn blocked_reason(&self) -> Option<&'static str> {
         // The next accepted core event may emit a maximum-sized record.
-        !self.barrier
-            && self.pending < self.queue_entries
-            && self.pending_bytes <= self.byte_headroom_limit
+        if self.barrier {
+            Some("barrier")
+        } else if self.pending >= self.queue_entries {
+            Some("entry_credit")
+        } else if self.pending_bytes > self.byte_headroom_limit {
+            Some("byte_credit")
+        } else {
+            None
+        }
     }
 
     fn pending(&self) -> usize {

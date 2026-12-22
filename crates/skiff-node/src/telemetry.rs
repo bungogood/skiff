@@ -21,6 +21,8 @@ struct Instruments {
     messages_received: Counter<u64>,
     datagrams_sent: Counter<u64>,
     paced_queue_drops: Counter<u64>,
+    oldest_sent_frame_age_ns: Histogram<u64>,
+    receive_storage_blocked_ns: Counter<u64>,
     frame_bytes_sent: Counter<u64>,
     logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
@@ -72,7 +74,8 @@ impl Telemetry {
                 let boundaries = match instrument.name() {
                     "skiff.hard_state.persistence.duration"
                     | "skiff.wal.group.duration"
-                    | "skiff.wal.sync.duration" => vec![
+                    | "skiff.wal.sync.duration"
+                    | "skiff.network.outbound.oldest_sent.duration" => vec![
                         100_000.0,
                         250_000.0,
                         500_000.0,
@@ -114,6 +117,17 @@ impl Telemetry {
                 "skiff.network.paced_queue.drops",
                 "Datagrams discarded because the paced UDP queue is full",
                 "{datagram}",
+            ),
+            oldest_sent_frame_age_ns: duration_histogram(
+                &meter,
+                "skiff.network.outbound.oldest_sent.duration",
+                "Age of the oldest frame accepted in an outbound send batch",
+            ),
+            receive_storage_blocked_ns: counter(
+                &meter,
+                "skiff.network.receive.storage_blocked",
+                "Time spent waiting for storage while Raft receive was gated",
+                "ns",
             ),
             frame_bytes_sent: counter(
                 &meter,
@@ -259,6 +273,24 @@ impl Telemetry {
     pub(crate) fn paced_queue_drop(&self) {
         if let Some(inner) = &self.inner {
             inner.paced_queue_drops.add(1, &[]);
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub(crate) fn oldest_sent_frame_age(&self, age: Duration) {
+        if let Some(inner) = &self.inner {
+            inner.oldest_sent_frame_age_ns.record(duration_ns(age), &[]);
+        }
+    }
+
+    pub(crate) fn receive_storage_blocked(&self, reason: &'static str, elapsed: Duration) {
+        if let Some(inner) = &self.inner {
+            inner
+                .receive_storage_blocked_ns
+                .add(duration_ns(elapsed), &[KeyValue::new("reason", reason)]);
         }
     }
 
