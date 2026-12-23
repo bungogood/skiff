@@ -1,8 +1,4 @@
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use bytes::Bytes;
 
 use crate::{
@@ -50,6 +46,39 @@ impl PeerProgress {
                 available.min(self.match_index.saturating_add(window)),
                 bytes,
             )
+        }
+    }
+
+    // The first value is the predecessor. Equal bounds mean an empty append.
+    fn plan_appends(&mut self, through: LogIndex, mode: Replicate) -> Option<(LogIndex, LogIndex)> {
+        if let Some(previous) = self.probe_previous {
+            if mode != Replicate::Retry {
+                return None;
+            }
+            let tip = previous.checked_add(1).filter(|&index| index <= through);
+            let tip = tip.unwrap_or(previous);
+            self.sent_through = self.sent_through.max(tip);
+            return Some((previous, tip));
+        }
+
+        let after = if mode == Replicate::Retry {
+            // Consume the hint once so an undurable prefix cannot stay out of repair forever.
+            retry_after(
+                self.match_index,
+                self.received_through,
+                core::mem::take(&mut self.receipt_fresh),
+            )
+        } else {
+            self.sent_through
+        };
+        if after < through {
+            self.sent_through = self.sent_through.max(through);
+            return Some((after, through));
+        }
+        match mode {
+            Replicate::New => None,
+            Replicate::Retry => Some((after, after)),
+            Replicate::Commit => Some((self.match_index, self.match_index)),
         }
     }
 }
@@ -522,30 +551,23 @@ impl Node {
         let Some(live) = &mut self.multicast else {
             return Vec::new();
         };
-        let mut indexes = BTreeSet::new();
+        let mut ranges = Vec::new();
         for progress in peers.values_mut() {
             if let Some((first, through)) = progress.pending_gap.take()
                 && through > progress.match_index
             {
-                let first = first.max(progress.match_index + 1);
-                indexes.extend(first..=through);
+                ranges.push((first.saturating_sub(1).max(progress.match_index), through));
             }
         }
-        if let Some(&through) = indexes.last() {
-            live.repaired_through = live.repaired_through.max(through);
-        }
-        let term = self.hard_state.current_term;
-        indexes
-            .into_iter()
-            .map(|index| {
-                Effect::MulticastRepair(Self::append_message(
-                    &self.log,
-                    term,
-                    index - 1,
-                    Some(index),
-                ))
-            })
-            .collect()
+        let mut effects = Vec::new();
+        Self::emit_multicast_ranges(
+            &self.log,
+            self.hard_state.current_term,
+            live,
+            &mut ranges,
+            &mut effects,
+        );
+        effects
     }
 
     pub(super) fn append_receipt(
@@ -757,42 +779,49 @@ impl Node {
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
-            } else {
-                let base = self.log.commit_index.max(live.start);
-                let through =
-                    self.log
-                        .window_tip(base, available.min(base.saturating_add(window)), bytes);
-                let after = live.sent.max(live.start);
-                if after < through {
-                    for index in (after + 1)..=through {
-                        effects.push(Effect::MulticastAppend(Self::append_message(
-                            &self.log,
-                            term,
-                            index - 1,
-                            Some(index),
-                        )));
+                let mut ranges = Vec::new();
+                for (&peer, progress) in peers {
+                    let through = progress.eligible(&self.log, available, window, bytes);
+                    if let Some((after, through)) = progress.plan_appends(through, mode) {
+                        if after == through {
+                            effects.push(Self::append_effect(&self.log, term, peer, after, None));
+                        } else {
+                            ranges.push((after, through));
+                        }
                     }
-                    live.sent = through;
-                    return;
                 }
-                if mode == Replicate::New {
-                    return;
-                }
-                // With no new live data, send the commit watermark by unicast.
-                available = 0;
+                Self::emit_multicast_ranges(&self.log, term, live, &mut ranges, effects);
+                return;
             }
+            let base = self.log.commit_index.max(live.start);
+            let through =
+                self.log
+                    .window_tip(base, available.min(base.saturating_add(window)), bytes);
+            let after = live.sent.max(live.start);
+            if after < through {
+                for index in (after + 1)..=through {
+                    effects.push(Effect::MulticastAppend(Self::append_message(
+                        &self.log,
+                        term,
+                        index - 1,
+                        Some(index),
+                    )));
+                }
+                live.sent = through;
+                return;
+            }
+            if mode == Replicate::New {
+                return;
+            }
+            // With no new live data, send the commit watermark by unicast.
+            available = 0;
         }
         let start = effects.len();
         for (&peer, progress) in peers {
-            Self::emit_appends(
-                &self.log,
-                term,
-                progress.eligible(&self.log, available, window, bytes),
-                peer,
-                progress,
-                mode,
-                effects,
-            );
+            let through = progress.eligible(&self.log, available, window, bytes);
+            if let Some((after, through)) = progress.plan_appends(through, mode) {
+                Self::emit_appends(&self.log, term, peer, after, through, effects);
+            }
         }
         // Keep equal appends adjacent so unicast sends can share one encoding.
         effects[start..].sort_unstable_by_key(|effect| {
@@ -810,9 +839,6 @@ impl Node {
             };
             (*prev_log_index, entry.is_none(), *recipient)
         });
-        if mode == Replicate::Retry {
-            self.multicast_repairs(effects, start);
-        }
     }
 
     fn replicate_peer(&mut self, peer: NodeId, mode: Replicate, effects: &mut Vec<Effect>) {
@@ -826,101 +852,72 @@ impl Node {
             }
             available = available.min(live.start.max(live.sent));
         }
-        let start = effects.len();
         if let Some(progress) = peers.get_mut(&peer) {
-            Self::emit_appends(
+            let term = self.hard_state.current_term;
+            let through = progress.eligible(
                 &self.log,
-                self.hard_state.current_term,
-                progress.eligible(
-                    &self.log,
-                    available,
-                    self.replication_window.get().into(),
-                    self.replication_window_bytes,
-                ),
-                peer,
-                progress,
-                mode,
-                effects,
+                available,
+                self.replication_window.get().into(),
+                self.replication_window_bytes,
             );
-        }
-        if mode == Replicate::Retry {
-            self.multicast_repairs(effects, start);
+            if let Some((after, through)) = progress.plan_appends(through, mode) {
+                if let Some(live) = &mut self.multicast
+                    && after < through
+                {
+                    Self::emit_multicast_ranges(
+                        &self.log,
+                        term,
+                        live,
+                        &mut [(after, through)],
+                        effects,
+                    );
+                } else {
+                    Self::emit_appends(&self.log, term, peer, after, through, effects);
+                }
+            }
         }
     }
 
-    fn multicast_repairs(&mut self, effects: &mut Vec<Effect>, start: usize) {
-        let Some(live) = &mut self.multicast else {
-            return;
-        };
-        let mut last = 0;
-        let mut position = 0;
-        effects.retain_mut(|effect| {
-            position += 1;
-            if position <= start {
-                return true;
+    fn emit_multicast_ranges(
+        log: &LogState,
+        term: Term,
+        live: &mut LiveStream,
+        ranges: &mut [(LogIndex, LogIndex)],
+        effects: &mut Vec<Effect>,
+    ) {
+        ranges.sort_unstable();
+        let mut emitted = 0;
+        for &(after, through) in ranges.iter() {
+            let after = after.max(emitted);
+            if after < through {
+                for index in (after + 1)..=through {
+                    effects.push(Effect::MulticastRepair(Self::append_message(
+                        log,
+                        term,
+                        index - 1,
+                        Some(index),
+                    )));
+                }
+                emitted = through;
             }
-            let Effect::Send { message, .. } = effect else {
-                return true;
-            };
-            let Message::AppendEntries {
-                entry: Some(entry), ..
-            } = message
-            else {
-                return true;
-            };
-            if entry.index == last {
-                return false;
-            }
-            last = entry.index;
-            live.repaired_through = live.repaired_through.max(last);
-            *effect = Effect::MulticastRepair(message.clone());
-            true
-        });
+        }
+        live.repaired_through = live.repaired_through.max(emitted);
     }
 
     fn emit_appends(
         log: &LogState,
         term: Term,
-        through: LogIndex,
         peer: NodeId,
-        progress: &mut PeerProgress,
-        mode: Replicate,
+        after: LogIndex,
+        through: LogIndex,
         effects: &mut Vec<Effect>,
     ) {
-        if let Some(previous) = progress.probe_previous {
-            if mode == Replicate::Retry {
-                let entry = previous.checked_add(1).filter(|&index| index <= through);
-                progress.sent_through = progress.sent_through.max(entry.unwrap_or(previous));
-                effects.push(Self::append_effect(log, term, peer, previous, entry));
-            }
-            return;
-        }
-
-        let after = if mode == Replicate::Retry {
-            // Consume the hint once so loss, a stalled writer, or a follower
-            // restart cannot keep an undurable prefix out of repair forever.
-            retry_after(
-                progress.match_index,
-                progress.received_through,
-                core::mem::take(&mut progress.receipt_fresh),
-            )
-        } else {
-            progress.sent_through
-        };
         if after < through {
             for index in (after + 1)..=through {
                 effects.push(Self::append_effect(log, term, peer, index - 1, Some(index)));
             }
-            progress.sent_through = progress.sent_through.max(through);
-        } else if mode != Replicate::New {
-            // Probe a fully received window for a durable ACK. If the follower
-            // lost that prefix, the next retry starts at the durable match.
-            let previous = if mode == Replicate::Retry {
-                after
-            } else {
-                progress.match_index
-            };
-            effects.push(Self::append_effect(log, term, peer, previous, None));
+        } else {
+            effects.push(Self::append_effect(log, term, peer, after, None));
         }
     }
 

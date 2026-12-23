@@ -592,6 +592,39 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
 }
 
 #[test]
+fn multicast_gap_repair_merges_overlaps_without_filling_unrequested_ranges() {
+    let mut node = elect(
+        Node::new(1, 2..=5)
+            .unwrap()
+            .with_multicast_stream()
+            .with_replication_window(10u32.try_into().unwrap()),
+    );
+    for _ in 0..10 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    let live = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 10,
+    });
+    assert!(live_indexes(&live).eq(1..=10));
+
+    for (from, first, through) in [(2, 1, 4), (3, 2, 3), (4, 4, 5), (5, 8, 9)] {
+        assert!(
+            node.step(Event::Received {
+                from,
+                message: Message::AppendGap {
+                    term: 1,
+                    first,
+                    through,
+                },
+            })
+            .is_empty()
+        );
+    }
+    assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq((1..=5).chain(8..=9)));
+}
+
+#[test]
 fn inherited_suffix_does_not_block_a_new_terms_live_window() {
     let mut node = elect(
         Node::recover(
