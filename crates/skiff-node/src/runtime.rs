@@ -156,7 +156,7 @@ impl ContiguousApplication {
 struct Outbound {
     destination: SocketAddr,
     frame: Frame,
-    heartbeat: bool,
+    kind: OutboundKind,
     logical_deliveries: usize,
     queued_at: Option<Instant>,
 }
@@ -165,9 +165,17 @@ struct Outbound {
 enum OutboundKind {
     Append,
     GapRepair,
+    MulticastLive,
+    MulticastReplay,
     Heartbeat,
     Keepalive,
     Control,
+}
+
+impl OutboundKind {
+    fn is_heartbeat(self) -> bool {
+        self == Self::Heartbeat || self == Self::Keepalive
+    }
 }
 
 struct UdpPacing {
@@ -200,7 +208,7 @@ impl UdpPacing {
 #[derive(PartialEq)]
 enum AppendRoute {
     Peers(Vec<NodeId>),
-    Group(SocketAddr),
+    Group(SocketAddr, OutboundKind),
 }
 
 type AppendReply = (NodeId, Message);
@@ -724,30 +732,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
                     }
-                    let TransportProfile::UdpMulticast { group } = self.profile else {
-                        return Err(RuntimeError::new(
-                            "multicast append requires a multicast group",
-                        ));
-                    };
-                    let (destination, message) = match effect {
-                        Effect::MulticastAppend(message) => (group, message),
-                        Effect::MulticastRepair(message) => {
-                            (self.repair_group.unwrap_or(group), message)
-                        }
-                        _ => unreachable!("matched a multicast effect"),
-                    };
-                    let route = AppendRoute::Group(destination);
-                    if let Some((current, batch)) = &mut pending
-                        && *current == route
-                        && batch.try_push(&message)
-                    {
-                        continue;
-                    }
-                    self.finish_append_packet(pending.take(), append_kind)?;
-                    pending = Some((
-                        route,
-                        start_append_packet(message, self.append_compression)?,
-                    ));
+                    self.queue_multicast(effect, &mut pending, append_kind)?;
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -896,8 +881,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 AppendRoute::Peers(peers) => {
                     self.route_unicast(peers, frame, kind, entries)?;
                 }
-                AppendRoute::Group(group) => {
-                    self.enqueue_packet(*group, frame, kind, entries * self.peers.len())?;
+                AppendRoute::Group(group, kind) => {
+                    self.enqueue_packet(*group, frame, *kind, entries * self.peers.len())?;
                 }
             }
         }
@@ -919,6 +904,45 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.enqueue_packet(destination, frame.clone(), kind, entries)?;
         }
         self.enqueue_packet(self.peer_address(last)?, frame, kind, entries)
+    }
+
+    fn queue_multicast(
+        &mut self,
+        effect: Effect,
+        pending: &mut Option<(AppendRoute, AppendBatch)>,
+        append_kind: OutboundKind,
+    ) -> Result<(), RuntimeError> {
+        let TransportProfile::UdpMulticast { group } = self.profile else {
+            return Err(RuntimeError::new(
+                "multicast append requires a multicast group",
+            ));
+        };
+        let (destination, kind, message) = match effect {
+            Effect::MulticastAppend(message) => (group, OutboundKind::MulticastLive, message),
+            Effect::MulticastRepair(message) => (
+                self.repair_group.unwrap_or(group),
+                if append_kind == OutboundKind::GapRepair {
+                    OutboundKind::GapRepair
+                } else {
+                    OutboundKind::MulticastReplay
+                },
+                message,
+            ),
+            _ => unreachable!("matched a multicast effect"),
+        };
+        let route = AppendRoute::Group(destination, kind);
+        if let Some((current, batch)) = pending
+            && *current == route
+            && batch.try_push(&message)
+        {
+            return Ok(());
+        }
+        self.finish_append_packet(pending.take(), append_kind)?;
+        *pending = Some((
+            route,
+            start_append_packet(message, self.append_compression)?,
+        ));
+        Ok(())
     }
 
     fn peer_address(&self, recipient: NodeId) -> Result<SocketAddr, RuntimeError> {
@@ -961,18 +985,28 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 Err(error) => return Err(RuntimeError::new(format!("send failed: {error}"))),
             };
-            let sent_bytes = self
-                .outbound
-                .iter()
-                .take(sent)
-                .map(|outbound| outbound.frame.len())
-                .sum::<usize>();
-            let logical_deliveries = self
-                .outbound
-                .iter()
-                .take(sent)
-                .map(|outbound| outbound.logical_deliveries)
-                .sum::<usize>();
+            let observe = self.telemetry.enabled();
+            let (mut sent_bytes, mut logical_deliveries) = (0, 0);
+            let (mut live_bytes, mut gap_bytes, mut replay_bytes) = (0, 0, 0);
+            for outbound in self.outbound.iter().take(sent) {
+                let bytes = outbound.frame.len();
+                sent_bytes += bytes;
+                logical_deliveries += outbound.logical_deliveries;
+                if observe {
+                    match outbound.kind {
+                        OutboundKind::MulticastLive => live_bytes += bytes,
+                        OutboundKind::GapRepair if outbound.destination.ip().is_multicast() => {
+                            gap_bytes += bytes;
+                        }
+                        OutboundKind::MulticastReplay => replay_bytes += bytes,
+                        _ => {}
+                    }
+                }
+            }
+            if live_bytes != 0 || gap_bytes != 0 || replay_bytes != 0 {
+                self.telemetry
+                    .multicast_bytes_sent(live_bytes, gap_bytes, replay_bytes);
+            }
             if self.telemetry.enabled()
                 && let Some(queued_at) = self
                     .outbound
@@ -1026,7 +1060,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         kind: OutboundKind,
         logical_deliveries: usize,
     ) -> Result<(), RuntimeError> {
-        let heartbeat = kind == OutboundKind::Heartbeat || kind == OutboundKind::Keepalive;
+        let heartbeat = kind.is_heartbeat();
         let urgent = self.udp_pacing.is_some()
             && (kind == OutboundKind::Control || kind == OutboundKind::Keepalive);
         let priority_repair = kind == OutboundKind::GapRepair
@@ -1058,9 +1092,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         if heartbeat
             && let Some(existing) = self.outbound.range_mut(lane).rev().find(|outbound| {
-                outbound.destination == destination && (!urgent || outbound.heartbeat)
+                outbound.destination == destination && (!urgent || outbound.kind.is_heartbeat())
             })
-            && existing.heartbeat
+            && existing.kind.is_heartbeat()
         {
             let next_bytes = self
                 .outbound_bytes
@@ -1099,7 +1133,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let outbound = Outbound {
             destination,
             frame,
-            heartbeat,
+            kind,
             logical_deliveries,
             queued_at,
         };
@@ -1722,6 +1756,25 @@ mod tests {
                 .iter()
                 .map(|item| item.destination)
                 .eq([group, repair])
+        );
+    }
+
+    #[test]
+    fn udp_multicast_keeps_live_and_replay_accounting_separate_on_one_group() {
+        let group = "239.192.0.1:9100".parse().unwrap();
+        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+        runtime
+            .execute_effects(VecDeque::from([
+                Effect::MulticastAppend(append(1)),
+                Effect::MulticastRepair(append(2)),
+            ]))
+            .unwrap();
+        assert!(
+            runtime
+                .outbound
+                .iter()
+                .map(|item| item.kind)
+                .eq([OutboundKind::MulticastLive, OutboundKind::MulticastReplay])
         );
     }
 

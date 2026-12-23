@@ -1098,6 +1098,16 @@ reserve repair service or reduce admission until it shrinks. These
 are starting thresholds, not a promise of five-second recovery or
 a change to Raft quorum membership.
 
+The multicast bandwidth panel splits original live bytes, targeted
+gap repair and periodic replay at UDP handoff. In four Docker trials
+at 1.0M commands/s for 10 s with a 450 Mbps pacing target, a single
+data datagram was discarded on voter 3 after about 2M entries. All
+voters finished by 10.18 s. Live data cost about 331 MB per run, and
+periodic replay accounted for 15–30 MB; only about 1–2 kB went to
+targeted repair. Raising the reorder cap from 256 to 4,096 entries
+with the same byte cap did not improve completion in the two trials
+per setting.
+
 For a completed benchmark, stop offering at the specified duration but
 keep all voters alive until each voter has applied the full workload.
 Use `skiff.log.apply.index` by voter to gate shutdown, and report the

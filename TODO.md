@@ -30,9 +30,11 @@ under the same quorum and durability rules.
 - [ ] Reduce whole-window retries when targeted repair is in flight. Carry
   explicit receiver incarnation if hints need to survive beyond one retry
   tick. Coalesce replies without losing recovery from a dropped ACK.
-- [ ] Measure repair bytes and queue time separately from live sends. Test a
-  bounded repair budget under both isolated loss and loss shared by the quorum;
-  verify repair cannot crowd out live data or starve a follower needed to commit.
+- [x] Report multicast live, targeted repair, and periodic replay bytes
+  separately at UDP handoff.
+- [ ] Measure repair queue age separately and test a bounded repair budget
+  under isolated loss and loss shared by the quorum. Verify repair cannot
+  crowd out live data or starve a follower needed to commit.
 - [x] Keep retry on explicit unicast when group traffic is lost. Test that
   group-only loss still allows commit.
 - [ ] Keep higher-term traffic, votes, and ACKs moving under WAL and send

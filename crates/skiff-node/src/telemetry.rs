@@ -25,6 +25,7 @@ struct Instruments {
     oldest_sent_frame_age_ns: Histogram<u64>,
     receive_storage_blocked_ns: Counter<u64>,
     frame_bytes_sent: Counter<u64>,
+    multicast_bytes_sent: Counter<u64>,
     logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
     unauthenticated_datagrams: Counter<u64>,
@@ -144,6 +145,12 @@ impl Telemetry {
                 &meter,
                 "skiff.network.frame_bytes.sent",
                 "Encoded frame bytes taken by the transport, excluding outer headers",
+                "By",
+            ),
+            multicast_bytes_sent: counter(
+                &meter,
+                "skiff.network.multicast.bytes.sent",
+                "Encoded multicast payload bytes accepted by UDP, by traffic class",
                 "By",
             ),
             logical_deliveries_sent: counter(
@@ -301,6 +308,22 @@ impl Telemetry {
             inner
                 .logical_deliveries_sent
                 .add(as_u64(logical_deliveries), &[]);
+        }
+    }
+
+    pub(crate) fn multicast_bytes_sent(&self, live: usize, gap_repair: usize, replay: usize) {
+        if let Some(inner) = &self.inner {
+            for (kind, bytes) in [
+                ("live", live),
+                ("gap_repair", gap_repair),
+                ("replay", replay),
+            ] {
+                if bytes != 0 {
+                    inner
+                        .multicast_bytes_sent
+                        .add(as_u64(bytes), &[KeyValue::new("kind", kind)]);
+                }
+            }
         }
     }
 

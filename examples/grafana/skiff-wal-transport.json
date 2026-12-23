@@ -148,6 +148,17 @@
       "targets": [
         {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_history_load_duration_nanoseconds_total{job=\"$job\"}[$window]) / 1e9"}
       ]
+    },
+    {
+      "id": 12, "title": "Multicast live and repair bandwidth", "type": "timeseries",
+      "description": "UDP-accepted encoded bytes, split into original live data, targeted gap repair, and periodic replay. Counts each multicast datagram once; excludes control and outer headers.",
+      "gridPos": {"x": 12, "y": 32, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "bps", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}} · {{kind}}", "expr": "8 * rate(skiff_network_multicast_bytes_sent_total{job=\"$job\"}[$window])"}
+      ]
     }
   ]
 }
