@@ -133,6 +133,43 @@ long outages.
 
 ## Acceptance tests
 
+### Local five-voter baseline
+
+Docker Desktop, five voters with file WALs, 2 MiB WAL groups, 20 ms
+heartbeats, and the same early-replication benchmark build for both
+transports. The in-process generator offered 800k 32-byte commands/s
+for 10 s. Multicast used a 450 Mbps pacing target; TCP was unpaced.
+Completion is the first full-apply OTLP sample for each voter (250 ms
+export cadence). Leader bytes are encoded transport handoff, excluding
+outer headers; TCP handoff is not a measurement of socket or wire bytes.
+
+| Transport and fault | Leader full apply | All five full apply | Leader handoff | Periodic multicast replay |
+| --- | ---: | ---: | ---: | ---: |
+| TCP, clean | 10.05 s | 10.23 s | 1,088 MB | — |
+| TCP, voter 5 paused 204 ms | 10.04 s | 10.22 s | 1,098 MB | — |
+| Multicast, clean | 10.04 s | 10.23 s | 276 MB | 11 MB |
+| Multicast, one voter paused 200–211 ms (three runs, voters 3 and 5) | 12.05–12.30 s | 15.36–15.71 s | 547–555 MB | 282–290 MB |
+
+All five applied 8M entries in every run. Clean multicast used about
+one-quarter of TCP's encoded leader handoff with comparable completion
+time. The pause had little effect on TCP completion. In each paused
+multicast run, the impaired voter's durable gap grew by roughly
+270–300k entries/s from half a second after resume to the end of
+offering. At leader completion it had roughly 3M entries left.
+All paused multicast runs sent about 264 MB of live data and less
+than 1 MB of targeted repair, while periodic replay exceeded live
+bytes. This is a baseline for under-load recovery, not a link
+ceiling or a client latency result.
+
+The deterministic runtime test drops the same final live datagram
+for one through four of the followers, then drops the first
+multicast repair. The leader commits without repair only when two
+or more followers received the original. The next repair tick
+restores all five without another proposal. This tests quorum
+correctness and idle progress separately from the process pause.
+
+### Test matrix
+
 - Deterministic: drop an interior or final live packet, a gap request,
   a repair packet, and a durable ACK. Include duplicate requests across
   receive turns, queue-full and partial-send cases, and term changes
