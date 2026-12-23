@@ -1031,6 +1031,73 @@ confirmed 72M applied on each. The leader had committed 47.85M at second
 after the offer window and 0.49M commands/s through all-voter completion.
 The leader sent 6.77 GB of encoded frames across the full run.
 
+At leader completion, voter 3 was missing about 20.84M entries and
+had no accepted-but-undurable backlog in the last sample. During the
+remaining 46.8 s, the leader handed off 1.62 GB of encoded frames and
+voter 3 spent about 4.45 s in checkpoint sync calls. Voter 3 applied
+753k/s from seconds 99–120 and 187k/s from seconds 120–145, even after
+live traffic stopped. The slower phase therefore cannot be explained
+by competing live frames alone. The cold-history load counters on
+**WAL and transport** separate page loading and decoding on the Raft
+thread from checkpoint syncs on the writer.
+
+With TCP and the same offered rate, durable storage and WAL profile,
+all three voters reached full apply at 61.1 s and the leader sent
+4.99 GB. Each TCP voter spent about 18 s in checkpoint sync calls:
+more than on multicast, despite a much shorter run. This isolates the
+large difference to the replication path on this host.
+
+In a 20 s TCP rate sweep with the same all-voter completion rule:
+
+| Offered (M commands/s) | Leader commit, seconds 5–20 (M/s) | Last voter applied full workload (s) | Encoded leader egress, seconds 5–20 (Mbps) |
+| ---: | ---: | ---: | ---: |
+| 1.40 | 1.40 | 20.15 | 795 |
+| 1.60 | 1.60 | 20.25 | 926 |
+| 1.80 | 1.65 | 21.69 | 914 |
+
+At 1.80M/s offered the leader was about 2.7M commits behind the schedule
+at second 20. Through all-voter completion this trial delivered 1.66M/s.
+Encoded bytes are measured before outer network headers. The Docker
+network shares a host and does not establish a physical 1 GbE ceiling.
+
+The 60 s TCP repeat at 1.60M/s offered did not sustain the short-run
+rate. At second 60 all three voters had applied 85.11M of 96M entries.
+They stayed together through completion at 86.4 s, or 1.11M/s including
+drain. Mean checkpoint sync grew from 1.6–2.1 ms in the first 20 s to
+28–40 ms during the drain, consuming 82–86% of each writer's wall time.
+Leader egress also fell from about 860–890 Mbps to 530–560 Mbps. This
+long run exposed storage pressure, rather than a single slow TCP voter.
+The 1.40M/s 60 s repeat reached 82.08M leader commits during the offer
+window, then all voters applied all 84M by 62.14 s (1.35M/s including
+drain). It was the highest delivered rate in the one-minute TCP trials.
+
+In a separate instrumented 20 s multicast trial at 1.20M/s, a 213 ms
+pause introduced a receive gap on voter 3. After the leader committed
+the last entry at 21.06 s, voter 3 had 10.39M entries left, all outside
+its accepted prefix, and took a further 10.21 s to finish. During that
+tail the leader loaded 42,491 cold WAL pages in 1.18 s, while the
+follower spent 1.26 s in checkpoint sync. These are separate clocks
+that can overlap. Cold page reads are material, but neither they nor
+sync time alone explains the drain.
+
+Set a lag budget from the desired write failover time. The oldest
+leader-committed entry the follower has not made durable gives the lag
+age. Translate a time-to-heal budget into bytes using measured spare
+repair goodput; under continuing load that is the useful repair rate
+minus the live rate if the follower is no longer retaining new data.
+If spare goodput is zero or negative, the gap cannot close at that load.
+In a three-voter cluster, a persistently stale third copy calls for
+restoring redundancy while the existing quorum is still healthy.
+In the 145.6 s multicast run, voter 3 passed one second of durable lag
+at second 6 and five seconds at second 12, measured from the first
+samples crossing each log position. These thresholds would have
+flagged the trouble well before the end of the offer window.
+As an initial operational budget, warn at a sustained one-second
+durable lag and act at five seconds if the gap is still growing:
+reserve repair service or reduce admission until it shrinks. These
+are starting thresholds, not a promise of five-second recovery or
+a change to Raft quorum membership.
+
 For a completed benchmark, stop offering at the specified duration but
 keep all voters alive until each voter has applied the full workload.
 Use `skiff.log.apply.index` by voter to gate shutdown, and report the
