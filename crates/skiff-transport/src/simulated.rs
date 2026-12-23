@@ -64,6 +64,15 @@ impl SimulatedNetwork {
     ///
     /// Returns an error when the datagram ID is unknown.
     pub fn deliver(&self, id: u64) -> Result<(), Error> {
+        self.deliver_except(id, &[])
+    }
+
+    /// Delivers a datagram after simulating loss at the excluded endpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the datagram ID is unknown.
+    pub fn deliver_except(&self, id: u64, excluded: &[SocketAddr]) -> Result<(), Error> {
         let mut state = self.state.borrow_mut();
         let datagram = state
             .pending
@@ -81,7 +90,9 @@ impl SimulatedNetwork {
             [datagram.destination].into_iter().collect()
         };
         for recipient in recipients {
-            if let Some(queue) = state.bound.get_mut(&recipient) {
+            if !excluded.contains(&recipient)
+                && let Some(queue) = state.bound.get_mut(&recipient)
+            {
                 queue.push_back(ReceivedDatagram {
                     source: datagram.source,
                     bytes: datagram.bytes.clone(),

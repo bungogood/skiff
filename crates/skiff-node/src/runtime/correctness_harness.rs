@@ -43,19 +43,28 @@ impl Harness {
     }
 
     fn with_profile(profile: TransportProfile, repair: Option<SocketAddr>) -> Self {
+        Self::with_voters(&NODE_IDS, profile, repair)
+    }
+
+    fn with_voters(
+        voters: &[NodeId],
+        profile: TransportProfile,
+        repair: Option<SocketAddr>,
+    ) -> Self {
         let network = SimulatedNetwork::default();
-        let addresses = BTreeMap::from([
-            (1, "127.0.0.1:19101".parse().unwrap()),
-            (2, "127.0.0.1:19102".parse().unwrap()),
-            (3, "127.0.0.1:19103".parse().unwrap()),
-        ]);
-        let nodes = NODE_IDS
-            .into_iter()
+        let addresses: BTreeMap<NodeId, SocketAddr> = voters
+            .iter()
+            .copied()
+            .zip((19101..).map(|port| SocketAddr::from(([127, 0, 0, 1], port))))
+            .collect();
+        let nodes = voters
+            .iter()
+            .copied()
             .map(|id| {
                 let storage = MemoryStorage::default();
                 let node = Node::recover(
                     id,
-                    NODE_IDS.into_iter().filter(|peer| *peer != id),
+                    voters.iter().copied().filter(|peer| *peer != id),
                     storage.recovered_state().unwrap(),
                 )
                 .unwrap();
@@ -164,7 +173,7 @@ impl Harness {
 
     fn drain(&mut self) -> Result<(), RuntimeError> {
         for _ in 0..100 {
-            let pending = self.pending();
+            let pending = self.network.pending();
             if pending.is_empty() {
                 self.assert_invariants();
                 return Ok(());
@@ -172,7 +181,8 @@ impl Harness {
             for frame in pending {
                 self.network.deliver(frame.id).unwrap();
             }
-            for id in NODE_IDS {
+            let voters: Vec<_> = self.nodes.keys().copied().collect();
+            for id in voters {
                 self.poll(id)?;
             }
         }
@@ -221,7 +231,7 @@ impl Harness {
         drop(old);
         let node = Node::recover(
             id,
-            NODE_IDS.into_iter().filter(|peer| *peer != id),
+            self.addresses.keys().copied().filter(|peer| *peer != id),
             recovered,
         )
         .unwrap();
@@ -421,6 +431,71 @@ fn losing_the_live_group_still_allows_repair_group_commit() {
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
         assert_eq!(runtime.node.applied_index(), 1);
+    }
+}
+
+#[test]
+fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
+    let group = "239.192.0.1:19100".parse().unwrap();
+    let repair_group = "239.192.0.2:19104".parse().unwrap();
+    let voters = [1, 2, 3, 4, 5];
+    for missed in 1..=4 {
+        let mut harness = Harness::with_voters(
+            &voters,
+            TransportProfile::UdpMulticast { group },
+            Some(repair_group),
+        );
+        harness.campaign(1).unwrap();
+        harness.drain().unwrap();
+        assert_eq!(harness.nodes[&1].node.role(), Role::Leader);
+
+        harness.propose(1, b"last entry before idle").unwrap();
+        let live = harness.network.pending();
+        assert_eq!(live.len(), 1, "one live transmission for four followers");
+        assert_eq!(live[0].destination, group);
+        let excluded: Vec<_> = voters[voters.len() - missed..]
+            .iter()
+            .map(|id| harness.addresses[id])
+            .collect();
+        harness
+            .network
+            .deliver_except(live[0].id, &excluded)
+            .unwrap();
+        for id in voters {
+            harness.poll(id).unwrap();
+        }
+        harness.drain().unwrap();
+        assert_eq!(
+            harness.nodes[&1].node.commit_index(),
+            u64::from(missed <= 2),
+            "the locally durable leader needs two matching durable followers"
+        );
+        for id in &voters[voters.len() - missed..] {
+            assert_eq!(harness.nodes[id].node.durable_index(), 0);
+        }
+
+        // No subsequent proposal is needed to reveal the missing final entry.
+        harness.heartbeat(1).unwrap();
+        let group_repair: Vec<_> = harness
+            .network
+            .pending()
+            .into_iter()
+            .filter(|packet| packet.destination == repair_group)
+            .collect();
+        assert_eq!(group_repair.len(), 1, "shared loss gets one repair copy");
+        harness.network.drop_datagram(group_repair[0].id).unwrap();
+        harness.drain().unwrap();
+        assert_eq!(
+            harness.nodes[&1].node.commit_index(),
+            u64::from(missed <= 2)
+        );
+
+        harness.heartbeat(1).unwrap();
+        harness.drain().unwrap();
+        for runtime in harness.nodes.values() {
+            assert_eq!(runtime.node.commit_index(), 1);
+            assert_eq!(runtime.node.applied_index(), 1);
+        }
     }
 }
 
