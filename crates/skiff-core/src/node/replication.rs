@@ -512,7 +512,7 @@ impl Node {
         first: LogIndex,
         through: LogIndex,
     ) -> Vec<Effect> {
-        if term != self.hard_state.current_term || first > through {
+        if term != self.hard_state.current_term || first == 0 || first > through {
             return Vec::new();
         }
         let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
@@ -524,11 +524,14 @@ impl Node {
         };
         if progress.probe_previous.is_some()
             || progress.repaired_gap_this_tick
-            || first <= progress.match_index
+            || through <= progress.match_index
             || through > progress.sent_through.max(multicast_sent)
         {
             return Vec::new();
         }
+        // A durable ACK can overtake a gap request. Keep its missing suffix
+        // and spend the repair budget only above the confirmed prefix.
+        let first = first.max(progress.match_index + 1);
         progress.repaired_gap_this_tick = true;
         let capped = self.log.window_tip(
             first - 1,

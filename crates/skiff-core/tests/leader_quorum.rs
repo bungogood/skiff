@@ -532,6 +532,56 @@ fn gap_repair_is_bounded_and_does_not_advance_commit() {
 }
 
 #[test]
+fn gap_repair_keeps_the_missing_suffix_after_a_durable_ack() {
+    for multicast in [false, true] {
+        let node = Node::new(1, [2, 3]).unwrap();
+        let mut node = elect(if multicast {
+            node.with_multicast_stream()
+        } else {
+            node
+        });
+        for _ in 0..8 {
+            node.propose(Bytes::new()).unwrap();
+        }
+        node.step(Event::LogDurable {
+            revision: LogRevision::INITIAL,
+            through: 8,
+        });
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 3,
+                retry_index: 4,
+            },
+        });
+        let gap = |first, through| Event::Received {
+            from: 2,
+            message: Message::AppendGap {
+                term: 1,
+                first,
+                through,
+            },
+        };
+        assert!(node.step(gap(1, 3)).is_empty());
+        let effects = node.step(gap(2, 6));
+        if multicast {
+            assert!(effects.is_empty());
+            assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq(4..=6));
+        } else {
+            assert!(
+                appends(&effects)
+                    .filter_map(|(_, _, entry)| entry.map(|entry| entry.index))
+                    .eq(4..=6)
+            );
+        }
+        assert_eq!(node.peer_match_index(2), Some(3));
+        assert_eq!(node.commit_index(), 3);
+    }
+}
+
+#[test]
 fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
     for multicast in [false, true] {
         let node = Node::new(1, 2..=9).unwrap();
