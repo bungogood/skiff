@@ -1108,6 +1108,28 @@ targeted repair. Raising the reorder cap from 256 to 4,096 entries
 with the same byte cap did not improve completion in the two trials
 per setting.
 
+In four more Docker trials, the leader was offered 1.20M commands/s
+for 12 s at the same 450 Mbps pacing target. One follower was paused
+for about 200 ms. The experimental build limited periodic replay to
+256 KiB per retry per far-behind follower while the leader had
+uncommitted entries. The cap did not apply to a follower within one
+replication window of the commit frontier.
+
+| Build (two runs each) | Leader commits at 12 s | Replay sent by 12 s | Leader finished | Last voter finished |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 8.57–8.74M | 197–206 MB | 21.05–21.30 s | 26.29–26.77 s |
+| Experimental cap | 11.80–11.83M | 122–129 MB | 14.54–14.55 s | 25.73–25.78 s |
+
+Both builds sent about 475 MB of original live data by completion.
+Baseline periodic replay alone sent 558–573 MB; the cap shifted enough
+bandwidth back to live replication to finish the leader about 6.5 s
+earlier. The paused voter was further behind at that point, and the
+all-voter finish improved by only about a second. Keep this cap out of
+the default: a replacement needs to spend repair bandwidth on the
+oldest missing ranges and reserve enough for durable lag to shrink.
+When measured catch-up cannot gain on live writes, reduce admission.
+Test with both one lagging voter and a loss that affects the quorum.
+
 For a completed benchmark, stop offering at the specified duration but
 keep all voters alive until each voter has applied the full workload.
 Use `skiff.log.apply.index` by voter to gate shutdown, and report the
