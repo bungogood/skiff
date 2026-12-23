@@ -944,6 +944,16 @@ and no durable-but-unapplied backlog. The unpaused control also showed
 a replication backlog. In a later repeat, the paused voter overtook the
 other follower; the blackout does not determine which voter finishes last.
 
+Eight clean repeats at the same settings crossed follower startup order
+and IP assignment, with two trials per combination. Voter 2 finished
+last five times and voter 3 three times, always 0.55–1.17 s apart.
+Repeating the original layout switched the lagging voter from 3 to 2,
+and the two repeats with both startup order and IPs swapped also
+switched. The slow follower lacked 0.69–1.59M accepted entries at leader
+commit, with at most 13k awaiting durability. In one run voter 3 fell
+1.17 s behind voter 2 despite recording only seven UDP receive-buffer
+drops; the drop total alone cannot identify which hole drove the lag.
+
 Multicast live batches advance with quorum commit. A follower behind a
 hole can retain at most 256 nearby entries and records a gap hint for
 farther-ahead entries. It then depends on the leader's repair stream to
