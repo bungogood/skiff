@@ -4,6 +4,8 @@
 //! the fields that follow. A data frame carries one append or a contiguous
 //! run with a shared entry term and, when possible, an implicit command length.
 
+use std::collections::VecDeque;
+
 use bytes::{Buf, BufMut};
 use crc32c::crc32c;
 use skiff_core::{Entry, Message};
@@ -398,6 +400,26 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
 ///
 /// Returns an error for an invalid version, kind, size, checksum, or message body.
 pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
+    let mut rest = VecDeque::new();
+    let first = decode_packet_into(frame, &mut rest)?;
+    Ok((first, rest.into()))
+}
+
+/// Decodes a packet, reusing the caller's buffer for the remaining appends.
+///
+/// # Errors
+///
+/// Returns an error for malformed frames, leaving `rest` empty.
+pub fn decode_packet_into(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
+    rest.clear();
+    let result = decode_packet_inner(frame, rest);
+    if result.is_err() {
+        rest.clear();
+    }
+    result
+}
+
+fn decode_packet_inner(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
     let bytes = frame.as_ref();
     if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
@@ -415,13 +437,13 @@ pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
         DATA_BATCH_CURRENT_VARIABLE => (false, true),
         DATA_BATCH_INHERITED_FIXED => (true, false),
         DATA_BATCH_INHERITED_VARIABLE => (true, true),
-        _ => return decode_single(frame, kind, payload_end).map(|message| (message, Vec::new())),
+        _ => return decode_single(frame, kind, payload_end),
     };
     if kind & compressed::FLAG == 0 {
-        decode_batch(&frame, payload_end, inherited, variable)
+        decode_batch(&frame, payload_end, inherited, variable, rest)
     } else {
         let expanded = compressed::unpack(&bytes[..payload_end], inherited)?;
-        decode_batch(&expanded, expanded.len(), inherited, variable)
+        decode_batch(&expanded, expanded.len(), inherited, variable, rest)
     }
 }
 
@@ -504,7 +526,8 @@ fn decode_batch(
     payload_end: usize,
     inherited: bool,
     variable: bool,
-) -> Result<(Message, Vec<Message>), Error> {
+    rest: &mut VecDeque<Message>,
+) -> Result<Message, Error> {
     if payload_end < BATCH_OVERHEAD - CRC_BYTES + usize::from(inherited) * INDEX_BYTES {
         return Err(Error::InvalidLength);
     }
@@ -562,12 +585,12 @@ fn decode_batch(
         Ok(message)
     };
     let first = read_record()?;
-    let mut rest = Vec::with_capacity(count - 1);
+    rest.reserve(count - 1);
     for _ in 1..count {
-        rest.push(read_record()?);
+        rest.push_back(read_record()?);
     }
     if !payload.is_empty() {
         return Err(Error::InvalidLength);
     }
-    Ok((first, rest))
+    Ok(first)
 }

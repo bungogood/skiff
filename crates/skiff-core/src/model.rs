@@ -31,6 +31,35 @@ pub struct Entry {
     pub command: Bytes,
 }
 
+impl Entry {
+    /// Conservatively charge the entry independent of transport packing.
+    #[must_use]
+    pub fn replication_bytes(&self) -> u64 {
+        10 + self.command.len() as u64
+    }
+}
+
+/// An entry and its cumulative replication byte position in the durable log.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub entry: Entry,
+    pub byte_end: u64,
+}
+
+/// Random access to evicted log entries; a read must never consult a new revision's cache.
+pub trait LogHistory: core::fmt::Debug {
+    /// Reads an entry the caller knows exists. Prefetch must stop at `through`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry is unreadable or missing.
+    fn read(
+        &self,
+        index: LogIndex,
+        through: LogIndex,
+    ) -> Result<HistoryEntry, alloc::string::String>;
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RecoveredState {
     pub hard_state: HardState,
@@ -126,10 +155,13 @@ pub enum ProposalError {
     },
     Retry(Bytes),
     LogFull,
+    HistoryReadFailed(alloc::string::String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
+    /// Stop processing effects and fail the node after a durable log read error.
+    HistoryReadFailed(alloc::string::String),
     PersistHardState(HardState),
     PersistLog {
         revision: LogRevision,

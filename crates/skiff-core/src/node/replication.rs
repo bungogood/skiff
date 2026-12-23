@@ -170,6 +170,7 @@ impl Node {
             return Err(message);
         };
         if self.pending_write.is_some()
+            || self.log.history_error.borrow().is_some()
             || *term == 0
             || *term != self.hard_state.current_term
             || *prev_log_index != self.last_log_index()
@@ -301,7 +302,7 @@ impl Node {
         }
         if let Some(incoming) = &entry
             && let Some(retained) = self.log.entry_at(incoming.index)
-            && retained != incoming
+            && &retained != incoming
         {
             if retained.term == incoming.term
                 || incoming.index <= self.log.commit_index
@@ -358,7 +359,7 @@ impl Node {
         let (index, append) = progress.reordered.pop_first()?;
         progress.reordered_bytes -= append.entry.command.len();
         let leader = progress.leader;
-        Some(self.accept_append(
+        let effects = self.accept_append(
             leader,
             Message::AppendEntries {
                 term: self.hard_state.current_term,
@@ -367,7 +368,8 @@ impl Node {
                 leader_commit: append.leader_commit,
                 entry: Some(append.entry),
             },
-        ))
+        );
+        Some(self.check_history(effects))
     }
 
     pub(super) fn log_suffix_replaced(&mut self, revision: LogRevision) -> Vec<Effect> {
@@ -381,9 +383,7 @@ impl Node {
             unreachable!("matched pending replacement");
         };
         let index = pending.entry.index;
-        let keep = usize::try_from(index - 1).expect("replacement is within the log");
-        self.log.entries.truncate(keep);
-        self.log.byte_ends.truncate(keep);
+        self.log.truncate(index - 1);
         self.log.push(pending.entry);
         self.log.revision = revision;
         self.log.replication_index = index;
@@ -661,12 +661,18 @@ impl Node {
             command,
         };
         let committed = self.log.commit_index;
-        let outstanding = self.log.byte_end(index - 1) - self.log.byte_end(committed);
+        let outstanding = self
+            .log
+            .byte_end(index - 1)
+            .saturating_sub(self.log.byte_end(committed));
+        if let Some(error) = &*self.log.history_error.borrow() {
+            return Err(ProposalError::HistoryReadFailed(error.clone()));
+        }
         // A current-term entry can establish commit across an inherited suffix.
         if index - 1 != self.log.inherited_index
             && (index - committed > MAX_UNCOMMITTED_ENTRIES
                 || (outstanding != 0
-                    && LogState::entry_bytes(&entry)
+                    && entry.replication_bytes()
                         > self.uncommitted_bytes.saturating_sub(outstanding)))
         {
             return Err(ProposalError::Retry(entry.command));
@@ -942,7 +948,7 @@ impl Node {
             prev_log_index: previous,
             prev_log_term: log.term_at(previous).unwrap_or(0),
             leader_commit: log.commit_index,
-            entry: index.and_then(|index| log.entry_at(index)).cloned(),
+            entry: index.and_then(|index| log.entry_at(index)),
         }
     }
 

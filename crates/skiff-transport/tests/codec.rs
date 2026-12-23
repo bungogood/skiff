@@ -4,7 +4,7 @@ use skiff_core::{Entry, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
     APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode,
-    decode_packet, encode,
+    decode_packet, decode_packet_into, encode,
 };
 
 const CHECKSUM_BYTES: usize = 4;
@@ -248,7 +248,20 @@ fn switching_to_variable_lengths_keeps_every_command() {
         rewrite_checksum(bytes);
     });
     assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
-    let (first, rest) = decode_packet(frame).unwrap();
+    let mut reuse = std::collections::VecDeque::with_capacity(8);
+    let capacity = reuse.capacity();
+    let late_error = edit(frame.clone(), |bytes| {
+        bytes[52..54].copy_from_slice(&u16::MAX.to_be_bytes());
+        rewrite_checksum(bytes);
+    });
+    assert_eq!(
+        decode_packet_into(late_error, &mut reuse),
+        Err(Error::InvalidLength)
+    );
+    assert!(reuse.is_empty());
+    let first = decode_packet_into(frame, &mut reuse).unwrap();
+    assert_eq!(reuse.capacity(), capacity);
+    let rest = reuse.into_iter();
     assert!(std::iter::once(first).chain(rest).eq(messages));
 }
 

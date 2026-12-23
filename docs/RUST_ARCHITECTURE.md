@@ -987,12 +987,41 @@ applied 9.6M entries within 12.16 s of offer start and neither follower
 reported UDP receive-buffer drops. Proposal generation was paced in the
 benchmark build; replication, WAL, and application paths were unchanged.
 
-The core retains the entries and byte offsets for replication and apply;
-`FileStorage` also keeps an entry vector for reads and suffix replacement
-alongside the on-disk WAL. The benchmark did not recycle old segments.
-Bound RAM with a hot log window and WAL reads; retire WAL segments only
-after a durable application snapshot is recoverable. A follower behind
-the retained log then needs snapshot installation, as in
+File-backed nodes now keep a hot tail for replication and apply. After
+application completes, the core trims older applied entries in batches;
+the trim is triggered by 131,072 applied entries or 16 MiB of nominal
+replication bytes and retains at most 65,536 applied entries / 8 MiB.
+Unapplied work is separate. The WAL stores the full durable history and
+uses one seek position per 256 records plus segment starts and a single
+bounded read page. Recovery validates the log without retaining the old
+commands, and replays a cold application prefix in bounded batches.
+`skiff.log.hot.entries` reports the hot tail size. A failed cold read
+stops the node rather than emitting a vote or append reply based on it.
+
+The 800k/s run with the WAL-backed hot tail completed all 48M commands
+on each voter. The last voter showed full apply 60.22 s after offer
+start; Docker reported a sampled peak working set of 120 MiB per voter.
+In a repeat with a 204 ms pause at second 20, the leader and healthy
+follower applied all 48M. The paused follower ended at 41.28M at the
+68 s runtime deadline: memory stayed bounded, but multicast repair
+still could not keep pace with live traffic. The largest sampled hot
+tail was 196k entries including unapplied work.
+
+A local proposal hands its persistence write directly to the writer.
+The transport and receive loop reuse their receive and append-batch queues,
+and quorum selection reuses its match-index buffer. Plain UDP commands
+slice their owned frame without a separate allocation or copy for each body.
+In an instrumented comparison at 600k/s for 8 s (4.8M commands, batched
+generator input), reuse took leader allocator calls from 453k to 416k
+and follower calls from about 360k to 180–181k each. Both versions already
+used direct proposal submission. These are process-wide allocation and
+reallocation calls, including the generator and telemetry, rather than
+OS syscalls or a CPU profile. Owning receive buffers, encoding outbound
+frames, and preparing apply/effect batches still account for allocations.
+
+No WAL segments were overwritten. Retire segments only after a durable
+application snapshot is recoverable. A follower behind the retained log
+then needs snapshot installation, as in
 [etcd's Raft log retention](https://etcd.io/docs/v3.5/op-guide/maintenance/#raft-log-retention).
 
 ### Batching the runtime-to-writer handoff

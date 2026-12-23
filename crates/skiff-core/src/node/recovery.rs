@@ -1,11 +1,11 @@
-use alloc::collections::BTreeSet;
-use core::{error::Error, fmt};
+use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
+use core::{cell::RefCell, error::Error, fmt};
 
-use crate::{HardState, LogIndex, LogRevision, NodeId, RecoveredState, Term};
+use crate::{HardState, LogHistory, LogIndex, LogRevision, NodeId, RecoveredState, Term};
 
 use super::{LogState, Node, RoleState};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecoveryError {
     InvalidNodeId,
     DuplicateVoter(NodeId),
@@ -22,6 +22,8 @@ pub enum RecoveryError {
         entry_term: Term,
         current_term: Term,
     },
+    History(String),
+    InvalidHistoryPosition(LogIndex),
 }
 
 impl fmt::Display for RecoveryError {
@@ -54,13 +56,14 @@ impl Node {
     ) -> Result<Self, RecoveryError> {
         let voters = validate_voters(id, peer_ids)?;
         validate_recovered_state(&voters, &recovered)?;
+        let quorum_matches = Vec::with_capacity(voters.len());
         let durable_index = recovered.log.last().map_or(0, |entry| entry.index);
         let mut offset = 0;
         let byte_ends = recovered
             .log
             .iter()
             .map(|entry| {
-                offset += LogState::entry_bytes(entry);
+                offset += entry.replication_bytes();
                 offset
             })
             .collect();
@@ -72,6 +75,10 @@ impl Node {
             log: LogState {
                 entries: recovered.log,
                 byte_ends,
+                base: 0,
+                base_bytes: 0,
+                history: None,
+                history_error: RefCell::default(),
                 inherited_index: 0,
                 revision: LogRevision::INITIAL,
                 replication_index: durable_index,
@@ -84,8 +91,54 @@ impl Node {
             replication_window: Self::DEFAULT_REPLICATION_WINDOW,
             replication_window_bytes: u64::MAX,
             uncommitted_bytes: u64::MAX,
+            quorum_matches,
             multicast: None,
         })
+    }
+
+    /// Restores a durable log through a paged reader. The complete prefix is
+    /// validated, but only the tail entry is retained in the core at startup.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid hard state, log, or an unreadable entry.
+    pub fn recover_with_history(
+        id: NodeId,
+        peer_ids: impl IntoIterator<Item = NodeId>,
+        hard_state: HardState,
+        durable_index: LogIndex,
+        history: Box<dyn LogHistory>,
+    ) -> Result<Self, RecoveryError> {
+        let mut node = Self::recover(
+            id,
+            peer_ids,
+            RecoveredState {
+                hard_state,
+                log: Vec::new(),
+            },
+        )?;
+        let mut offset = 0_u64;
+        for index in 1..=durable_index {
+            let stored = history
+                .read(index, durable_index)
+                .map_err(RecoveryError::History)?;
+            let entry = stored.entry;
+            validate_recovered_entry(index, entry.index, entry.term, hard_state.current_term)?;
+            let end = offset
+                .checked_add(entry.replication_bytes())
+                .filter(|&end| end == stored.byte_end)
+                .ok_or(RecoveryError::InvalidHistoryPosition(index))?;
+            if index == durable_index {
+                node.log.base = index - 1;
+                node.log.base_bytes = offset;
+                node.log.push(entry);
+            }
+            offset = end;
+        }
+        node.log.history = Some(history);
+        node.log.replication_index = durable_index;
+        node.log.durable_index = durable_index;
+        Ok(node)
     }
 }
 

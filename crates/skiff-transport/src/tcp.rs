@@ -127,11 +127,22 @@ impl DatagramTransport for TcpTransport {
         max_datagrams: usize,
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error> {
+        let mut received = VecDeque::new();
+        self.try_receive_into(max_datagrams, max_datagram_bytes, &mut received)?;
+        Ok(received.into())
+    }
+
+    fn try_receive_into(
+        &mut self,
+        max_datagrams: usize,
+        max_datagram_bytes: usize,
+        received: &mut VecDeque<ReceivedDatagram>,
+    ) -> Result<(), Error> {
+        received.clear();
         validate_receive_limits(max_datagrams, max_datagram_bytes)?;
         let now = Instant::now();
         self.pump_sends(now);
         self.accept(now)?;
-        let mut received = Vec::new();
         let mut idle = 0;
         while received.len() < max_datagrams && idle < self.incoming.len() {
             let Some(mut incoming) = self.incoming.pop_front() else {
@@ -146,7 +157,7 @@ impl DatagramTransport for TcpTransport {
                         self.incoming.retain(|stream| stream.peer != Some(peer));
                     }
                     if let Some(frame) = frame {
-                        received.push(frame);
+                        received.push_back(frame);
                         idle = 0;
                     } else {
                         idle += 1;
@@ -159,7 +170,7 @@ impl DatagramTransport for TcpTransport {
         if received.is_empty() {
             Err(Error::WouldBlock)
         } else {
-            Ok(received)
+            Ok(())
         }
     }
 }

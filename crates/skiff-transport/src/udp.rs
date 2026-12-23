@@ -1,5 +1,6 @@
 //! Portable nonblocking UDP transport.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
@@ -208,27 +209,38 @@ impl DatagramTransport for UdpTransport {
         max_datagrams: usize,
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error> {
+        let mut received = VecDeque::new();
+        self.try_receive_into(max_datagrams, max_datagram_bytes, &mut received)?;
+        Ok(received.into())
+    }
+
+    fn try_receive_into(
+        &mut self,
+        max_datagrams: usize,
+        max_datagram_bytes: usize,
+        received: &mut VecDeque<ReceivedDatagram>,
+    ) -> Result<(), Error> {
+        received.clear();
         validate_receive_limits(max_datagrams, max_datagram_bytes)?;
         let capacity = max_datagram_bytes
             .checked_add(1)
             .ok_or(Error::InvalidInput("maximum datagram size is too large"))?;
-        let mut received = Vec::with_capacity(max_datagrams);
         let buffer = &mut self.receive_buffer;
         if let Some((_, repair)) = &self.repair {
             let primary_limit = max_datagrams.div_ceil(2);
-            receive_from(&self.socket, &mut received, primary_limit, capacity, buffer)?;
+            receive_from(&self.socket, received, primary_limit, capacity, buffer)?;
             let primary_full = received.len() == primary_limit;
-            receive_from(repair, &mut received, max_datagrams, capacity, buffer)?;
+            receive_from(repair, received, max_datagrams, capacity, buffer)?;
             if primary_full {
-                receive_from(&self.socket, &mut received, max_datagrams, capacity, buffer)?;
+                receive_from(&self.socket, received, max_datagrams, capacity, buffer)?;
             }
         } else {
-            receive_from(&self.socket, &mut received, max_datagrams, capacity, buffer)?;
+            receive_from(&self.socket, received, max_datagrams, capacity, buffer)?;
         }
         if received.is_empty() {
             Err(Error::WouldBlock)
         } else {
-            Ok(received)
+            Ok(())
         }
     }
 }
@@ -283,7 +295,7 @@ fn received_frame(
 
 fn receive_from(
     socket: &UdpSocket,
-    received: &mut Vec<ReceivedDatagram>,
+    received: &mut VecDeque<ReceivedDatagram>,
     limit: usize,
     capacity: usize,
     buffer: &mut BytesMut,
@@ -296,7 +308,7 @@ fn receive_from(
         prepare_buffer(buffer, capacity);
         match socket.recv_from(&mut buffer[..capacity]) {
             Ok((length, source)) => {
-                received.push(received_frame(buffer, capacity, length, source, false));
+                received.push_back(received_frame(buffer, capacity, length, source, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,

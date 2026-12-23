@@ -11,6 +11,7 @@ mod simulated;
 mod tcp;
 mod udp;
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
@@ -147,6 +148,22 @@ pub trait DatagramTransport {
         max_datagrams: usize,
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error>;
+
+    /// Receives into a reusable batch, replacing its previous contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::try_receive`].
+    fn try_receive_into(
+        &mut self,
+        max_datagrams: usize,
+        max_datagram_bytes: usize,
+        received: &mut VecDeque<ReceivedDatagram>,
+    ) -> Result<(), Error> {
+        received.clear();
+        received.extend(self.try_receive(max_datagrams, max_datagram_bytes)?);
+        Ok(())
+    }
 }
 
 impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
@@ -160,6 +177,15 @@ impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
         max_datagram_bytes: usize,
     ) -> Result<Vec<ReceivedDatagram>, Error> {
         (**self).try_receive(max_datagrams, max_datagram_bytes)
+    }
+
+    fn try_receive_into(
+        &mut self,
+        max_datagrams: usize,
+        max_datagram_bytes: usize,
+        received: &mut VecDeque<ReceivedDatagram>,
+    ) -> Result<(), Error> {
+        (**self).try_receive_into(max_datagrams, max_datagram_bytes, received)
     }
 }
 

@@ -1,4 +1,5 @@
 pub(crate) mod format;
+pub(crate) mod history;
 mod prepared;
 mod segment;
 mod truncate;
@@ -8,9 +9,10 @@ pub use prepared::PreparedLog;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -24,20 +26,11 @@ use format::{
     HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SegmentHeader, encode_header_slot, encode_record,
     record_len,
 };
+use history::{INDEX_STRIDE, Index, Position, Reader};
 use segment::{ActiveSegment, PreparedSegment};
 
 pub(crate) fn has_committed_segments(directory: &Path) -> Result<bool, Error> {
     Ok(!segment::committed(directory)?.is_empty())
-}
-
-// Seek directly to a small neighborhood without keeping a record or an
-// offset for every entry. Segment starts are always indexed.
-const INDEX_STRIDE: LogIndex = 256;
-
-#[derive(Clone, Copy)]
-struct Position {
-    segment: u64,
-    offset: u64,
 }
 
 pub struct SegmentedWal {
@@ -47,7 +40,7 @@ pub struct SegmentedWal {
     active: ActiveSegment,
     last_index: LogIndex,
     durable_index: LogIndex,
-    positions: BTreeMap<LogIndex, Position>,
+    index: Arc<RwLock<Index>>,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
     write_buffer: Vec<u8>,
     batch_start: u64,
@@ -80,65 +73,8 @@ impl SegmentedWal {
 
         let mut segment_paths = segment::committed(&directory)?;
         segment_paths.sort_by_key(|(id, _)| *id);
-        let mut positions = BTreeMap::new();
-        let mut last_index = 0;
-
-        let active = if segment_paths.is_empty() {
-            let prepared = segment::prepare(&directory, config.segment_bytes, 0)?;
-            segment::activate(prepared, &directory, 1, config.segment_bytes)?.0
-        } else {
-            let mut last = None;
-            for (position, (id, path)) in segment_paths.iter().enumerate() {
-                let active = position + 1 == segment_paths.len();
-                let (header, marks) = segment::recover(
-                    path,
-                    active,
-                    |marks: &mut Vec<(LogIndex, Position)>, offset, entry| {
-                        if entry.index.is_multiple_of(INDEX_STRIDE) {
-                            marks.push((
-                                entry.index,
-                                Position {
-                                    segment: *id,
-                                    offset,
-                                },
-                            ));
-                        }
-                    },
-                )?;
-                validate_segment(path, header, *id, config.segment_bytes, last_index + 1)?;
-                positions.extend(marks);
-                positions.insert(
-                    header.first_index,
-                    Position {
-                        segment: *id,
-                        offset: SEGMENT_HEADER_BYTES,
-                    },
-                );
-                last_index = header.durable_index;
-                if active {
-                    let mut file = segment::reopen(path)?;
-                    segment::stabilize(&mut file, header)?;
-                    last = Some(ActiveSegment {
-                        id: header.id,
-                        first_index: header.first_index,
-                        file,
-                        write_offset: header.write_offset,
-                        generation: header.generation,
-                    });
-                }
-            }
-            last.ok_or_else(|| {
-                Error::corruption(&directory, 0, "no active segment after recovery")
-            })?
-        };
-
-        positions.insert(
-            active.first_index,
-            Position {
-                segment: active.id,
-                offset: SEGMENT_HEADER_BYTES,
-            },
-        );
+        let (active, index) = recover_index(&directory, config, &segment_paths)?;
+        let last_index = index.last;
         let mut wal = Self {
             _lock_file: lock_file,
             directory,
@@ -147,7 +83,7 @@ impl SegmentedWal {
             active,
             last_index,
             durable_index: last_index,
-            positions,
+            index: Arc::new(RwLock::new(index)),
             preparation: None,
             write_buffer: Vec::new(),
             batch_crc: 0,
@@ -161,70 +97,19 @@ impl SegmentedWal {
 
     pub(crate) fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
         let mut entries = Vec::new();
-        self.visit_entries(range, |_, _, entry| entries.push(entry))?;
-        Ok(entries)
-    }
-
-    fn visit_entries(
-        &self,
-        range: Range<LogIndex>,
-        mut visit: impl FnMut(u64, u64, Entry),
-    ) -> Result<(), Error> {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        if range.start == 0 || range.start > range.end || range.end - 1 > self.last_index {
-            return Err(Error::InvalidRange {
-                start: range.start,
-                end: range.end,
-                last_index: self.last_index,
-            });
-        }
-        if range.is_empty() {
-            return Ok(());
-        }
-        let (&first, &start) = self
-            .positions
-            .range(..=range.start)
-            .next_back()
-            .expect("first WAL segment is indexed");
-        let mut index = first;
-        let mut offset = start.offset;
-        for id in start.segment..=self.active.id {
-            let path = segment::path(&self.directory, id);
-            let mut file = File::open(&path)?;
-            let limit = if id == self.active.id {
-                self.active.write_offset
-            } else {
-                segment::read_header(&mut file, &path)?.write_offset
-            };
-            file.seek(SeekFrom::Start(offset))?;
-            let mut reader = BufReader::new(file);
-            while offset < limit && index < range.end {
-                let (entry, _, end) = segment::read_record(&mut reader, &path, offset, limit)?;
-                if entry.index != index {
-                    return Err(Error::corruption(
-                        &path,
-                        offset,
-                        "record index is not contiguous",
-                    ));
-                }
-                if index >= range.start {
-                    visit(id, offset, entry);
-                }
-                index += 1;
-                offset = end;
-            }
-            if index == range.end {
-                return Ok(());
-            }
-            offset = SEGMENT_HEADER_BYTES;
-        }
-        Err(Error::corruption(
+        self.index.read().map_err(|_| Error::Poisoned)?.visit(
             &self.directory,
-            0,
-            "WAL range ended early",
-        ))
+            range,
+            |_, entry| entries.push(entry),
+        )?;
+        Ok(entries)
+    }
+
+    pub(crate) fn reader(&self) -> Reader {
+        Reader::new(self.directory.clone(), Arc::clone(&self.index))
     }
 
     #[must_use]
@@ -298,7 +183,7 @@ impl SegmentedWal {
             return Err(error.into());
         }
         self.batch_crc = crc32c_append(self.batch_crc, &batch.checksums);
-        self.record_append(written, batch.entries());
+        self.record_append(written, batch.entries())?;
         Ok(())
     }
 
@@ -332,12 +217,12 @@ impl SegmentedWal {
         {
             prepared.discard()?;
         }
+        let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
         let mut cut = None;
-        self.visit_entries(
+        indexed.visit(
+            &self.directory,
             entry.index..entry.index.saturating_add(1),
-            |segment, offset, _| {
-                cut = Some(Position { segment, offset });
-            },
+            |position, _| cut = Some(position),
         )?;
         let cut = cut.expect("replacement index is present");
         let header = truncate::plan(&self.directory, cut.segment, cut.offset, entry.index - 1)?;
@@ -353,8 +238,14 @@ impl SegmentedWal {
         self.batch_crc = 0;
         self.last_index = header.durable_index;
         self.durable_index = header.durable_index;
-        self.positions.split_off(&entry.index);
-        self.positions.insert(entry.index, cut);
+        indexed.positions.split_off(&entry.index);
+        if cut.offset == SEGMENT_HEADER_BYTES {
+            indexed.positions.insert(entry.index, cut);
+        }
+        indexed.end = cut;
+        indexed.last = self.last_index;
+        indexed.revision += 1;
+        drop(indexed);
         self.append_validated(std::slice::from_ref(entry), u64::from(length))?;
         self.sync()?;
         Ok(())
@@ -389,32 +280,32 @@ impl SegmentedWal {
 
             self.active.write_records(&self.write_buffer)?;
             let written = self.write_buffer.len() as u64;
-            self.record_append(written, &entries[position..position + accepted]);
+            self.record_append(written, &entries[position..position + accepted])?;
             position += accepted;
             bytes -= written;
         }
         Ok(())
     }
 
-    fn record_append(&mut self, bytes: u64, entries: &[Entry]) {
-        let mut offset = self.active.write_offset;
+    fn record_append(&mut self, bytes: u64, entries: &[Entry]) -> Result<(), Error> {
+        let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
+        let mut position = index.end;
         for entry in entries {
             if entry.index.is_multiple_of(INDEX_STRIDE) {
-                self.positions.insert(
-                    entry.index,
-                    Position {
-                        segment: self.active.id,
-                        offset,
-                    },
-                );
+                index.positions.insert(entry.index, position);
             }
-            offset += u64::from(record_len(entry).expect("validated WAL record length"));
+            position.offset += u64::from(record_len(entry).expect("validated WAL record length"));
+            position.bytes_before += entry.replication_bytes();
         }
         self.active.write_offset += bytes;
         self.last_index += entries.len() as u64;
         self.stats.appended_entries += entries.len() as u64;
         self.stats.appended_bytes += bytes;
+        index.last = self.last_index;
+        index.end = position;
+        drop(index);
         self.maybe_prepare_next();
+        Ok(())
     }
 
     /// Makes all entries through [`Self::last_index`] durable.
@@ -454,13 +345,12 @@ impl SegmentedWal {
             self.config.segment_bytes,
         )?;
         self.active = active;
-        self.positions.insert(
-            first_index,
-            Position {
-                segment: self.active.id,
-                offset: self.active.write_offset,
-            },
-        );
+        let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
+        index.end.segment = self.active.id;
+        index.end.offset = self.active.write_offset;
+        let end = index.end;
+        index.positions.insert(first_index, end);
+        drop(index);
         self.batch_start = self.active.write_offset;
         self.batch_crc = 0;
         self.record_fdatasync(activation_sync_ns);
@@ -528,6 +418,79 @@ impl SegmentedWal {
             segment::prepare(&directory, segment_bytes, id)
         }));
     }
+}
+
+fn recover_index(
+    directory: &Path,
+    config: Config,
+    paths: &[(u64, PathBuf)],
+) -> Result<(ActiveSegment, Index), Error> {
+    let mut index = Index {
+        positions: BTreeMap::new(),
+        last: 0,
+        revision: 0,
+        end: Position {
+            segment: 0,
+            offset: SEGMENT_HEADER_BYTES,
+            bytes_before: 0,
+        },
+    };
+    if paths.is_empty() {
+        let prepared = segment::prepare(directory, config.segment_bytes, 0)?;
+        let (active, _) = segment::activate(prepared, directory, 1, config.segment_bytes)?;
+        index.positions.insert(1, index.end);
+        return Ok((active, index));
+    }
+    for (position, (id, path)) in paths.iter().enumerate() {
+        let active = position + 1 == paths.len();
+        let base = index.end.bytes_before;
+        let (header, (marks, bytes)) = segment::recover(
+            path,
+            active,
+            |(marks, bytes): &mut (Vec<(LogIndex, Position)>, u64), offset, entry| {
+                if entry.index.is_multiple_of(INDEX_STRIDE) {
+                    marks.push((
+                        entry.index,
+                        Position {
+                            segment: *id,
+                            offset,
+                            bytes_before: base + *bytes,
+                        },
+                    ));
+                }
+                *bytes += entry.replication_bytes();
+            },
+        )?;
+        validate_segment(path, header, *id, config.segment_bytes, index.last + 1)?;
+        index.positions.extend(marks);
+        index.positions.insert(
+            header.first_index,
+            Position {
+                segment: *id,
+                offset: SEGMENT_HEADER_BYTES,
+                bytes_before: base,
+            },
+        );
+        index.last = header.durable_index;
+        index.end = Position {
+            segment: *id,
+            offset: header.write_offset,
+            bytes_before: base + bytes,
+        };
+        if active {
+            let mut file = segment::reopen(path)?;
+            segment::stabilize(&mut file, header)?;
+            let active = ActiveSegment {
+                id: header.id,
+                first_index: header.first_index,
+                file,
+                write_offset: header.write_offset,
+                generation: header.generation,
+            };
+            return Ok((active, index));
+        }
+    }
+    unreachable!("last segment is active");
 }
 
 fn validate_segment(

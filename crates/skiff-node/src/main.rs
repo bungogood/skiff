@@ -11,8 +11,7 @@ use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
 use config::{AppendCompression, NodeConfig, Transport};
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
-use skiff_core::Node;
-use skiff_storage::{Config, FileStorage, Storage};
+use skiff_storage::{Config, FileStorage};
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
 
@@ -35,8 +34,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
-    let recovered = storage.recovered_state()?;
-    let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?
+    let node = storage
+        .recover_node(config.node_id, peers.keys().copied())?
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
@@ -82,12 +81,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         runtime = runtime.with_repair_group(repair.group.into(), sources);
     }
-    let proposals = config
-        .proposals
-        .iter()
-        .map(|proposal| Bytes::copy_from_slice(proposal.as_bytes()))
-        .collect();
-    let run_result = runtime.run(config.run_duration(), proposals);
+    let duration = config.run_duration();
+    let proposals = config.proposals.into_iter().map(Bytes::from).collect();
+    let run_result = runtime.run(duration, proposals);
     runtime.observe_metrics();
     let telemetry_result = telemetry.finish(run_result.is_ok());
     match (run_result, telemetry_result) {

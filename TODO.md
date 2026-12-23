@@ -98,8 +98,9 @@ under the same quorum and durability rules.
   durable applied progress or replay with idempotent effects. Make apply
   completion exact or explicitly retry partial batches, and keep expensive
   application work out of the network loop.
-- [ ] Bound retained history with snapshots and log compaction. Avoid keeping
-  two full in-memory entry arrays just for application and storage reads.
+- [x] Keep only a hot log tail and a bounded WAL read page in memory.
+- [ ] Bound on-disk history with application snapshots, safe segment reclamation,
+  and snapshot installation for followers behind the retained prefix.
   Handle membership changes separately.
 - [ ] Validate constructible messages against codec limits at the input
   boundary. Document the trusted-network assumption: source endpoint checks

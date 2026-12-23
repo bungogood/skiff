@@ -36,6 +36,7 @@ struct Instruments {
     wal_group_bytes: Histogram<u64>,
     wal_sync_duration_ns: Histogram<u64>,
     local_log_index: Gauge<u64>,
+    hot_log_entries: Gauge<u64>,
     local_durable_index: Gauge<u64>,
     commit_index: Gauge<u64>,
     apply_index: Gauge<u64>,
@@ -215,6 +216,10 @@ impl Telemetry {
                 "skiff.log.local.last.index",
                 "Highest accepted local log index, including entries awaiting durability",
             ),
+            hot_log_entries: meter
+                .u64_gauge("skiff.log.hot.entries")
+                .with_description("Local log entries in the hot tail, excluding the WAL read cache")
+                .build(),
             local_durable_index: index_gauge(
                 &meter,
                 "skiff.log.local.durable.index",
@@ -362,9 +367,8 @@ impl Telemetry {
 
     pub(crate) fn node_state(&self, node: &Node, applied_index: LogIndex) {
         if let Some(inner) = &self.inner {
-            inner
-                .local_log_index
-                .record(node.log().last().map_or(0, |entry| entry.index), &[]);
+            inner.local_log_index.record(node.last_log_index(), &[]);
+            inner.hot_log_entries.record(node.log().len() as u64, &[]);
             inner.local_durable_index.record(node.durable_index(), &[]);
             inner.commit_index.record(node.commit_index(), &[]);
             inner.apply_index.record(applied_index, &[]);

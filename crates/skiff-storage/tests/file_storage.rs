@@ -1,6 +1,6 @@
 use std::fs;
 
-use skiff_core::{Entry, HardState, RecoveredState};
+use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState};
 use skiff_storage::{Config, Error, FileStorage, PreparedLog, Storage};
 use tempfile::TempDir;
 
@@ -218,4 +218,104 @@ fn sparse_reads_follow_rewritten_offsets_and_segment_boundaries() {
 
     let reopened = FileStorage::open(directory.path(), config).unwrap();
     assert_eq!(reopened.entries(254..1_101).unwrap(), expected[253..]);
+}
+
+#[test]
+fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
+    let directory = TempDir::new().unwrap();
+    let config = Config {
+        segment_bytes: 32 * 1024,
+        prepare_at_percent: 75,
+    };
+    let mut storage = FileStorage::open(directory.path(), config).unwrap();
+    let state = HardState {
+        current_term: 2,
+        voted_for: None,
+    };
+    storage.persist_hard_state(state).unwrap();
+    let entries: Vec<_> = (1..=3_000)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            command: vec![7; 32].into(),
+        })
+        .collect();
+    storage.append_log(&entries).unwrap();
+    storage.sync_log().unwrap();
+    drop(storage);
+    let mut storage = FileStorage::open(directory.path(), config).unwrap();
+    let mut node = storage.recover_node(2, [1, 3]).unwrap();
+    assert_eq!(node.log(), &entries[2_999..]);
+
+    let announce = |previous, term, commit| Event::Received {
+        from: 1,
+        message: Message::AppendEntries {
+            term: 2,
+            prev_log_index: previous,
+            prev_log_term: term,
+            leader_commit: commit,
+            entry: None,
+        },
+    };
+    let apply = |effects: Vec<Effect>| {
+        effects
+            .into_iter()
+            .find_map(|effect| {
+                if let Effect::Apply(entries) = effect {
+                    Some(entries)
+                } else {
+                    None
+                }
+            })
+            .expect("commit produces application work")
+    };
+    let mut effects = node.step(announce(3_000, 1, 2_500));
+    for batch in [0..1_024, 1_024..2_048, 2_048..2_500] {
+        let start = batch.start;
+        let end = batch.end;
+        assert_eq!(apply(effects), entries[batch]);
+        assert_eq!(node.applied_index(), start as u64);
+        effects = node.step(Event::ApplicationCompleted(end as u64));
+    }
+    assert!(effects.is_empty());
+
+    let replacement = Entry {
+        index: 2_600,
+        term: 2,
+        command: vec![8; 79].into(),
+    };
+    let effects = node.step(Event::Received {
+        from: 1,
+        message: Message::AppendEntries {
+            term: 2,
+            prev_log_index: 2_599,
+            prev_log_term: 1,
+            leader_commit: 2_500,
+            entry: Some(replacement.clone()),
+        },
+    });
+    let revision = effects
+        .into_iter()
+        .find_map(|effect| {
+            if let Effect::ReplaceLogSuffix { revision, entry } = effect {
+                assert_eq!(entry, replacement);
+                Some(revision)
+            } else {
+                None
+            }
+        })
+        .expect("conflicting cold entry can be replaced");
+    storage.replace_log_suffix(&replacement).unwrap();
+    node.step(Event::LogSuffixReplaced(revision));
+    assert_eq!(node.log(), std::slice::from_ref(&replacement));
+    let effects = node.step(announce(2_600, 2, 2_600));
+    assert_eq!(
+        apply(effects),
+        [&entries[2_500..2_599], &[replacement]].concat()
+    );
+    fs::remove_file(directory.path().join("segment-00000000000000000000.wal")).unwrap();
+    let effects = node.step(announce(1, 1, 0));
+    let [Effect::HistoryReadFailed(_)] = effects.as_slice() else {
+        panic!("an unreadable cold entry must not produce a reply or a write");
+    };
 }

@@ -3,7 +3,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 
-use skiff_core::{Entry, HardState, LogIndex, RecoveredState};
+use skiff_core::{Entry, HardState, LogIndex, Node, NodeId, RecoveredState, RecoveryError};
 
 use crate::fs::sync_directory;
 use crate::{Config, Error, HardStateStore, PreparedLog, SegmentedWal, Storage};
@@ -43,6 +43,25 @@ impl FileStorage {
             publish_manifest(&directory)?;
         }
         Ok(Self { wal, hard_state })
+    }
+
+    /// Recovers the voting node without loading the durable log into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid voter set or an unreadable or invalid log.
+    pub fn recover_node(
+        &self,
+        id: NodeId,
+        peers: impl IntoIterator<Item = NodeId>,
+    ) -> Result<Node, RecoveryError> {
+        Node::recover_with_history(
+            id,
+            peers,
+            self.hard_state.state(),
+            self.wal.durable_index(),
+            Box::new(self.wal.reader()),
+        )
     }
 }
 

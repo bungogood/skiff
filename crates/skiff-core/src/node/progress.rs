@@ -1,5 +1,4 @@
 use alloc::{vec, vec::Vec};
-use core::iter;
 
 use crate::{Effect, LogIndex, LogRevision};
 
@@ -64,6 +63,10 @@ impl Node {
             "application completed beyond the requested index"
         );
         self.log.applied_index = index;
+        self.log.evict_applied();
+        if self.log.history.is_some() {
+            return self.request_apply();
+        }
         Vec::new()
     }
 
@@ -81,19 +84,17 @@ impl Node {
     }
 
     pub(super) fn advance_leader_commit(&mut self) -> Vec<Effect> {
+        let quorum = self.quorum();
         let RoleState::Leader(peers) = &self.role else {
             return Vec::new();
         };
-        let mut matches = peers
-            .values()
-            .map(|progress| progress.match_index)
-            .chain(iter::once(self.log.durable_index))
-            .collect::<Vec<_>>();
+        let matches = &mut self.quorum_matches;
+        matches.clear();
+        matches.extend(peers.values().map(|progress| progress.match_index));
+        matches.push(self.log.durable_index);
         matches.sort_unstable();
-        let candidate = leader_commit_candidate(
-            self.log.durable_index,
-            matches[matches.len() - self.quorum()],
-        );
+        let candidate =
+            leader_commit_candidate(self.log.durable_index, matches[matches.len() - quorum]);
         if candidate > self.log.commit_index
             && self.log.term_at(candidate) == Some(self.hard_state.current_term)
         {
@@ -106,10 +107,30 @@ impl Node {
         if self.log.commit_index <= self.log.apply_requested_index {
             return Vec::new();
         }
-        let start = usize::try_from(self.log.apply_requested_index).expect("log index fits usize");
-        let end = usize::try_from(self.log.commit_index).expect("log index fits usize");
-        let entries = self.log.entries[start..end].to_vec();
-        self.log.apply_requested_index = self.log.commit_index;
+        if self.log.history.is_some() && self.log.apply_requested_index > self.log.applied_index {
+            return Vec::new();
+        }
+        let after = self.log.apply_requested_index;
+        let end = if after < self.log.base {
+            // Replay old committed history in bounded batches after restart.
+            self.log.commit_index.min(after.saturating_add(1024))
+        } else {
+            self.log.commit_index
+        };
+        let entries = if after < self.log.base {
+            let Some(entries) = (after + 1..=end)
+                .map(|index| self.log.entry_at(index))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Vec::new();
+            };
+            entries
+        } else {
+            let start = usize::try_from(after - self.log.base).expect("hot log index fits usize");
+            let limit = usize::try_from(end - self.log.base).expect("hot log index fits usize");
+            self.log.entries[start..limit].to_vec()
+        };
+        self.log.apply_requested_index = end;
         vec![Effect::Apply(entries)]
     }
 }

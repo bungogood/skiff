@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::mem::size_of;
 use std::net::UdpSocket;
@@ -64,7 +65,7 @@ pub(super) fn send_batch(socket: &UdpSocket, datagrams: &[Datagram<'_>]) -> Resu
 
 pub(super) fn receive_batch(
     socket: &UdpSocket,
-    received: &mut Vec<ReceivedDatagram>,
+    received: &mut VecDeque<ReceivedDatagram>,
     limit: usize,
     capacity: usize,
     buffer: &mut BytesMut,
@@ -133,7 +134,7 @@ pub(super) fn receive_batch(
             let source = unsafe { SockAddr::new(address, header.msg_namelen) }
                 .as_socket()
                 .expect("IPv4 or IPv6 source address");
-            received.push(received_frame(
+            received.push_back(received_frame(
                 buffer,
                 capacity,
                 message.msg_len as usize,

@@ -219,7 +219,8 @@ pub(crate) struct Runtime<
     repair_group: Option<SocketAddr>,
     application: A,
     inbound: VecDeque<ReceivedDatagram>,
-    inbound_appends: Option<(NodeId, std::vec::IntoIter<Message>)>,
+    inbound_appends: VecDeque<Message>,
+    inbound_append_source: NodeId,
     submitted_log: Option<Event>,
     replicate_before_sync: bool,
     append_compression: bool,
@@ -311,7 +312,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             repair_group: None,
             application,
             inbound: VecDeque::new(),
-            inbound_appends: None,
+            inbound_appends: VecDeque::new(),
+            inbound_append_source: 0,
             submitted_log: None,
             replicate_before_sync: config.replicate_before_sync,
             append_compression: config.append_compression,
@@ -477,19 +479,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn receive(&mut self) -> Result<bool, RuntimeError> {
         let polled_socket =
-            self.inbound.is_empty() && (self.inbound_appends.is_none() || !self.storage.ready());
+            self.inbound.is_empty() && (self.inbound_appends.is_empty() || !self.storage.ready());
         // Keep one raw batch in userspace even if the writer is full or
         // has paused a decoded packet partway through. Only delivery into
         // the Raft core is allowed to consume writer credit.
         if polled_socket {
-            self.inbound = match self
-                .transport
-                .try_receive(RECEIVE_BATCH, MAX_DATAGRAM_BYTES)
-            {
-                Ok(received) => received.into(),
-                Err(TransportError::WouldBlock) => VecDeque::new(),
+            match self.transport.try_receive_into(
+                RECEIVE_BATCH,
+                MAX_DATAGRAM_BYTES,
+                &mut self.inbound,
+            ) {
+                Ok(()) | Err(TransportError::WouldBlock) => {}
                 Err(error) => return Err(RuntimeError::new(format!("receive failed: {error}"))),
-            };
+            }
         }
         let full = self.inbound.len() == RECEIVE_BATCH;
         let mut saw_append = false;
@@ -505,16 +507,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.execute_receive_effects(effects, &mut reply)?;
                 continue;
             }
-            if let Some((from, appends)) = &mut self.inbound_appends {
-                let from = *from;
-                let message = appends.next().expect("only pending appends are retained");
-                if appends.len() == 0 {
-                    self.inbound_appends = None;
-                }
+            if let Some(message) = self.inbound_appends.pop_front() {
                 processed += 1;
                 decoded += 1;
                 saw_append = true;
-                self.receive_message(from, message, &mut reply, &mut reset_election)?;
+                self.receive_message(
+                    self.inbound_append_source,
+                    message,
+                    &mut reply,
+                    &mut reset_election,
+                )?;
                 continue;
             }
             let Some(datagram) = self.inbound.pop_front() else {
@@ -531,19 +533,20 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.unauthenticated_datagram();
                 continue;
             };
-            let Ok((message, appends)) = protocol::decode_packet(datagram.bytes) else {
+            let Ok(message) =
+                protocol::decode_packet_into(datagram.bytes, &mut self.inbound_appends)
+            else {
                 self.telemetry.malformed_datagram();
                 continue;
             };
             if primary_source.is_none() {
                 let Message::AppendEntries { entry: Some(_), .. } = &message else {
+                    self.inbound_appends.clear();
                     self.telemetry.malformed_datagram();
                     continue;
                 };
             }
-            if !appends.is_empty() {
-                self.inbound_appends = Some((from, appends.into_iter()));
-            }
+            self.inbound_append_source = from;
             if let Message::AppendEntries { .. } = message {
                 saw_append = true;
             }
@@ -571,7 +574,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         // A turn that drained a saved tail did not check the socket. Poll
         // again before waiting on storage, which UDP arrivals cannot wake.
         let drained_saved_work =
-            !polled_socket && self.inbound.is_empty() && self.inbound_appends.is_none();
+            !polled_socket && self.inbound.is_empty() && self.inbound_appends.is_empty();
         Ok(full || processed == RECEIVE_WORK || drained_saved_work)
     }
 
@@ -621,27 +624,24 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(Some(command));
         }
         match self.node.propose(command) {
-            Ok(effect) => {
-                let submitted = if self.replicate_before_sync
-                    && let Effect::PersistLog { revision, entry } = &effect
-                {
-                    Some(Event::LogSubmitted {
-                        revision: *revision,
-                        through: entry.index,
-                    })
-                } else {
-                    None
-                };
-                self.execute_effects(VecDeque::from([effect]))?;
-                if submitted.is_some() {
-                    self.submitted_log = submitted;
+            Ok(Effect::PersistLog { revision, entry }) => {
+                let through = entry.index;
+                if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
+                    self.deliver(completion.report(&self.telemetry))?;
+                }
+                if self.replicate_before_sync {
+                    self.submitted_log = Some(Event::LogSubmitted { revision, through });
                 }
                 Ok(None)
             }
+            Ok(_) => unreachable!("a proposal produces a log write"),
             Err(ProposalError::Retry(command) | ProposalError::NotLeader { command, .. }) => {
                 Ok(Some(command))
             }
             Err(ProposalError::LogFull) => Err(RuntimeError::new("log index is exhausted")),
+            Err(ProposalError::HistoryReadFailed(error)) => Err(RuntimeError::new(format!(
+                "durable log read failed: {error}"
+            ))),
         }
     }
 
@@ -690,6 +690,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 _ => self.finish_append_packet(pending.take(), append_kind)?,
             }
             let write = match effect {
+                Effect::HistoryReadFailed(error) => {
+                    return Err(RuntimeError::new(format!(
+                        "durable log read failed: {error}"
+                    )));
+                }
                 Effect::PersistHardState(state) => Write::HardState(state),
                 Effect::PersistLog { revision, entry } => Write::Append(revision, entry),
                 Effect::ReplaceLogSuffix { revision, entry } => {
