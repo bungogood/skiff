@@ -934,6 +934,29 @@ and had applied its durable prefix. Neither follower recorded more than
 coexist with a large replication backlog and substantial replay traffic;
 the traces do not attribute every missing range to a kernel drop.
 
+In a follow-up at 2 MiB and 750 Mbps, briefly pausing either follower
+made that voter finish last. The first two blackouts lasted 208–225 ms,
+including Docker's resume latency. Between resume and leader commit,
+the paused voter accepted 0.43–0.60M entries/s; after leader commit it
+accepted 1.24–1.26M/s. At leader commit it still lacked 1.31–1.39M
+entries, with at most 20k accepted but waiting for local durability
+and no durable-but-unapplied backlog. The unpaused control also showed
+a replication backlog. In a later repeat, the paused voter overtook the
+other follower; the blackout does not determine which voter finishes last.
+
+Multicast live batches advance with quorum commit. A follower behind a
+hole can retain at most 256 nearby entries and records a gap hint for
+farther-ahead entries. It then depends on the leader's repair stream to
+advance its contiguous prefix. Periodic repair shares the paced queue
+with live data. With retry deferral disabled, three blackout trials filled
+the roughly 32 MiB queue and dropped 51k–97k frames there. The leader sent
+434–448 MB but committed only 779k–884k of 2.62M commands by the 8 s
+deadline. With at most one deferred tick instead of three, both trials
+completed, but last-voter finish was mixed compared with stock and leader
+egress was higher (194–224 MB versus 179–200 MB in four stock blackout
+trials). Those experiments leave the default unchanged and motivate
+bounding the bytes of repair work queued alongside live traffic.
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,
