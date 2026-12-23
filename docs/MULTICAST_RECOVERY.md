@@ -221,6 +221,47 @@ Compare at the same rate and pacing, with the acceptance criterion
 that the impaired voter's durable gap closes while the generator
 is still offering and the healthy quorum stays near its clean rate.
 
+### Dedicated transmit worker experiment
+
+The benchmark build compares the same UDP socket send path called
+directly and from a dedicated leader transmit thread. The worker owns
+duplicated handles to the same sockets and takes at most three reusable
+32-frame batches total, including the active batch. A full handoff
+queue returns `WouldBlock`; suffixes of short socket sends remain with
+the worker. The Raft runtime still chooses repair ranges, encodes data,
+and paces submission. Followers are unchanged. This tests removing
+socket work from the Raft thread; it does not test moving pacing,
+WAL reads, or retransmission decisions to the worker.
+
+The worker reports actual socket bytes and time separately from
+runtime handoff so queue acceptance cannot be mistaken for kernel
+acceptance. Pacing at handoff permits some reshaping within the small
+worker queue, so this is a bounded benchmark prototype, not the
+production transport.
+
+Five voters ran in a four-vCPU Docker VM at the same 800k/s offer
+and 450 Mbps pacing target as the earlier baseline. The pause
+trials alternated direct, worker, worker, direct, followed by a clean
+run of each. Every voter applied all 8M entries.
+
+| Sender and fault | Leader full apply | All five full apply | Periodic replay | Leader UDP send-call wall time |
+| --- | ---: | ---: | ---: | ---: |
+| Direct, clean | 10.05 s | 10.27 s | 12 MB | 2.46 s |
+| Worker, clean | 10.04 s | 10.23 s | 15 MB | 2.90 s |
+| Direct, one voter paused 205–209 ms | 11.80–12.04 s | 14.71–14.92 s | 286–292 MB | 4.08–4.75 s |
+| Worker, one voter paused 190–244 ms | 13.05–13.82 s | 15.83–18.43 s | 325–327 MB | 5.12–5.19 s |
+
+No leader socket send returned `WouldBlock`. The worker handoff
+returned it 485–960 times in the pause trials; that is a count of
+attempts, not time stalled. All handoff bytes reached the socket in
+the completed runs. Send-call wall time includes syscall work and
+descheduling; it is not a measurement of time waiting for socket
+buffer space. Both worker runs left the durable gap growing during
+the offer, and sent more replay than the direct runs. Keep the
+worker out of the default transport. These measurements apply to
+this shared VM; they do not test a pinned worker on a separate CPU
+on physical Linux.
+
 ### Test matrix
 
 - Deterministic: drop an interior or final live packet, a gap request,
