@@ -1016,6 +1016,28 @@ applied all 60M commands. Each applied approximately 1.00M/s over seconds
 set was 117 MiB. This was a same-host Docker run with healthy voters and
 an in-process paced generator; its sample timing is not client ACK latency.
 
+At 1.2M/s with the same profile, the first 60 s offer window scheduled
+72M commands. Both followers tracked the leader through roughly second 15.
+By second 60 the leader had committed 60.74M and the slow follower had
+applied 40.28M. The fixed runtime deadline ended the attempt with 66.41M
+committed by the leader and 44.35M applied on the slow follower, so it
+cannot be used to measure completed catch-up. Its backlog was almost
+entirely missing entries, rather than application or queued WAL work.
+
+The repeat kept all voters online after the offer window until LGTM
+confirmed 72M applied on each. The leader had committed 47.85M at second
+60 (0.80M/s including startup). It and voter 2 finished at about
+98.9 s, and voter 3 finished at 145.6 s. That is about 86 s of drain
+after the offer window and 0.49M commands/s through all-voter completion.
+The leader sent 6.77 GB of encoded frames across the full run.
+
+For a completed benchmark, stop offering at the specified duration but
+keep all voters alive until each voter has applied the full workload.
+Use `skiff.log.apply.index` by voter to gate shutdown, and report the
+offered-window rate and the additional all-voter drain time separately.
+If the watchdog expires, record an incomplete run with the last reported
+frontiers rather than treating a stopped process as a successful finish.
+
 A local proposal hands its persistence write directly to the writer.
 The transport and receive loop reuse their receive and append-batch queues,
 and quorum selection reuses its match-index buffer. Plain UDP commands
