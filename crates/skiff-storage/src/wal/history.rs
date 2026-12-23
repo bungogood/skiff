@@ -1,12 +1,13 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
-use skiff_core::{Entry, HistoryEntry, LogHistory, LogIndex};
+use skiff_core::{Entry, HistoryEntry, HistoryReadStats, LogHistory, LogIndex};
 
 use super::{SEGMENT_HEADER_BYTES, segment};
 use crate::Error;
@@ -96,6 +97,7 @@ pub(crate) struct Reader {
     directory: PathBuf,
     index: Arc<RwLock<Index>>,
     page: RefCell<(u64, Vec<HistoryEntry>)>,
+    read_stats: Cell<HistoryReadStats>,
 }
 
 impl Reader {
@@ -104,6 +106,7 @@ impl Reader {
             directory,
             index,
             page: RefCell::default(),
+            read_stats: Cell::default(),
         }
     }
 }
@@ -130,10 +133,18 @@ impl LogHistory for Reader {
             .saturating_add(INDEX_STRIDE)
             .min(through.min(indexed.last).saturating_add(1));
         page.clear();
-        if let Err(error) = indexed.visit(&self.directory, start..end, |position, entry| {
+        let started = Instant::now();
+        let loaded = indexed.visit(&self.directory, start..end, |position, entry| {
             let byte_end = position.bytes_before + entry.replication_bytes();
             page.push(HistoryEntry { entry, byte_end });
-        }) {
+        });
+        let mut stats = self.read_stats.get();
+        stats.pages_loaded = stats.pages_loaded.saturating_add(1);
+        stats.load_nanoseconds = stats
+            .load_nanoseconds
+            .saturating_add(crate::fs::duration_ns(started));
+        self.read_stats.set(stats);
+        if let Err(error) = loaded {
             page.clear();
             return Err(error.to_string());
         }
@@ -142,5 +153,9 @@ impl LogHistory for Reader {
             .and_then(|offset| page.get(offset))
             .cloned()
             .ok_or_else(|| format!("missing WAL entry {index}"))
+    }
+
+    fn take_read_stats(&self) -> HistoryReadStats {
+        self.read_stats.take()
     }
 }

@@ -16,8 +16,8 @@ use core::cell::RefCell;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    Effect, Entry, Event, HardState, HistoryEntry, LogHistory, LogIndex, LogRevision, Message,
-    NodeId, Role, Term,
+    Effect, Entry, Event, HardState, HistoryEntry, HistoryReadStats, LogHistory, LogIndex,
+    LogRevision, Message, NodeId, Role, Term,
 };
 use election::PendingHardState;
 use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
@@ -264,6 +264,14 @@ impl Node {
     /// The retained entries, starting after the archived prefix.
     pub fn log(&self) -> &[Entry] {
         &self.log.entries
+    }
+
+    #[must_use]
+    pub fn take_history_read_stats(&self) -> HistoryReadStats {
+        self.log
+            .history
+            .as_deref()
+            .map_or_else(HistoryReadStats::default, LogHistory::take_read_stats)
     }
 
     #[must_use]

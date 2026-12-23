@@ -137,6 +137,17 @@
       "targets": [
         {"refId": "A", "legendFormat": "{{instance}} {{reason}}", "expr": "rate(skiff_network_receive_storage_blocked_nanoseconds_total{job=\"$job\"}[$window]) / 1e9"}
       ]
+    },
+    {
+      "id": 11, "title": "Cold WAL history on the Raft thread", "type": "timeseries",
+      "description": "Fraction of elapsed time spent loading and decoding old WAL pages on cache misses. Includes file reads served from the OS cache; it does not measure physical disk utilization or follower checkpoint sync.",
+      "gridPos": {"x": 0, "y": 32, "w": 12, "h": 8}, "interval": "100ms",
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_history_load_duration_nanoseconds_total{job=\"$job\"}[$window]) / 1e9"}
+      ]
     }
   ]
 }

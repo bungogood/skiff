@@ -246,6 +246,8 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
     let mut storage = FileStorage::open(directory.path(), config).unwrap();
     let mut node = storage.recover_node(2, [1, 3]).unwrap();
     assert_eq!(node.log(), &entries[2_999..]);
+    assert!(node.take_history_read_stats().pages_loaded > 0);
+    assert_eq!(node.take_history_read_stats().pages_loaded, 0);
 
     let announce = |previous, term, commit| Event::Received {
         from: 1,
@@ -278,6 +280,7 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
         effects = node.step(Event::ApplicationCompleted(end as u64));
     }
     assert!(effects.is_empty());
+    assert!(node.take_history_read_stats().pages_loaded > 0);
 
     let replacement = Entry {
         index: 2_600,

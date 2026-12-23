@@ -46,6 +46,13 @@ pub struct HistoryEntry {
     pub byte_end: u64,
 }
 
+/// Work performed by the history reader since its last metrics observation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HistoryReadStats {
+    pub pages_loaded: u64,
+    pub load_nanoseconds: u64,
+}
+
 /// Random access to evicted log entries; a read must never consult a new revision's cache.
 pub trait LogHistory: core::fmt::Debug {
     /// Reads an entry the caller knows exists. Prefetch must stop at `through`.
@@ -58,6 +65,11 @@ pub trait LogHistory: core::fmt::Debug {
         index: LogIndex,
         through: LogIndex,
     ) -> Result<HistoryEntry, alloc::string::String>;
+
+    /// Takes accumulated page-load statistics without doing any storage I/O.
+    fn take_read_stats(&self) -> HistoryReadStats {
+        HistoryReadStats::default()
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

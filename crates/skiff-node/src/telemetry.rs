@@ -35,6 +35,8 @@ struct Instruments {
     wal_group_duration_ns: Histogram<u64>,
     wal_group_bytes: Histogram<u64>,
     wal_sync_duration_ns: Histogram<u64>,
+    wal_history_page_loads: Counter<u64>,
+    wal_history_load_ns: Counter<u64>,
     local_log_index: Gauge<u64>,
     hot_log_entries: Gauge<u64>,
     local_durable_index: Gauge<u64>,
@@ -211,6 +213,18 @@ impl Telemetry {
                 "skiff.wal.sync.duration",
                 "Time spent synchronizing WAL data and its published checkpoint",
             ),
+            wal_history_page_loads: counter(
+                &meter,
+                "skiff.wal.history.page.loads",
+                "WAL history page loads on cache misses",
+                "{page}",
+            ),
+            wal_history_load_ns: counter(
+                &meter,
+                "skiff.wal.history.load.duration",
+                "Time spent loading and decoding WAL history pages",
+                "ns",
+            ),
             local_log_index: index_gauge(
                 &meter,
                 "skiff.log.local.last.index",
@@ -376,6 +390,11 @@ impl Telemetry {
                 .current_term
                 .record(node.hard_state().current_term, &[]);
             inner.role.record(role_value(node.role()), &[]);
+            let history = node.take_history_read_stats();
+            if history.pages_loaded != 0 {
+                inner.wal_history_page_loads.add(history.pages_loaded, &[]);
+                inner.wal_history_load_ns.add(history.load_nanoseconds, &[]);
+            }
         }
     }
 
