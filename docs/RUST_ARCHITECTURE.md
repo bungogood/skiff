@@ -1007,6 +1007,15 @@ follower applied all 48M. The paused follower ended at 41.28M at the
 still could not keep pace with live traffic. The largest sampled hot
 tail was 196k entries including unapplied work.
 
+At 1.0M scheduled commands/s for 60 s in one clean repeat (2 MiB WAL
+group cap, 750 Mbps multicast pacing, 20 ms heartbeat), all three voters
+applied all 60M commands. Each applied approximately 1.00M/s over seconds
+10–55. The first full-apply samples were at 60.07 s for the leader and
+60.12 s for each follower, with 250 ms exports. Each WAL published
+3.84 GB of encoded records, and the highest sampled container working
+set was 117 MiB. This was a same-host Docker run with healthy voters and
+an in-process paced generator; its sample timing is not client ACK latency.
+
 A local proposal hands its persistence write directly to the writer.
 The transport and receive loop reuse their receive and append-batch queues,
 and quorum selection reuses its match-index buffer. Plain UDP commands
