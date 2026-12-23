@@ -46,7 +46,9 @@ already require 640 MB/s of WAL records on each voter.
 ## Protocol and backpressure
 
 Borrow TCP's stream-level loss recovery, receiver flow control, and
-per-peer isolation. Skiff's current TCP transport still discards new
+per-peer isolation. The runtime drives nonblocking per-peer TCP
+connections and queues; it does not start a sender thread per peer.
+Skiff's current TCP transport still discards new
 frames when a peer's FIFO is full or reconnecting, and `try_send` can
 count those frames as consumed. Its write pump also depends on send
 or receive polling. Use independent bounded I/O progress and explicit
@@ -167,6 +169,57 @@ multicast repair. The leader commits without repair only when two
 or more followers received the original. The next repair tick
 restores all five without another proposal. This tests quorum
 correctness and idle progress separately from the process pause.
+
+### Replay scheduler experiments
+
+Repeated the paused-voter benchmark at 800k commands/s, five voters,
+and a 450 Mbps pacing target. Times are from offer start; a range
+shows the two repeats unless otherwise noted.
+
+| Build | Leader full apply | All five full apply | Periodic multicast replay |
+| --- | ---: | ---: | ---: |
+| Original scheduler (three runs) | 12.05–12.30 s | 15.36–15.71 s | 282–290 MB |
+| Merge ranges before materializing entries | 11.30–12.06 s | 15.09–15.18 s | 284–293 MB |
+| Merge ranges and alternate live/replay paced batches | 23.55–32.06 s | 25.23–33.50 s | 676–974 MB |
+| Alternate batches and wait for previous replay handoff before generating more | 11.80–15.30 s | 20.08–21.07 s | 425–442 MB |
+
+Range merging avoids building the same entry effect multiple times
+within one retry, but does not deduplicate across retries. In these
+paused runs it did not lower cold WAL page counts or stop the durable
+gap from growing. The alternate-batch prototype used the same link
+budget and gave replay half the paced batches when both queues were
+ready. It sent much more replay and made both leader and final-voter
+completion worse. A service reservation needs demand tracking and a
+limit on replay already waiting to send. Waiting for userspace replay
+to drain before generating another batch reduced the overhead relative
+to alternation alone, but it still sent more replay than the original
+scheduler and did not restore all voters sooner. Neither queue
+prototype is enabled.
+
+At 800k/s, the forward-link model puts live data at about 222 Mbps.
+The remaining 228 Mbps can carry at most about 820k/s of replay
+before control, losses, and receiver limits. If the recovering voter
+discards all concurrent live data, that leaves very little headroom
+for the durable gap to close. Compare scheduler changes both at this
+stress point and with enough headroom to distinguish a scheduling
+failure from the replay bandwidth limit.
+
+As a headroom check, the range-union build ran once each at 600 and
+750 Mbps with the same 800k/s offer. All five applied by 15.87 s
+and 14.89 s, respectively. Both sent about 414 MB of periodic
+replay, versus 284–293 MB at 450 Mbps. The paused voter's durable gap
+still grew during the offer at both higher rates. At 750 Mbps each
+unpaused follower reported roughly 4.8k–9.7k UDP receive-buffer errors,
+versus roughly 200–675 in the two 450 Mbps range-union runs. The
+higher pacing target did not fix recovery on this host.
+
+The next scheduler experiment should bound in-flight repair by
+term, range, and requesting voters. Retire demand on matching progress,
+retry after a deadline, and recheck demand before sending repair that
+is still queued. A missing durable ACK first gets a small status probe.
+Compare at the same rate and pacing, with the acceptance criterion
+that the impaired voter's durable gap closes while the generator
+is still offering and the healthy quorum stays near its clean rate.
 
 ### Test matrix
 
