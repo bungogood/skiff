@@ -6,6 +6,7 @@ dashboard plugin.
 
 | Dashboard | Use it to answer |
 | --- | --- |
+| [Recent runs](skiff-recent-runs.json) | When did a run happen, did it shut down cleanly, and how far did its slowest voter get? Click a run to open its Raft charts. |
 | [Raft progress](skiff-raft-progress.json) | Is a voter behind in replication, local durability, commit propagation, or apply? |
 | [WAL and transport](skiff-wal-transport.json) | Are WAL groups filling? Is sync, pacing, or the outbound queue adding pressure? |
 
@@ -15,13 +16,18 @@ Start the local LGTM container from the repository root:
 docker compose -f examples/grafana/compose.yaml up -d
 ```
 
-Grafana is at `http://127.0.0.1:3000`. Compose provisions both dashboards
+Grafana is at `http://127.0.0.1:3000`. Compose provisions the dashboards
 in the **Skiff** folder and keeps LGTM data in a named volume. If you
-already run LGTM, use **Dashboards → New → Import** and upload the two
+already run LGTM, use **Dashboards → New → Import** and upload the
 JSON files instead.
 
-Select LGTM's Prometheus in **Metrics source**, then choose the cluster
-or run. The dashboard links carry the selected source, cluster, and time
+Open [Recent runs](http://127.0.0.1:3000/d/skiff-recent-runs) and select
+LGTM's Prometheus in **Metrics source**. The table shows the six most
+recent hours by default. Use Grafana's time picker for older runs or
+filter the **Run / cluster** column to find a particular job. Reuse a
+namespace only for a continuously running cluster; use a different
+namespace for each benchmark so the runs appear as separate rows.
+The detailed dashboard links carry the selected source, cluster, and time
 range across. Set **Rate window** to `1s` or `5s` for short experiments
 with 100 ms exports; use a wider window for normal 5-second exports.
 

@@ -9,7 +9,10 @@
   "timezone": "browser",
   "refresh": "5s",
   "time": {"from": "now-15m", "to": "now"},
-  "links": [{"title": "WAL and transport", "type": "link", "url": "/d/skiff-wal-transport", "includeVars": true, "keepTime": true}],
+  "links": [
+    {"title": "Recent runs", "type": "link", "url": "/d/skiff-recent-runs", "includeVars": true},
+    {"title": "WAL and transport", "type": "link", "url": "/d/skiff-wal-transport", "includeVars": true, "keepTime": true}
+  ],
   "templating": {
     "list": [
       {"name": "prometheus", "label": "Metrics source", "type": "datasource", "query": "prometheus", "refresh": 1},

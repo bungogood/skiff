@@ -9,6 +9,7 @@ services:
     volumes:
       - lgtm-data:/data
       - ./provisioning.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff.yaml:ro
+      - ./skiff-recent-runs.json:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff/skiff-recent-runs.json:ro
       - ./skiff-raft-progress.json:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff/skiff-raft-progress.json:ro
       - ./skiff-wal-transport.json:/otel-lgtm/grafana/conf/provisioning/dashboards/skiff/skiff-wal-transport.json:ro
 

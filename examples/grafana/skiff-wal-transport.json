@@ -9,7 +9,10 @@
   "timezone": "browser",
   "refresh": "5s",
   "time": {"from": "now-15m", "to": "now"},
-  "links": [{"title": "Raft progress", "type": "link", "url": "/d/skiff-raft-progress", "includeVars": true, "keepTime": true}],
+  "links": [
+    {"title": "Recent runs", "type": "link", "url": "/d/skiff-recent-runs", "includeVars": true},
+    {"title": "Raft progress", "type": "link", "url": "/d/skiff-raft-progress", "includeVars": true, "keepTime": true}
+  ],
   "templating": {
     "list": [
       {"name": "prometheus", "label": "Metrics source", "type": "datasource", "query": "prometheus", "refresh": 1},
