@@ -21,10 +21,13 @@ fn facade_persists_and_recovers_both_stores() {
     };
     {
         let mut storage = FileStorage::open(directory.path(), Config::default()).unwrap();
-        assert_eq!(storage.recovered_state(), RecoveredState::default());
+        assert_eq!(
+            storage.recovered_state().unwrap(),
+            RecoveredState::default()
+        );
         storage.persist_hard_state(state).unwrap();
         storage.append_log(&[entry(1), entry(2)]).unwrap();
-        assert!(storage.recovered_state().log.is_empty());
+        assert!(storage.recovered_state().unwrap().log.is_empty());
         assert!(storage.last_checkpoint_sync_ns().is_none());
         assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
         assert_eq!(storage.sync_log().unwrap(), 2);
@@ -37,7 +40,7 @@ fn facade_persists_and_recovers_both_stores() {
 
     let storage = FileStorage::open(directory.path(), Config::default()).unwrap();
     assert_eq!(
-        storage.recovered_state(),
+        storage.recovered_state().unwrap(),
         RecoveredState {
             hard_state: state,
             log: vec![entry(1), entry(2)],
@@ -102,7 +105,7 @@ fn facade_discards_an_unsynced_log_suffix_on_reopen() {
     }
 
     let storage = FileStorage::open(directory.path(), Config::default()).unwrap();
-    assert_eq!(storage.recovered_state().log, vec![entry(1)]);
+    assert_eq!(storage.recovered_state().unwrap().log, vec![entry(1)]);
 }
 
 #[test]
@@ -123,13 +126,13 @@ fn prepared_groups_recover_with_one_checkpoint_and_across_rotation() {
             }
             storage.append_prepared_log(&batch).unwrap();
         }
-        assert!(storage.recovered_state().log.is_empty());
+        assert!(storage.recovered_state().unwrap().log.is_empty());
         assert_eq!(storage.sync_log().unwrap(), 3);
     }
     {
         let mut storage = FileStorage::open(directory.path(), config).unwrap();
         assert_eq!(
-            storage.recovered_state().log,
+            storage.recovered_state().unwrap().log,
             (1..=3).map(entry).collect::<Vec<_>>()
         );
         batch.clear();
@@ -144,7 +147,7 @@ fn prepared_groups_recover_with_one_checkpoint_and_across_rotation() {
     }
     let storage = FileStorage::open(directory.path(), config).unwrap();
     assert_eq!(
-        storage.recovered_state().log,
+        storage.recovered_state().unwrap().log,
         (1..=6).map(entry).collect::<Vec<_>>()
     );
 }
@@ -173,10 +176,46 @@ fn replacing_a_suffix_across_segments_preserves_the_prefix_on_reopen() {
         storage.append_log(&old).unwrap();
         storage.sync_log().unwrap();
         storage.replace_log_suffix(&replacement).unwrap();
-        assert_eq!(storage.recovered_state().log, expected[..3]);
+        assert_eq!(storage.recovered_state().unwrap().log, expected[..3]);
         storage.append_log(&[entry(4)]).unwrap();
         storage.sync_log().unwrap();
     }
     let storage = FileStorage::open(directory.path(), config).unwrap();
-    assert_eq!(storage.recovered_state().log, expected);
+    assert_eq!(storage.recovered_state().unwrap().log, expected);
+}
+
+#[test]
+fn sparse_reads_follow_rewritten_offsets_and_segment_boundaries() {
+    let directory = TempDir::new().unwrap();
+    let config = Config {
+        segment_bytes: 32 * 1024,
+        prepare_at_percent: 75,
+    };
+    let mut expected: Vec<_> = (1..=1_100)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            command: vec![u8::try_from(index % 251).unwrap(); usize::try_from(index % 40).unwrap()]
+                .into(),
+        })
+        .collect();
+    let mut storage = FileStorage::open(directory.path(), config).unwrap();
+    storage.append_log(&expected).unwrap();
+    assert_eq!(storage.entries(254..786).unwrap(), expected[253..785]);
+    storage.sync_log().unwrap();
+    let replacement = Entry {
+        index: 513,
+        term: 2,
+        command: vec![7; 321].into(),
+    };
+    storage.replace_log_suffix(&replacement).unwrap();
+    expected[512] = replacement;
+    assert_eq!(storage.recovered_state().unwrap().log, expected[..513]);
+    storage.append_log(&expected[513..]).unwrap();
+    assert_eq!(storage.entries(507..1_101).unwrap(), expected[506..]);
+    storage.sync_log().unwrap();
+    drop(storage);
+
+    let reopened = FileStorage::open(directory.path(), config).unwrap();
+    assert_eq!(reopened.entries(254..1_101).unwrap(), expected[253..]);
 }

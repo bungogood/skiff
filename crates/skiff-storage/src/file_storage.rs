@@ -6,7 +6,7 @@ use std::path::Path;
 use skiff_core::{Entry, HardState, LogIndex, RecoveredState};
 
 use crate::fs::sync_directory;
-use crate::{Config, Error, HardStateStore, PreparedLog, SegmentedWal, Storage, read_range};
+use crate::{Config, Error, HardStateStore, PreparedLog, SegmentedWal, Storage};
 
 const MANIFEST_FILE_NAME: &str = "storage.manifest";
 const MANIFEST_PREP_FILE_NAME: &str = "storage.manifest.prep";
@@ -16,8 +16,6 @@ const MANIFEST: &[u8] = b"SKIFFSTORAGE\x02";
 pub struct FileStorage {
     wal: SegmentedWal,
     hard_state: HardStateStore,
-    entries: Vec<Entry>,
-    durable_len: usize,
 }
 
 impl FileStorage {
@@ -40,17 +38,11 @@ impl FileStorage {
         } else {
             HardStateStore::open(&directory)?
         };
-        let (wal, entries) = SegmentedWal::open(&directory, config)?;
+        let wal = SegmentedWal::open_indexed(&directory, config)?;
         if !initialized {
             publish_manifest(&directory)?;
         }
-        let durable_len = entries.len();
-        Ok(Self {
-            wal,
-            hard_state,
-            entries,
-            durable_len,
-        })
+        Ok(Self { wal, hard_state })
     }
 }
 
@@ -89,11 +81,13 @@ fn publish_manifest(directory: &Path) -> Result<(), Error> {
 impl Storage for FileStorage {
     type Error = Error;
 
-    fn recovered_state(&self) -> RecoveredState {
-        RecoveredState {
+    fn recovered_state(&self) -> Result<RecoveredState, Self::Error> {
+        Ok(RecoveredState {
             hard_state: self.hard_state.state(),
-            log: self.entries[..self.durable_len].to_vec(),
-        }
+            log: self
+                .wal
+                .entries(1..self.wal.durable_index().saturating_add(1))?,
+        })
     }
 
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
@@ -101,25 +95,15 @@ impl Storage for FileStorage {
     }
 
     fn append_log(&mut self, entries: &[Entry]) -> Result<(), Self::Error> {
-        self.wal.append_batch(entries)?;
-        self.entries.extend_from_slice(entries);
-        Ok(())
+        self.wal.append_batch(entries)
     }
 
     fn append_prepared_log(&mut self, batch: &PreparedLog) -> Result<(), Self::Error> {
-        self.wal.append_prepared(batch)?;
-        self.entries.extend_from_slice(batch.entries());
-        Ok(())
+        self.wal.append_prepared(batch)
     }
 
     fn sync_log(&mut self) -> Result<LogIndex, Self::Error> {
-        let durable_index = self.wal.sync()?;
-        self.durable_len = usize::try_from(durable_index).map_err(|_| Error::InvalidRange {
-            start: durable_index,
-            end: durable_index,
-            last_index: durable_index,
-        })?;
-        Ok(durable_index)
+        self.wal.sync()
     }
 
     fn last_checkpoint_sync_ns(&self) -> Option<u64> {
@@ -127,25 +111,17 @@ impl Storage for FileStorage {
     }
 
     fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {
-        let keep = crate::suffix_start(entry.index, self.durable_len)?;
-        self.wal.replace_suffix(&self.entries[..keep], entry)?;
-        self.entries.truncate(keep);
-        self.entries.push(entry.clone());
-        self.durable_len = self.entries.len();
-        Ok(())
+        self.wal.replace_suffix(entry)
     }
 
     fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
-        let Some(offset) = index
-            .checked_sub(1)
-            .and_then(|value| usize::try_from(value).ok())
-        else {
+        if index == 0 || index > self.wal.last_index() {
             return Ok(None);
-        };
-        Ok(self.entries.get(offset).cloned())
+        }
+        Ok(self.wal.entries(index..index.saturating_add(1))?.pop())
     }
 
     fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error> {
-        read_range(&self.entries, range)
+        self.wal.entries(range)
     }
 }

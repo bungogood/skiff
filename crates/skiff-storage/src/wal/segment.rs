@@ -89,13 +89,24 @@ pub(super) fn activate(
     ))
 }
 
-pub(super) fn recover(path: &Path, active: bool) -> Result<(SegmentHeader, Vec<Entry>), Error> {
-    let mut file = File::open(path)?;
+pub(super) fn recover<T: Default>(
+    path: &Path,
+    active: bool,
+    visit: impl Fn(&mut T, u64, &Entry),
+) -> Result<(SegmentHeader, T), Error> {
+    let mut file = std::io::BufReader::new(File::open(path)?);
     let mut bytes = [0; SEGMENT_HEADER_LEN];
     file.read_exact(&mut bytes)?;
     let (latest, previous) = decode_segment_headers(path, &bytes)?;
-    let error = match read_prefix(&mut file, path, latest) {
-        Ok(entries) => return Ok((latest, entries)),
+    let mut scan = |header| {
+        let mut state = T::default();
+        read_prefix(&mut file, path, header, |offset, entry| {
+            visit(&mut state, offset, entry);
+        })?;
+        Ok((header, state))
+    };
+    let error = match scan(latest) {
+        Ok(recovered) => return Ok(recovered),
         Err(error) => error,
     };
     if let Error::Corruption { .. } = error
@@ -110,17 +121,21 @@ pub(super) fn recover(path: &Path, active: bool) -> Result<(SegmentHeader, Vec<E
     {
         // The header and its new bytes were submitted to the same sync.
         // Only a verified previous boundary can replace a torn candidate.
-        return Ok((previous, read_prefix(&mut file, path, previous)?));
+        return scan(previous);
     }
     Err(error)
 }
 
-fn read_prefix(file: &mut File, path: &Path, header: SegmentHeader) -> Result<Vec<Entry>, Error> {
-    let mut entries = Vec::new();
+fn read_prefix(
+    file: &mut std::io::BufReader<File>,
+    path: &Path,
+    header: SegmentHeader,
+    mut visit: impl FnMut(u64, &Entry),
+) -> Result<(), Error> {
     if header.first_index == 0
         || header.write_offset < SEGMENT_HEADER_BYTES
         || header.write_offset > header.capacity
-        || header.write_offset > file.metadata()?.len()
+        || header.write_offset > file.get_ref().metadata()?.len()
     {
         return Err(Error::corruption(
             path,
@@ -137,25 +152,11 @@ fn read_prefix(file: &mut File, path: &Path, header: SegmentHeader) -> Result<Ve
     }
     let mut offset = SEGMENT_HEADER_BYTES;
     let mut batch_crc = 0;
+    let mut expected = header.first_index;
+    file.seek(SeekFrom::Start(offset))?;
 
     while offset < header.write_offset {
-        file.seek(SeekFrom::Start(offset))?;
-        let mut prefix = [0_u8; 8];
-        file.read_exact(&mut prefix)?;
-        let Some(total) = decode_record_len(prefix) else {
-            return Err(Error::corruption(path, offset, "bad record magic"));
-        };
-        if total < MIN_RECORD_BYTES
-            || !total.is_multiple_of(8)
-            || offset + total as u64 > header.write_offset
-        {
-            return Err(Error::corruption(path, offset, "invalid record length"));
-        }
-        let mut record = vec![0_u8; total];
-        record[..8].copy_from_slice(&prefix);
-        file.read_exact(&mut record[8..])?;
-        let end = offset + total as u64;
-        let (entry, checksum) = decode_record(path, offset, record)?;
+        let (entry, checksum, end) = read_record(file, path, offset, header.write_offset)?;
         if offset >= header.batch_start {
             batch_crc = crc32c_append(batch_crc, &checksum.to_be_bytes());
         } else if end > header.batch_start {
@@ -165,9 +166,6 @@ fn read_prefix(file: &mut File, path: &Path, header: SegmentHeader) -> Result<Ve
                 "checkpoint splits a record",
             ));
         }
-        let expected = entries
-            .last()
-            .map_or(header.first_index, |entry: &Entry| entry.index + 1);
         if entry.index != expected {
             return Err(Error::corruption(
                 path,
@@ -175,12 +173,13 @@ fn read_prefix(file: &mut File, path: &Path, header: SegmentHeader) -> Result<Ve
                 "record index is not contiguous",
             ));
         }
-        entries.push(entry);
+        visit(offset, &entry);
+        expected = expected
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption(path, offset, "record index is exhausted"))?;
         offset = end;
     }
-    let recovered_index = entries
-        .last()
-        .map_or(header.first_index - 1, |entry| entry.index);
+    let recovered_index = expected - 1;
     if offset != header.write_offset || recovered_index != header.durable_index {
         return Err(Error::corruption(
             path,
@@ -195,7 +194,32 @@ fn read_prefix(file: &mut File, path: &Path, header: SegmentHeader) -> Result<Ve
             "checkpoint batch checksum mismatch",
         ));
     }
-    Ok(entries)
+    Ok(())
+}
+
+pub(super) fn read_record(
+    file: &mut impl Read,
+    path: &Path,
+    offset: u64,
+    limit: u64,
+) -> Result<(Entry, u32, u64), Error> {
+    let mut prefix = [0_u8; 8];
+    file.read_exact(&mut prefix)?;
+    let Some(total) = decode_record_len(prefix) else {
+        return Err(Error::corruption(path, offset, "bad record magic"));
+    };
+    let end = offset
+        .checked_add(total as u64)
+        .filter(|&end| end <= limit)
+        .ok_or_else(|| Error::corruption(path, offset, "record exceeds segment prefix"))?;
+    if total < MIN_RECORD_BYTES || !total.is_multiple_of(8) {
+        return Err(Error::corruption(path, offset, "invalid record length"));
+    }
+    let mut record = vec![0_u8; total];
+    record[..8].copy_from_slice(&prefix);
+    file.read_exact(&mut record[8..])?;
+    let (entry, checksum) = decode_record(path, offset, record)?;
+    Ok((entry, checksum, end))
 }
 
 pub(super) fn stabilize(file: &mut File, recovered: SegmentHeader) -> Result<(), Error> {

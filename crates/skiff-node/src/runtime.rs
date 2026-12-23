@@ -1252,7 +1252,7 @@ mod tests {
 
     fn runtime<T: DatagramTransport>(transport: T) -> Runtime<T, MemoryStorage> {
         let storage = MemoryStorage::default();
-        let node = Node::recover(1, [2], storage.recovered_state()).unwrap();
+        let node = Node::recover(1, [2], storage.recovered_state().unwrap()).unwrap();
         Runtime::new(
             node,
             transport,
@@ -1278,7 +1278,7 @@ mod tests {
         let local = network.bind(local_address).unwrap();
         let _peer = network.bind(peer_address).unwrap();
         let storage = MemoryStorage::default();
-        let node = Node::recover(1, [2], storage.recovered_state()).unwrap();
+        let node = Node::recover(1, [2], storage.recovered_state().unwrap()).unwrap();
         let mut runtime = Runtime::new(
             node,
             local,
@@ -1298,7 +1298,7 @@ mod tests {
         runtime.deliver(Event::ElectionTimeout).unwrap();
 
         assert_eq!(
-            runtime.storage.recovered_state().hard_state,
+            runtime.storage.recovered_state().unwrap().hard_state,
             HardState {
                 current_term: 1,
                 voted_for: Some(1),
@@ -1551,7 +1551,8 @@ mod tests {
             (3, "192.0.2.3:9100".parse().unwrap()),
             (4, "192.0.2.4:9100".parse().unwrap()),
         ]);
-        let node = Node::recover(1, peers.keys().copied(), storage.recovered_state()).unwrap();
+        let node =
+            Node::recover(1, peers.keys().copied(), storage.recovered_state().unwrap()).unwrap();
         Runtime::new(
             node,
             WouldBlockTransport,

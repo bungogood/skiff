@@ -27,7 +27,12 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 pub trait Storage {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    fn recovered_state(&self) -> RecoveredState;
+    /// Reads durable hard state and log.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage read or validation error.
+    fn recovered_state(&self) -> Result<RecoveredState, Self::Error>;
     /// Durably publishes the next term and vote.
     ///
     /// # Errors

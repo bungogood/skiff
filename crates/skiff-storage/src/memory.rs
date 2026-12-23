@@ -37,11 +37,11 @@ impl MemoryStorage {
 impl Storage for MemoryStorage {
     type Error = Error;
 
-    fn recovered_state(&self) -> RecoveredState {
-        RecoveredState {
+    fn recovered_state(&self) -> Result<RecoveredState, Self::Error> {
+        Ok(RecoveredState {
             hard_state: self.hard_state,
             log: self.durable_entries.clone(),
-        }
+        })
     }
 
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {

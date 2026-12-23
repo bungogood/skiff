@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
-    let recovered = Storage::recovered_state(&storage);
+    let recovered = storage.recovered_state()?;
     let node = Node::recover(config.node_id, peers.keys().copied(), recovered)?
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)

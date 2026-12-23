@@ -56,7 +56,7 @@ impl Harness {
                 let node = Node::recover(
                     id,
                     NODE_IDS.into_iter().filter(|peer| *peer != id),
-                    storage.recovered_state(),
+                    storage.recovered_state().unwrap(),
                 )
                 .unwrap();
                 let mut transport = network.bind(addresses[&id]).unwrap();
@@ -216,7 +216,7 @@ impl Harness {
 
     fn restart(&mut self, id: NodeId) {
         let old = self.nodes.remove(&id).unwrap();
-        let recovered = old.storage.recovered_state();
+        let recovered = old.storage.recovered_state().unwrap();
         let storage = old.storage.clone().restart();
         drop(old);
         let node = Node::recover(
@@ -257,7 +257,7 @@ impl Harness {
             assert_eq!(runtime.application.applied_index(), applied);
             let durable_len = usize::try_from(durable).expect("durable index fits in the log");
             assert_eq!(
-                runtime.storage.recovered_state().log,
+                runtime.storage.recovered_state().unwrap().log,
                 node.log()[..durable_len]
             );
             if node.role() == Role::Leader {
@@ -714,7 +714,7 @@ fn crash_restart_recovers_durable_term_and_log() {
     harness.elect_one().unwrap();
     harness.propose(1, b"durable").unwrap();
     harness.drain().unwrap();
-    let before = harness.nodes[&2].storage.recovered_state();
+    let before = harness.nodes[&2].storage.recovered_state().unwrap();
 
     harness.restart(2);
 
@@ -756,8 +756,10 @@ struct FailingStorage {
 impl Storage for FailingStorage {
     type Error = InjectedStorageError;
 
-    fn recovered_state(&self) -> skiff_core::RecoveredState {
-        self.inner.recovered_state()
+    fn recovered_state(&self) -> Result<skiff_core::RecoveredState, Self::Error> {
+        self.inner
+            .recovered_state()
+            .map_err(InjectedStorageError::Inner)
     }
 
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
@@ -819,7 +821,7 @@ fn failing_runtime(
         fail_sync: false,
         first_sync: None,
     };
-    let node = Node::recover(1, [2, 3], storage.recovered_state()).unwrap();
+    let node = Node::recover(1, [2, 3], storage.recovered_state().unwrap()).unwrap();
     Runtime::new(
         node,
         network.bind(address).unwrap(),
@@ -841,7 +843,7 @@ fn hard_state_failure_prevents_dependent_vote_requests() {
     assert!(error.to_string().contains("hard-state persistence failed"));
     assert!(network.pending().is_empty());
     assert_eq!(
-        runtime.storage.recovered_state().hard_state,
+        runtime.storage.recovered_state().unwrap().hard_state,
         HardState::default()
     );
 }
@@ -1141,7 +1143,7 @@ fn application_failure_does_not_complete_application() {
     let follower_address: SocketAddr = "127.0.0.1:19302".parse().unwrap();
     let leader_address: SocketAddr = "127.0.0.1:19301".parse().unwrap();
     let storage = MemoryStorage::default();
-    let node = Node::recover(2, [1], storage.recovered_state()).unwrap();
+    let node = Node::recover(2, [1], storage.recovered_state().unwrap()).unwrap();
     let mut runtime = Runtime::with_application(
         node,
         network.bind(follower_address).unwrap(),
@@ -1183,6 +1185,14 @@ fn application_failure_does_not_complete_application() {
     assert_eq!(runtime.node().commit_index(), 1);
     assert_eq!(runtime.node().apply_requested_index(), 1);
     assert_eq!(runtime.node().applied_index(), 0);
-    assert_eq!(runtime.storage.recovered_state().hard_state.current_term, 1);
-    assert_eq!(runtime.storage.recovered_state().log.len(), 1);
+    assert_eq!(
+        runtime
+            .storage
+            .recovered_state()
+            .unwrap()
+            .hard_state
+            .current_term,
+        1
+    );
+    assert_eq!(runtime.storage.recovered_state().unwrap().log.len(), 1);
 }

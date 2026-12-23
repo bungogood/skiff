@@ -2,65 +2,48 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use skiff_core::Entry;
-
 use crate::{Error, fs::sync_directory};
 
 use super::format::{
     HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader,
-    decode_segment_header, encode_header_slot, record_len,
+    decode_segment_header, encode_header_slot,
 };
 use super::segment;
 
 const INTENT: &str = "truncate.pending";
 const PREP: &str = "truncate.prep";
 
-pub(super) fn plan(directory: &Path, retained: &[Entry]) -> Result<SegmentHeader, Error> {
-    let keep = retained.last().map_or(0, |entry| entry.index);
-    let mut segments = segment::committed(directory)?;
-    segments.sort_unstable_by_key(|(id, _)| *id);
-    for (id, path) in segments.into_iter().rev() {
-        let header = segment::read_header(&mut File::open(&path)?, &path)?;
-        if header.id != id {
-            return Err(Error::corruption(
-                &path,
-                0,
-                "segment ID does not match filename",
-            ));
-        }
-        let before_segment = header
-            .first_index
-            .checked_sub(1)
-            .ok_or_else(|| Error::corruption(&path, 0, "segment starts at index zero"))?;
-        if before_segment > keep {
-            continue;
-        }
-        let start = usize::try_from(before_segment)
-            .map_err(|_| Error::InvalidSuffixReplacement(keep + 1))?;
-        let write_offset = retained[start..]
-            .iter()
-            .try_fold(SEGMENT_HEADER_BYTES, |offset, entry| {
-                Ok::<_, Error>(offset + u64::from(record_len(entry)?))
-            })?;
-        if keep > header.durable_index || write_offset > header.write_offset {
-            return Err(Error::corruption(
-                &path,
-                0,
-                "truncation exceeds segment prefix",
-            ));
-        }
-        return Ok(SegmentHeader {
-            durable_index: keep,
+pub(super) fn plan(
+    directory: &Path,
+    id: u64,
+    write_offset: u64,
+    keep: u64,
+) -> Result<SegmentHeader, Error> {
+    let path = segment::path(directory, id);
+    let header = segment::read_header(&mut File::open(&path)?, &path)?;
+    if header.id != id
+        || header.first_index == 0
+        || keep < header.first_index - 1
+        || keep > header.durable_index
+        || !(SEGMENT_HEADER_BYTES..=header.write_offset).contains(&write_offset)
+    {
+        return Err(Error::corruption(
+            &path,
             write_offset,
-            batch_start: write_offset,
-            batch_crc: 0,
-            generation: header.generation.checked_add(1).ok_or_else(|| {
-                Error::corruption(&path, 0, "segment header generation is exhausted")
-            })?,
-            ..header
-        });
+            "invalid truncation boundary",
+        ));
     }
-    Err(Error::InvalidSuffixReplacement(keep + 1))
+    Ok(SegmentHeader {
+        durable_index: keep,
+        write_offset,
+        batch_start: write_offset,
+        batch_crc: 0,
+        generation: header
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| Error::corruption(&path, 0, "segment header generation is exhausted"))?,
+        ..header
+    })
 }
 
 pub(super) fn publish(directory: &Path, header: SegmentHeader) -> Result<File, Error> {
@@ -154,9 +137,10 @@ fn shorten_segment(directory: &Path, header: SegmentHeader) -> Result<File, Erro
 
 #[cfg(test)]
 mod tests {
+    use skiff_core::Entry;
     use tempfile::tempdir;
 
-    use crate::{Config, FileStorage, Storage};
+    use crate::{Config, FileStorage, Storage, wal_record_bytes};
 
     use super::*;
 
@@ -182,7 +166,8 @@ mod tests {
                 storage.sync_log().unwrap();
             }
             let kept = &entries[..2];
-            let header = plan(path, kept).unwrap();
+            let offset = SEGMENT_HEADER_BYTES + 2 * u64::from(wal_record_bytes(3000).unwrap());
+            let header = plan(path, 0, offset, 2).unwrap();
             write_intent(path, header).unwrap();
             if already_shortened {
                 shorten_segment(path, header).unwrap();
@@ -196,7 +181,7 @@ mod tests {
             };
             {
                 let mut storage = FileStorage::open(path, config).unwrap();
-                assert_eq!(storage.recovered_state().log, kept);
+                assert_eq!(storage.recovered_state().unwrap().log, kept);
                 assert!(!path.join(INTENT).exists());
                 storage
                     .append_log(std::slice::from_ref(&replacement))
@@ -205,7 +190,7 @@ mod tests {
             }
             let storage = FileStorage::open(path, config).unwrap();
             assert_eq!(
-                storage.recovered_state().log,
+                storage.recovered_state().unwrap().log,
                 [kept, &[replacement]].concat()
             );
         }

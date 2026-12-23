@@ -14,11 +14,14 @@ fn append_and_sync_have_distinct_durability() {
     let mut storage = MemoryStorage::default();
     storage.append_log(&[entry(1), entry(2)]).unwrap();
 
-    assert!(storage.recovered_state().log.is_empty());
+    assert!(storage.recovered_state().unwrap().log.is_empty());
     assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
     assert_eq!(storage.term(2).unwrap(), Some(1));
     assert_eq!(storage.sync_log().unwrap(), 2);
-    assert_eq!(storage.recovered_state().log, vec![entry(1), entry(2)]);
+    assert_eq!(
+        storage.recovered_state().unwrap().log,
+        vec![entry(1), entry(2)]
+    );
 }
 
 #[test]
@@ -29,7 +32,7 @@ fn restart_discards_only_the_unsynced_suffix() {
     storage.append_log(&[entry(2)]).unwrap();
 
     let storage = storage.restart();
-    assert_eq!(storage.recovered_state().log, vec![entry(1)]);
+    assert_eq!(storage.recovered_state().unwrap().log, vec![entry(1)]);
     assert_eq!(storage.entries(1..2).unwrap(), vec![entry(1)]);
 }
 
@@ -43,7 +46,7 @@ fn invalid_batch_is_rejected_without_appending_its_prefix() {
     else {
         panic!("expected a gap at index 2");
     };
-    assert!(storage.recovered_state().log.is_empty());
+    assert!(storage.recovered_state().unwrap().log.is_empty());
     assert_eq!(storage.entry(1).unwrap(), None);
 }
 
@@ -56,7 +59,10 @@ fn hard_state_matches_file_store_transition_rules() {
             voted_for: Some(1),
         })
         .unwrap();
-    assert_eq!(storage.recovered_state().hard_state.current_term, 2);
+    assert_eq!(
+        storage.recovered_state().unwrap().hard_state.current_term,
+        2
+    );
 
     let Err(Error::InvalidHardState(_)) = storage.persist_hard_state(HardState {
         current_term: 2,
@@ -77,5 +83,5 @@ fn constructs_from_the_core_recovery_model() {
     };
 
     let storage = MemoryStorage::from_recovered(recovered.clone()).unwrap();
-    assert_eq!(storage.recovered_state(), recovered);
+    assert_eq!(storage.recovered_state().unwrap(), recovered);
 }
