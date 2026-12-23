@@ -1129,6 +1129,8 @@ the default: a replacement needs to spend repair bandwidth on the
 oldest missing ranges and reserve enough for durable lag to shrink.
 When measured catch-up cannot gain on live writes, reduce admission.
 Test with both one lagging voter and a loss that affects the quorum.
+The [five-voter multicast recovery design](MULTICAST_RECOVERY.md)
+describes the proposed scheduler, replay handoff, and link budgets.
 
 For a completed benchmark, stop offering at the specified duration but
 keep all voters alive until each voter has applied the full workload.

@@ -35,8 +35,10 @@ under the same quorum and durability rules.
 - [ ] Measure repair queue age separately and test a bounded repair budget
   under isolated loss and loss shared by the quorum. Verify repair cannot
   crowd out live data or starve a follower needed to commit.
-- [x] Keep retry on explicit unicast when group traffic is lost. Test that
-  group-only loss still allows commit.
+- [x] Test that loss of the live multicast group still allows commit
+  through the separate repair multicast group.
+- [ ] Add a bounded explicit unicast fallback for loss of both multicast
+  groups when point-to-point connectivity is still available.
 - [ ] Keep higher-term traffic, votes, and ACKs moving under WAL and send
   backpressure. Bound work per turn, reserve control capacity, and make a
   full outbound queue nonfatal. Make deferred replication retryable and

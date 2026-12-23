@@ -1,0 +1,156 @@
+# Five-voter multicast recovery design
+
+The target is one leader transmission per live range, even with four
+followers, plus bounded, useful repair. A paused follower should be able
+to regain a durable prefix under continuing load. A shared loss that
+blocks the quorum must recover without waiting for more proposals.
+
+## Evidence and link budget
+
+In the 450 Mbps Docker pause tests, a roughly 200 ms pause on one of
+three voters led to 558–573 MB of periodic replay for 475 MB of original
+data. A replay cap cut leader completion from about 21 s to 14.5 s but
+reduced all-voter completion by only about a second. From seconds 4–12,
+the capped leader committed 0.95–0.98M commands/s while the paused
+voter advanced durably at only 0.07–0.08M/s. That voter made about
+0.96M/s of durable progress after the leader finished. See the
+[benchmarks](RUST_ARCHITECTURE.md#durable-bursts-with-docker-lgtm).
+
+The heartbeat retry starts from each peer's durable match, or a newer
+receipt for one retry. It can replay a window when the data is already
+received but not synced, or when a durable ACK was lost. Exact-gap
+repair and periodic retry do not share pending ranges. Periodic retry
+can also look up the same WAL entries for multiple peers before
+deduplicating them. See [`emit_appends` and `multicast_repairs`](../crates/skiff-core/src/node/replication.rs).
+
+At 1.4M commands/s and the measured multicast encoding cost of roughly
+33 bytes/command, one copy costs about 370 Mbps of encoded data. Four
+copies at the same encoding cost would take about 1.48 Gbps. This
+normalizes the comparison to the same encoding; it is not a TCP wire
+measurement. The switch still has four follower egress copies, each
+follower still ingests one copy, and full redundancy still requires WAL
+writes on all five voters. Budget headers, control, repair, and shared
+uplinks separately. A second port or VLAN on the same physical link
+does not create bandwidth.
+
+As an illustration at 1.0M commands/s, with 40 commands per frame and
+tagged IPv4 Ethernet, clean multicast needs about 278 Mbps forward
+traffic at the leader versus about 1.13 Gbps for four equal-encoding
+TCP streams. At 1.2M/s, multicast live traffic alone uses about
+334 Mbps of a 450 Mbps pacing budget. If the follower discards new
+live data and must replay it all at the same packing cost, the
+remaining 116 Mbps cannot close the gap. This is a budget model,
+not a physical throughput result. On 10 GbE, 10M commands/s would
+already require 640 MB/s of WAL records on each voter.
+
+## Protocol and backpressure
+
+Borrow TCP's stream-level loss recovery, receiver flow control, and
+per-peer isolation. Skiff's current TCP transport still discards new
+frames when a peer's FIFO is full or reconnecting, and `try_send` can
+count those frames as consumed. Its write pump also depends on send
+or receive polling. Use independent bounded I/O progress and explicit
+per-destination outcomes in the TCP baseline so one blocked peer
+cannot stall a shared ordered queue. Its handoff metric is not wire
+egress.
+
+1. **Live and small holes.** Keep the commit-relative live window. Advertise
+   a term-scoped live frontier and a repair-window floor independently of
+   commit. Define the live frontier as a contiguous handoff to the local
+   transport; any local drop that prevents it advancing must remain eligible
+   for regeneration. That frontier lets receivers detect a missing final
+   packet even when the leader has gone idle. After a short reorder grace,
+   each follower reports its oldest missing range. Ask for status first
+   when a timeout could mean a WAL stall or a lost ACK. Scope volatile
+   status to the term and receiver incarnation and let it expire. Merge
+   overlaps across receive turns **before** WAL lookup or frame construction.
+   Track the requesting voters and handoff deadlines on each pending range;
+   handoff alone does not clear demand. Retry on a bounded timer if progress
+   does not arrive. Retain a small probe for unknown prefixes and keep
+   durable ACKs per voter.
+2. **Bulk catch-up and merge.** Start replay at the verified matching
+   prefix, using committed WAL history below the live window. A distant
+   follower can suspend live data processing while retaining control.
+   Near the tip, capture a fixed current-term boundary after live reception
+   is enabled and overlap a bounded live tail with replay. Retire replay
+   once the follower has durably matched the current leader through that
+   boundary; on overflow or another gap, resume from the verified prefix.
+   The quorum can also be blocked by a **current,
+   uncommitted** gap; the live repair path must cover that range.
+   If the needed prefix is no longer available, snapshot installation
+   and suffix replay are the fallback once implemented.
+3. **Bound each resource independently.** Use byte limits for admitted but
+   uncommitted work, WAL and receive capacity, ready-to-send frames,
+   and background replay work. A full queue defers recoverable data; it
+   does not silently consume repair credit. Reserve service for control
+   and quorum-blocking gaps, then schedule live data and lagging-voter
+   replay with bounded bursts and a guaranteed repair share. Use one
+    parent pacing budget per bottleneck link. Protect receive-side control
+    from WAL data gating too, preserving Raft's persistence barriers.
+    Treat transport handoff, socket writes, volatile receive credit, and
+    durable Raft flight credit as distinct.
+4. **Close a measured gap.** Measure leader commit minus follower durable
+   prefix, its rate of change, and telemetry age. For comparable units,
+   `net drain = useful follower durable progress − leader commit growth`.
+   To drain a gap `G` in `T`, require `net drain >= G/T`. If a reserved
+   repair share does not achieve that, reduce new admissions or use an
+   independent repair link. Back off bulk replay for a receiver that
+   is not making progress. In five voters, distinguish the two followers
+   required to commit with the leader from additional caught-up copies
+   needed for write availability after failure. Three near-tip copies
+   suffice for the current quorum; four leave three near-tip copies
+   following any one voter loss. That is a redundancy target, not an
+   election-time guarantee. A transport lag signal does not change
+   membership or quorum rules.
+
+## Execution and rollout
+
+Start with short, byte-bounded in-loop repair turns and real handoff
+accounting, using the existing wire protocol. Keep a finite fallback
+until deterministic tests show that both historical and uncommitted
+quorum-blocking gaps recover. Add the status/fence wire changes with
+an explicit compatibility plan. Try logical replay-to-live handoff
+before changing multicast subscriptions.
+
+If cold reads delay loop progress, move committed-history reads to a
+bounded worker with a separate reader and a checked WAL view. An index
+entry can exist before sync; cap reads at the core's committed durable
+prefix. Keep lock-held reads short and keep locks out of encoding and
+I/O queues. The Raft thread owns prefix validation, term transitions,
+and durable progress. Fence jobs, results, and unsent frames by term,
+log revision, and pending transition barriers. Encode off-thread only
+if profiling warrants it. Start with one scheduler and a separate
+repair socket; use an independent budget only when the repair path
+has independent capacity.
+
+Use one multicast send for shared holes. A targeted catch-up path for
+one follower can be a repair multicast group with scoped membership or
+an explicitly separate UDP-unicast repair profile. Benchmark the
+all-multicast, all-unicast, and TCP modes with matching live and repair
+data modes; report a mixed mode separately. FEC is a later equal-wire-rate
+experiment for recurring isolated loss. It does not fix WAL stalls or
+long outages.
+
+## Acceptance tests
+
+- Deterministic: drop an interior or final live packet, a gap request,
+  a repair packet, and a durable ACK. Include duplicate requests across
+  receive turns, queue-full and partial-send cases, and term changes
+  during replay. Assert quorum durability before success.
+- Five-voter Docker: compare healthy load, a single paused follower,
+  the same loss on two, three, and four followers, a WAL stall, and leader
+  loss during catch-up. With the leader healthy, losing the same frame on
+  three followers is the first case that cannot commit on initial delivery
+  alone. Stop offering on schedule and wait for all five
+  apply frontiers in completed runs. Measure socket-to-durable-ACK
+  p99 with a real client separately from in-process offered load.
+- Physical 1 GbE and 10 GbE: record leader NIC egress and switch/follower
+  counters alongside encoded live/repair bytes, repair queue age, accepted
+  and durable lag, and WAL sync time. Require one-copy healthy live
+  egress, a shrinking durable gap under admitted load, and bounded
+  commit latency when enough voters are healthy. Record all-voter
+  drain and write availability after failure separately.
+
+Precedents: [NORM selective repair and suppression](https://www.rfc-editor.org/rfc/rfc5740.html#section-5.3),
+[PGM transmit windows and repair](https://www.rfc-editor.org/rfc/rfc3208.html#section-5),
+and [Aeron Archive replay merge](https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/client/ReplayMerge.java).
