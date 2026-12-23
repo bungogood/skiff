@@ -967,6 +967,34 @@ egress was higher (194–224 MB versus 179–200 MB in four stock blackout
 trials). Those experiments leave the default unchanged and motivate
 bounding the bytes of repair work queued alongside live traffic.
 
+For a nearby hole, prioritise the oldest missing range and coalesce overlapping
+requests. Keep both reorder and repair queues bounded by bytes. If a voter
+falls outside the live window, catch it up at a controlled rate without
+changing quorum membership. [NORM](https://www.rfc-editor.org/rfc/rfc5740.html#section-5.2)
+bounds the window it will repair; [Aeron Archive](https://github.com/aeron-io/aeron/wiki/Aeron-Archive)
+can replay older data and merge back into live. [HovercRaft §6.3](https://marioskogias.github.io/docs/hovercraft.pdf)
+limits outstanding requests before multicast rather than relying on drops and
+repair for backpressure. A follower that cannot replay faster than the live
+stream is growing needs a snapshot or more repair capacity, or the leader must
+reduce live admission if an operator requires it to catch up within a bound.
+
+At 800k scheduled 32-byte commands/s, with the same multicast profile and
+250 ms OTLP exports, the leader and both followers tracked the offered rate
+through 15 s. From seconds 5 to 15 all three applied about 8.0M commands.
+The planned 60 s trial ended early when Docker OOM-killed the leader at a
+2,200 MiB container limit. A separate 12 s run completed; all voters
+applied 9.6M entries within 12.16 s of offer start and neither follower
+reported UDP receive-buffer drops. Proposal generation was paced in the
+benchmark build; replication, WAL, and application paths were unchanged.
+
+The core retains the entries and byte offsets for replication and apply;
+`FileStorage` also keeps an entry vector for reads and suffix replacement
+alongside the on-disk WAL. The benchmark did not recycle old segments.
+Bound RAM with a hot log window and WAL reads; retire WAL segments only
+after a durable application snapshot is recoverable. A follower behind
+the retained log then needs snapshot installation, as in
+[etcd's Raft log retention](https://etcd.io/docs/v3.5/op-guide/maintenance/#raft-log-retention).
+
 ### Batching the runtime-to-writer handoff
 
 With 524,288 queued 32-byte commands and the wide sync-first profile,
