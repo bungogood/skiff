@@ -1272,6 +1272,55 @@ Venera artifacts under `/var/tmp/skiff-venera-QKMdDu/`:
 `device-control-1798086230.json`, and `skiff-wal-device-control.py`.
 Grafana: [250k/s selective UDP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798085908-paper-low-durable-15m-udp-r1-250000ps-60s-drain%2Fskiff-node&from=1798085908000&to=1798085971000).
 
+#### LZ4 append compression
+
+Set `append_compression = "lz4"` under `[performance]` to
+compress replication packets. The WAL stays uncompressed.
+These clean runs offered the same synthetic 32-byte commands
+(four rotated copies of an increasing counter); the byte
+savings are specific to that payload.
+
+With five real voters, every run applied all 48M entries
+offered at 1.6M/s over 30 s. The two multicast modes used
+the same 650 Mb/s sender budget with compression off and on.
+
+| Transport | Repeat | Leader handoff GB, off → LZ4 | All applied seconds, off → LZ4 | Committed at 30 s (M), off → LZ4 |
+| --- | ---: | ---: | ---: | ---: |
+| Selective UDP | 1 | 1.589 → 0.827 | 30.26 → 30.24 | 47.65 → 47.64 |
+| Selective UDP | 2 | 1.589 → 0.842 | 30.23 → 41.23 | 47.61 → 45.86 |
+| TCP | 1 | 6.628 → 3.420 | 31.21 → 30.23 | 46.17 → 47.63 |
+| TCP | 2 | 9.027 → 5.090 | 54.85 → 73.85 | 26.53 → 25.17 |
+| Hybrid | 1 | 1.589 → 0.827 | 30.25 → 58.29 | 47.63 → 21.67 |
+
+Wire handoff fell **44–48%** across the durable pairs.
+Completion did not consistently improve. When multicast
+slowed with LZ4, all voters still finished within 0.22 s
+of one another. Leader mean WAL sync was 9.23 versus
+5.50 ms in the second selective UDP pair, and 16.88
+versus 5.57 ms in the hybrid pair (LZ4 versus off).
+Those runs do not isolate the cost of compression from
+the storage slowdown.
+
+In the **non-durable** batched-storage control, selective
+UDP offered 36M entries at 1.8M/s over 20 s under the
+same **450 Mb/s** budget. Both repeats applied all entries
+in **20.25 s with LZ4**, versus **23.80–23.95 s off**.
+Leader handoff fell from **1.19 GB to 0.62 GB**, and the
+slowest voter had applied about 35.62M at offer end
+versus 29.99–30.23M off. LZ4 had zero UDP receive-buffer
+drops; the controls had zero and eight. The LZ4 encoder
+accounted for 22–23% of sampled userspace cycles across
+the leader and sampled follower in those runs. This
+shows LZ4 can improve completion under a binding sender
+budget, even with that CPU cost.
+
+Run indexes under `/var/tmp/skiff-venera-QKMdDu/`:
+`campaign-1798103098.jsonl` (non-durable control and `perf`)
+and `campaign-1798103195.jsonl` (durable comparison).
+Grafana: [450 Mb/s, off](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103098-paper-lz4-fake-off-36m-udp-r1-1800000ps-20s-drain%2Fskiff-node&from=1798103098000&to=1798103124000),
+[450 Mb/s, LZ4](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103124-paper-lz4-fake-lz4-36m-udp-r1-1800000ps-20s-drain%2Fskiff-node&from=1798103124000&to=1798103147000),
+and [durable UDP with LZ4](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103229-paper-lz4-disk-lz4-48m-udp-r1-1600000ps-30s-drain%2Fskiff-node&from=1798103229000&to=1798103263000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
