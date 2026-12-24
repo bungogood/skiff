@@ -620,6 +620,18 @@ multicast socket settings, including disabling sender-side multicast
 loopback. Only metrics pass out of the lab, through a Unix socket to
 the existing SSH telemetry tunnel.
 
+At 1M entries/s offered for 20 seconds with batched fake storage,
+both multicast modes applied 20M on every voter by 20.25 s
+(about 988k/s including drain), as did the same-topology TCP control.
+TCP handed off 2.71 GB, periodic multicast 695.43 MB and
+selective-directed multicast 666.71 MB. Periodic multicast sent
+29.37 MB of replay; selective-directed sent none. This was a clean
+run at a configured 450 Mb/s multicast pacer, with no injected loss
+or pause. This is a non-durable, on-box result.
+[Periodic](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075854-udp-periodic-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075853922&to=1798075877171)
+[selective-directed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075876-udp-selective-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075876295&to=1798075899545)
+and [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075898-tcp-control-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075898592&to=1798075921842).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
