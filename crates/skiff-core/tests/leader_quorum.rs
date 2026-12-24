@@ -795,6 +795,84 @@ fn inherited_suffix_does_not_block_a_new_terms_live_window() {
 }
 
 #[test]
+fn selective_repair_keeps_raft_prefix_search_after_election() {
+    let mut node = elect(
+        Node::recover(
+            1,
+            [2, 3],
+            RecoveredState {
+                hard_state: HardState {
+                    current_term: 1,
+                    voted_for: None,
+                },
+                log: (1..=4)
+                    .map(|index| Entry {
+                        index,
+                        term: 1,
+                        command: Bytes::new(),
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap()
+        .with_multicast_selective_repair(true),
+    );
+    let term = node.hard_state().current_term;
+    let reject = node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term,
+            accepted: false,
+            match_index: 0,
+            retry_index: 2,
+        },
+    });
+    assert!(repair_indexes(&reject).eq([2]));
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term,
+            accepted: true,
+            match_index: 2,
+            retry_index: 3,
+        },
+    });
+    let heartbeat = node.step(Event::HeartbeatTimeout);
+    assert!(heartbeat.contains(&Effect::Send {
+        recipient: 2,
+        message: Message::AppendProbe { term, through: 4 },
+    }));
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendGap {
+            term,
+            first: 3,
+            through: 4,
+        },
+    });
+    assert!(
+        appends(&node.step(Event::FlushRepairs))
+            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .eq([(2, 3), (2, 4)])
+    );
+    node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term,
+            accepted: true,
+            match_index: 4,
+            retry_index: 5,
+        },
+    });
+    assert_eq!(node.peer_match_index(2), Some(4));
+    assert_eq!(
+        node.commit_index(),
+        0,
+        "the inherited term cannot commit by itself"
+    );
+}
+
+#[test]
 fn a_fully_received_window_is_probed_for_a_durable_ack() {
     let mut node = leader();
     propose_durable(&mut node);

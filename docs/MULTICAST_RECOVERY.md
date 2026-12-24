@@ -476,6 +476,22 @@ repair. This improved the selective prototype; it still trailed the
 79.36 s periodic multicast baseline.
 [Grafana run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-18924-01-udp-multicast-2m-450-hb20-directed-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074067757&to=1798074162850).
 
+With socket-handoff tracking, the directed prototype finished in
+115.19 s and handed off 3.37 GB. It still kept up before the pause
+(503k commits/s in the steady pre-pause interval); it sustained
+221k commits/s from shortly after resume to offer end. It sent
+only 9.9 MB of shared repair, and still handed off about 2.37 GB
+beyond live data and shared repair, primarily directed repairs.
+Socket-handoff tracking gave the retry deadline the right input,
+but this run did not show a performance win. These are single
+trials on a shared VM; the last run also had higher WAL sync times
+before the pause. The paused result does not justify enabling the
+selective policy by default. The next design question is what range
+a recovering receiver can use at once: the prototype still
+materializes large repair runs from a first-gap report, without the
+demo's selective receive bitmap or independent receiver credit.
+[Grafana run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-19778-01-udp-multicast-2m-450-hb20-accepted-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074356996&to=1798074475182).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).

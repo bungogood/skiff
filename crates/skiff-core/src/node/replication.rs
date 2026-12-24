@@ -545,7 +545,14 @@ impl Node {
         if term != self.hard_state.current_term || first == 0 || first > through {
             return Vec::new();
         }
-        let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
+        let multicast_sent = self.multicast.as_ref().map_or(0, |live| {
+            let sent = live.sent_through();
+            if live.selective {
+                sent.max(live.start)
+            } else {
+                sent
+            }
+        });
         let selective = self.multicast.as_ref().is_some_and(|live| live.selective);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
@@ -624,6 +631,7 @@ impl Node {
                 && through > progress.match_index
             {
                 if live.selective {
+                    progress.sent_through = progress.sent_through.max(through);
                     progress.repair = Some(RepairAttempt {
                         through,
                         handed_through: first - 1,
