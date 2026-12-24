@@ -1007,6 +1007,30 @@ profiles alongside the Grafana job IDs. A long drain is a
 failure to sustain the offer even if the complete run
 eventually applies every entry.
 
+The first 1.8M/s pause comparison completed all 108M entries on all
+five in **168.51 s** for the hybrid, **98.60 s** for selective UDP,
+and **145.32 s** for TCP. Leader handoff was 3.58 GB, 3.57 GB,
+and 21.82 GB, respectively. Hybrid used 16.7 MB of TCP repair
+and brought the paused follower's durable gap below 180k in
+about 0.28 s after resume. In both multicast modes the five
+finishes were within 0.25 s of one another. The hybrid's
+108.51 s drain was not a single-follower recovery tail: only
+50.60M entries had committed by the end of the offer and the
+leader's mean WAL sync during the drain was 30.2 ms, versus
+10.6 ms in the UDP control. NVMe conditions were not matched
+well enough to rank repair transports on completion time.
+
+[Hybrid](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798080068-pause-hybrid-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798080068700&to=1798080240214),
+[UDP control](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798080243-pause-hybrid-udp-control-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798080243151&to=1798080344753),
+and [TCP control](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798080347-pause-hybrid-tcp-control-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798080347626&to=1798080495942).
+
+The follow-up fixed-volume comparison also runs with the
+batched fake backend at 1.8M/s and both volumes. Across the
+real and fake runs, compare offer-to-admit backlog, worst
+follower lag, and all-voter completion together. An
+all-voter finish with a large offer-to-admit backlog and no
+straggler does not diagnose wire recovery.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
