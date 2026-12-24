@@ -927,6 +927,29 @@ the leader averaged 1.36M commits/s and about 562 Mb/s handoff,
 so this still did not sustain 1.6M/s.
 [Fixed handoff with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078906-pause-fake-fence-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078906753&to=1798078977965).
 
+The matched TCP comparison used the same 1.6M/s, 60-second
+offer and 150 ms voter-3 pause. Each run applied all 96M
+entries on every voter. These runs predate the send-frontier
+change below.
+
+| Storage | Transport | All five applied | Leader handoff |
+| --- | --- | ---: | ---: |
+| Batched fake | TCP | 61.76 s | 13.09 GB |
+| Batched fake | fixed-handoff multicast | 68.21 s | 4.52 GB |
+| NVMe WAL | TCP | 62.44 s | 13.27 GB |
+| NVMe WAL | fixed-handoff multicast | 61.58 s | 3.88 GB |
+
+In the NVMe pair, mean WAL sync was about 5.5 ms in both
+runs. The paused multicast voter recorded 5,675 UDP
+receive-buffer drops, but finished within 0.06 s of the last
+voter. The leader averaged 1.576M commits/s after resume,
+compared with 1.539M/s for TCP. A single pair is not evidence
+that multicast is faster; it does show comparable durable
+completion and about 71% fewer leader bytes in this trial.
+[Fake TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798079000-pause-fake-tcp-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798079000209&to=1798079064969),
+[NVMe multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798079064-pause-disk-fence-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798079064468&to=1798079129046),
+and [NVMe TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798079131-pause-disk-tcp-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798079131268&to=1798079196705).
+
 The recovery hold now also uses the live-send frontier known
 to the runtime. Probes advance through live batches accepted
 by the UDP socket or explicitly discarded by the bounded
