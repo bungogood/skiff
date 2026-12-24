@@ -1692,6 +1692,17 @@ Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chic
 [670k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113719-local-scale-670000ps-60s-drain%2Fskiff-node&from=1798113719000&to=1798113784900),
 and [600k/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113802-local-scale-repeat-600000ps-60s-drain%2Fskiff-node&from=1798113802000&to=1798113863000).
 
+After the Raft sweep, DPDK 23.11.7 `testpmd` opened and
+configured the private Intel E810 port (`0000:01:00.1`)
+through `vfio-pci` with the OS default DDP package
+1.3.43.0. The physical link stayed down with both default
+settings and forced 25 Gb/s with RS-FEC requested. No
+traffic was forwarded. Linux `ice`, the private address,
+and MTU 1450 were restored, but carrier did not recover
+before reboot. The server then refused SSH, blocking
+further checks. Raw test logs are `dpdk-smoke-1798113990.log`
+and `dpdk-fixed-1798114053.log` alongside the scale data.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
