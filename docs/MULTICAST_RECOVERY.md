@@ -1878,6 +1878,28 @@ The experimental runner used `SO_RCVBUFFORCE` only on
 follower sockets in their isolated namespaces. Raw artifacts:
 `/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-gapbuf-*`.
 
+With the larger follower buffers and a fixed 1.2 Gb/s
+pacer, the next WAL sweep offered 750k commands/s for
+60 s and applied all 45M at every voter. No run recorded
+UDP buffer drops or repair handoff.
+
+| Collection wait and writer | Logical KiB/group (voter range) | WAL body KiB/sync (voter range) | Leader syncs | Durable MB/s |
+| --- | ---: | ---: | ---: | ---: |
+| 1 ms serial | 314–316 | 128–129 | 40,283 | 191.41 |
+| 2.5 ms serial | 726–729 | 296–297 | 17,356 | 191.55 |
+| 2.5 ms prepare-ahead | 586–599 | 239–244 | 21,595 | 191.51 |
+| 4 ms prepare-ahead | 915–942 | 373–384 | 13,831 | 190.85 |
+| 4 ms serial | 1,112–1,210 | 453–493 | 10,461 | 186.59 |
+| 1 ms serial repeat | 314–316 | 128–129 | 40,321 | 191.20 |
+
+The 2.5 ms serial setting more than doubled bytes per
+sync and cut the leader's sync count by 57% while still
+keeping up at this offer. Total voter CPU rose from about
+97 to 101 CPU-s. The offer was 192 MB/s, so these runs do
+not show whether the bigger groups raise sustainable
+throughput. Raw artifacts:
+`/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-*-750000ps-60s-drain`.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
