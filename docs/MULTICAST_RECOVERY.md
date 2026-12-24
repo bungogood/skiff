@@ -1828,6 +1828,27 @@ can silently clamp a requested UDP buffer. In the earlier
 Chicago pacing run, a 4 MiB request yielded a 425,984-byte
 receive limit including kernel accounting.
 
+Rechecking the instrumented runs against the namespace UDP
+samples, the first increase in each affected follower's
+`RcvbufErrors` bracketed its first observed reorder discards:
+
+| Profile | Follower | First kernel drop sample interval (offer seconds) | Drops in interval | First sampled reorder discards (offer seconds) |
+| --- | ---: | ---: | ---: | ---: |
+| 4 ms / 1.2 Gb/s | 2 | 46.31–47.88 | 7 | 47.71 |
+| 4 ms / 1.2 Gb/s | 3 | 43.16–44.71 | 49 | 43.46 |
+| 1 ms / 2.0 Gb/s | 2 | 14.20–15.77 | 8 | 15.52 |
+| 1 ms / 2.0 Gb/s | 3 | 54.24–55.81 | 60 | 55.42 |
+
+The 1 ms / 1.2 Gb/s control saw neither kernel buffer
+drops nor reorder discards. The independent sampling
+intervals cannot order events inside a window, but these
+four onsets make socket receive overflow a concrete
+candidate for the initial loss. The two 1.2 Gb/s runs in
+the matched pacer sequence also had a drop episode, yet
+recovered with little repair traffic. The initial loss
+and the much larger repair amplification are separate
+effects to measure.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
