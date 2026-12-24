@@ -48,6 +48,30 @@ but cannot predict the combined pipeline's rate.
 | UDP multicast and TCP transport | `cargo run --release -p skiff-transport --example multicast_recovery -- clean compare 300000 saturated` | Isolated loopback transport and simulated receiver progress, without the Raft codec, storage, or a real application |
 | Integrated cluster | Capacity search with real voters | Slowest-voter durable user rate, including drain and any interaction between stages |
 
+### Combine one boundary at a time
+
+1. `pipeline_probe` also measures `decode + follower` and
+   `encode + decode + follower` for plain and LZ4 frames. These
+   pass real encoded frames through the real follower in-process.
+   They use the same corpus, 256-entry synthetic sync notifications,
+   and final applied-index check as the follower-only case.
+2. The `loopback UDP + decode + follower` rows in `pipeline_probe`
+   feed the same prebuilt frames through real UDP unicast sockets
+   and into that follower with mock storage. These are bounded
+   batches to one receiver on one thread. The next comparison
+   adds a second concurrent receiver with multicast, holding
+   the pacing and frame shape fixed. Keep the isolated transport
+   test as a control.
+3. Replace mock storage with the real WAL at the same offered load.
+   Compare the leader's generated, admitted, locally durable and
+   committed progress, both voters' apply progress, and where queue
+   age changes. Repeat the storage-only control with the same bytes
+   and group size when attributing an observed slowdown to sync.
+4. Compare the resulting full cluster with normal repair and with
+   loss or a paused receiver, holding the sender budget fixed.
+   Track live and repair bytes separately. A saturated transport
+   control and durable capacity search answer different questions.
+
 ## Client backpressure
 
 The core already returns `ProposalError::Retry` when it cannot admit a
