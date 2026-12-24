@@ -1031,6 +1031,72 @@ follower lag, and all-voter completion together. An
 all-voter finish with a large offer-to-admit backlog and no
 straggler does not diagnose wire recovery.
 
+#### Durable volume and rate campaign
+
+All 24 runs reached the target on five real voters. The following
+are seconds from first offer until the last voter applied. Both
+volume runs used a 1.6M/s offer, one 150 ms follower pause, and
+the same 2 MiB WAL group ceiling. Scheduled offer times were
+31.25 and 37.50 s.
+
+| Transport | Repeat 1, 50M → 60M | Repeat 2, 50M → 60M | Extra drain, repeats 1 / 2 |
+| --- | ---: | ---: | ---: |
+| TCP | 45.60 → 108.66 | 110.61 → 86.67 | +56.81 / −30.19 |
+| Selective UDP multicast | 79.35 → 85.85 | 68.20 → 65.84 | +0.25 / −8.60 |
+| Multicast + TCP repair | 55.44 → 98.99 | 69.19 → 105.11 | +37.29 / +29.66 |
+
+The extra drain is the change in completion time minus 6.25 s
+of extra offer. The hybrid cliff is real in these samples, but
+its five finishes were within 0.25 s of each other in all four
+runs. Leader admission at offer end was 40.66M → 21.40M in
+the first repeat (within 0.07M of commit in both). Mean leader
+WAL sync rose from 12.27 to 21.52 ms and from 16.21 to
+23.63 ms in the two respective repeats. TCP itself exhibited
+both a major cliff and a reversal. A fixed record-count
+threshold or repair-transport ranking would not explain these
+results.
+
+| Offered rate and duration | TCP (s) | Selective UDP (s) | Hybrid (s) |
+| --- | ---: | ---: | ---: |
+| 1.4M/s × 40 s, clean | 90.35 | 85.58 | 79.95 |
+| 1.8M/s × 40 s, clean | 90.85 | 84.05 | 144.47 |
+| 2M/s × 40 s, clean | 93.50 | 151.47 | 88.90 |
+| 1.8M/s × 60 s, paused | 129.86 | 146.22 | 150.47 |
+
+This sweep used the harness's **450 Mb/s** multicast sender
+budget. At about 33 encoded bytes per entry, that caps ideal
+one-copy live traffic at about 1.70M/s before control and
+repair, so the upper steps are overload trials and cannot
+establish a steady-state ceiling. TCP used its ordinary
+transport without the multicast pacer. No step was sustainable
+on this set of durable runs. In the 60 s pause trial the leader
+admitted/committed 56.16/56.13M for TCP, 40.98/40.92M for
+UDP and 41.18/41.12M for hybrid. The slowest voters had applied
+56.13M, 40.88M and 41.08M, respectively. Leader handoff was
+20.78 GB, 3.57 GB and 3.58 GB; the paused voter recorded
+5,073 UDP receive-buffer drops in UDP and 5,158 in hybrid.
+
+Across all 24 runs, admission and the slowest voter’s apply
+at offer end were at most 276k entries apart, and the largest
+spread between first and last finish was 0.45 s. The clean
+1.8M/s hybrid trial had **zero UDP buffer drops** and admitted
+only 13.38M of 72M by 40 s; mean leader WAL sync was
+27.99 ms. Across trials, mean leader WAL sync and all-voter
+goodput were strongly associated (Pearson −0.95). This
+localizes the long drains to the admission/durability path in
+this campaign; it does not identify the underlying NVMe or
+filesystem behavior. The TCP userspace `perf` samples again
+found append-effect sorting (27% of cycles at the 2M/s step
+when combining quicksort and small-sort moves). That is an
+optimization target for CPU-limited runs, not an explanation
+for the synchronized durable slowdown.
+
+Venera artifacts: `/var/tmp/skiff-venera-QKMdDu/campaign-1798080501.jsonl`
+indexes all the run directories, per-voter metrics, and selected
+`perf` reports. Grafana: [volume cliff, TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798080886-paper-volume-60m-tcp-r1-1600000ps-38s-drain%2Fskiff-node&from=1798080886000&to=1798080999000),
+[clean hybrid, zero drops](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798081982-paper-rate-72m-hybrid-r1-1800000ps-40s-drain%2Fskiff-node&from=1798081982000&to=1798082131000),
+and [recent runs](http://127.0.0.1:3000/d/skiff-recent-runs).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
