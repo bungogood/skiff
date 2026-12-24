@@ -800,7 +800,9 @@ not their causal contribution or kernel hot spots.
 [1.8M stress run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077616-udp-perf650-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077616175&to=1798077738834).
 
 The profile is a flat, combined **userspace cycle** sample of the
-leader and voter 2, not a wall-time breakdown. `queue_effects`
+leader and voter 2, not a wall-time breakdown. Sampling started
+after the receive-drop burst, so it shows recovery work, not the
+cause of the initial buffer overflow. `queue_effects`
 dispatches ordinary Raft effects as well as repair: it handles
 persistence submissions, apply, and batching/queueing outbound
 frames. Its 15.5% share is therefore not a measurement of the
@@ -819,6 +821,36 @@ It accounts for part of the long drain. The profile suggests
 reducing repair work before materializing append effects and
 reading cold history, rather than treating the top symbol as a
 standalone optimization target.
+
+### Matched 1.8M/s TCP control
+
+TCP on the same private bridge applied all 108M on all five voters
+in **69.64 s** (1.551M/s including drain), versus multicast's
+**119.66 s** (903k/s). TCP committed 93.13M by the end of the
+60-second offer, versus 87.57M for multicast; at that point
+the TCP followers' applied indexes were all near the leader's,
+whereas the multicast follower that had dropped packets was
+about 41M behind. TCP's leader handed off 14.93 GB, versus
+6.73 GB for multicast. TCP hit an admission limit at this offer
+too: about 14.85M scheduled entries had not entered the log at
+60 s. Its leader mean WAL sync was 5.6 ms both during the offer
+and through drain. The disk reported about 505–510 MB/s of
+writes and 52–54% busy in the sampled windows; there was no
+large sync-latency excursion comparable to earlier TCP stalls.
+
+The matched TCP profile recorded 903 userspace cycle samples at
+the same 49 Hz and 30–40 s interval. Leader sorting of per-peer
+append effects in `Node::replicate_all` accounted for **22.8%**
+of the combined samples (17.3% quicksort, 5.5% insertion sort).
+`append_message` was another **8.2%**. The sort groups identical
+appends for shared encoding, so removing it outright would give
+up that reuse. A candidate optimization is to merge the per-peer
+index ranges first and emit each index with its destinations in
+order, avoiding the per-entry sort while preserving shared
+encoding. The sample shows a CPU cost, not how much throughput
+that change would buy.
+
+[Matched TCP control in Grafana](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078045-tcp-perf-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078045791&to=1798078118436).
 
 #### Estimating the sustainable offer
 
