@@ -1523,6 +1523,34 @@ Grafana: [128-byte off](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skif
 [128-byte LZ4](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798109194-paper-live-wal-128-lz4-48m-udp-r2-800000ps-60s-drain%2Fskiff-node&from=1798109194000&to=1798109272000),
 and [256-byte LZ4 pause](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798109535-paper-live-wal-256-lz4-pause-27m-udp-r1-450000ps-60s-drain%2Fskiff-node&from=1798109535000&to=1798109610000).
 
+##### One-minute capacity bracket
+
+Three voters repeated clean, 60 s offers of 256-byte
+commands with LZ4 on the wire and in the WAL. All five
+trials completed; only two held the offered rate through
+the minute.
+
+| Offer | All applied (s) | User MB/s including drain | Entries still outside admission at 60 s |
+| ---: | ---: | ---: | ---: |
+| 350k/s (89.6 MB/s) | 79.35 / 109.72 | 67.75 / 49.00 | 2.25M / 14.03M |
+| 400k/s (102.4 MB/s) | 64.77 / 60.20 | 94.86 / 102.06 | 2.16M / 82k |
+| 425k/s (108.8 MB/s) | 60.20 | 108.43 | 85k |
+
+425k/s is the best demonstrated one-minute point, with
+zero UDP buffer drops, about 365 Mb/s leader handoff against
+the 1,200 Mb/s pacer, and 3.9 ms mean WAL sync throughout.
+The slowest voter sustained 424.7–425.2k/s in each 10 s
+window after startup. The lower-rate repeats show why
+this is not a dependable ceiling: one 350k/s trial had a
+late 25 ms sync window with zero UDP drops; the other
+reached 108 ms mean sync in a 10 s window. All final voter
+finishes were within 0.21 s. The reliability limit for
+this SSD state remains below the best observed rate.
+
+Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798109981.jsonl`.
+Grafana: [425k/s, steady](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798110144-paper-live-wal-256-lz4-capacity-25m-udp-r3-425000ps-60s-drain%2Fskiff-node&from=1798110144000&to=1798110215000)
+and [350k/s, slow repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798110285-paper-live-wal-256-lz4-capacity-21m-udp-r5-350000ps-60s-drain%2Fskiff-node&from=1798110285000&to=1798110400000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
