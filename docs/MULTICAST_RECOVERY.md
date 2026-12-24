@@ -1952,6 +1952,20 @@ the doubled-credit trials, versus 669 at the original
 credit. An entry can be durable locally and still be
 waiting for the multicast window to open.
 
+At a fixed 1 ms wait and 1.05M commands/s offer, batched
+submissions to the WAL writer reduced total voter CPU
+from 136.2–136.4 to 128.2–128.8 CPU-s. They did not
+change the achieved 178–183 KiB of WAL body per sync
+or the approximately 240 MB/s durable goodput. Every
+run took about 7.2 s to drain, and served only about
+80% of the final 20 s offer. No run recorded loss or
+repair handoff. The leader waited about 1 µs on average
+for the first record of a group; in the final 20 s its
+durable frontier still led its fastest follower durable
+ACK by a median 8,043–8,148 entries. The cheaper channel
+handoff did not relieve that constraint. Raw artifacts:
+`/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-feed-*`.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
