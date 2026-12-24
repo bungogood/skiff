@@ -2354,6 +2354,24 @@ than the relatively scheduled sender could drain them.
 The 640 MB/s follow-up was gated on two clean worker
 runs and was not started.
 
+With 64 KiB ingress, the packing worker and bounded
+catch-up together served a fresh 640 MB/s offer at
+3.0 → 4.0 → 4.0 → 3.0 Gb/s. All four trials delivered
+639.95–639.96 MB/s (5.12 Gb/s of original command
+bytes), applied 150M commands at each of three real
+voters, and drained in under 5 ms. There were no
+receive-buffer drops or recorded repair handoff.
+
+The 4.0 Gb/s pace reduced mean oldest-frame age
+from about 0.10 to 0.05 ms without improving goodput
+at this offer. The sender's median queue was empty
+at both settings, and its live handoff was about
+306 MB/s (2.45 Gb/s before packet overhead). The
+profile used UDP multicast on Chicago's isolated
+bridge, with no CPU affinity or busy-spin changes.
+This is a confirmed offered rate, not the capacity
+ceiling.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
