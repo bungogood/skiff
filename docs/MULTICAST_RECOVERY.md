@@ -755,6 +755,18 @@ It raises the best observed rate, but the cause of the earlier
 receive/repair stall remains unproven.
 [1.6M repeat with UDP counters](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077445-udp-pacer650-counters-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077445280&to=1798077509072).
 
+The immediately following, lower **1.5M/s** offer at the same pace
+finished all 90M on all five in **92.36 s**. All five again
+reported zero receive-buffer errors, but this time voters fell
+behind together. At 60 s the leader had admitted only 43.36M
+and committed 43.30M of the scheduled 90M. Mean WAL sync rose
+to 19.1–19.4 ms during the offer, with 29% host-wide full I/O
+pressure over the run versus about 16% in the successful 1.6M/s
+trial. Thus the lower-rate run demonstrated a persistence/admission
+stall, distinct from the earlier single-follower receive/repair
+stall. Do not interpret the rates as a fixed capacity ordering.
+[1.5M repeat with UDP counters](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077511-udp-pacer650-counters-1500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077511590&to=1798077606945).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
