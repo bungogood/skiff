@@ -41,9 +41,17 @@ enum Profile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ablation {
+    None,
+    NoRetryDelay,
+    NoCreditProbe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scenario {
     Clean,
     SharedLoss,
+    CreditStall,
     TailLoss,
     FeedbackLoss,
     Pause,
@@ -111,6 +119,7 @@ struct Trial {
     policy: Policy,
     profile: Profile,
     total: u32,
+    ablation: Ablation,
 }
 
 fn trial(config: Trial) -> Result<()> {
@@ -118,6 +127,7 @@ fn trial(config: Trial) -> Result<()> {
         policy,
         profile,
         total,
+        ablation,
         ..
     } = config;
     if policy == Policy::Tcp {
@@ -131,7 +141,11 @@ fn trial(config: Trial) -> Result<()> {
             config,
             publisher.socket().local_addr()?,
             receivers,
-            |addresses| send::run(publisher, group, addresses, policy, profile, total),
+            |addresses| {
+                send::run(
+                    publisher, group, addresses, policy, profile, total, ablation,
+                )
+            },
         )
     }
 }
@@ -147,6 +161,7 @@ fn run_trial<T: DatagramTransport + Send>(
         policy,
         profile,
         total,
+        ablation,
     } = config;
     let addresses = std::array::from_fn(|id| receivers[id].address);
     let stop = AtomicBool::new(false);
@@ -201,7 +216,7 @@ fn run_trial<T: DatagramTransport + Send>(
             (ms.to_string(), live.to_string())
         });
     println!(
-        "{scenario:?},{policy:?},{profile:?},{},{},{live},{shared_repairs},{directed_repairs},{data_bytes},{duplicates},{beyond},{injected},{probes},{rejoin_ms},{rejoin_under_load}",
+        "{scenario:?},{policy:?},{profile:?},{},{},{live},{shared_repairs},{directed_repairs},{data_bytes},{duplicates},{beyond},{injected},{probes},{rejoin_ms},{rejoin_under_load},{ablation:?}",
         live_end.as_millis(),
         end.as_millis()
     );
@@ -215,8 +230,9 @@ fn main() -> Result<()> {
         .is_some_and(|arg| arg == "-h" || arg == "--help")
     {
         println!(
-            "multicast_recovery [all|clean|shared|tail|feedback|pause] \
-             [both|window|selective|tcp|compare] [records: 1024..=300000] [fixed|saturated|recovery]"
+            "multicast_recovery [all|clean|shared|credit-stall|tail|feedback|pause] \
+             [both|window|selective|tcp|compare] [records: 1024..=300000] [fixed|saturated|recovery] \
+             [full|no-retry-delay|no-credit-probe]"
         );
         return Ok(());
     }
@@ -224,12 +240,14 @@ fn main() -> Result<()> {
         "all" => &[
             Scenario::Clean,
             Scenario::SharedLoss,
+            Scenario::CreditStall,
             Scenario::TailLoss,
             Scenario::FeedbackLoss,
             Scenario::Pause,
         ][..],
         "clean" => &[Scenario::Clean],
         "shared" => &[Scenario::SharedLoss],
+        "credit-stall" => &[Scenario::CreditStall],
         "tail" => &[Scenario::TailLoss],
         "feedback" => &[Scenario::FeedbackLoss],
         "pause" => &[Scenario::Pause],
@@ -252,8 +270,17 @@ fn main() -> Result<()> {
         "recovery" => Profile::Recovery,
         _ => return Err("unknown load profile; see --help".into()),
     };
-    if !(1_024..=300_000).contains(&total) || args.len() > 4 {
+    let ablation = match args.get(4).map_or("full", String::as_str) {
+        "full" => Ablation::None,
+        "no-retry-delay" => Ablation::NoRetryDelay,
+        "no-credit-probe" => Ablation::NoCreditProbe,
+        _ => return Err("unknown ablation; see --help".into()),
+    };
+    if !(1_024..=300_000).contains(&total) || args.len() > 5 {
         return Err("invalid arguments; see --help".into());
+    }
+    if ablation != Ablation::None && policies != [Policy::Selective] {
+        return Err("ablations require the selective policy".into());
     }
     if policies.contains(&Policy::Tcp)
         && (profile == Profile::Recovery
@@ -266,7 +293,7 @@ fn main() -> Result<()> {
     println!(
         "scenario,policy,profile,live_end_ms,all_received_ms,live_packets,shared_repairs,directed_repairs,\
          sender_data_bytes,duplicate_receives,beyond_credit_receives,injected_losses,\
-         status_probes,rejoin_after_resume_ms,rejoin_under_load"
+         status_probes,rejoin_after_resume_ms,rejoin_under_load,ablation"
     );
     for &scenario in scenarios {
         for &policy in policies {
@@ -275,6 +302,7 @@ fn main() -> Result<()> {
                 policy,
                 profile,
                 total,
+                ablation,
             })?;
         }
     }

@@ -596,6 +596,59 @@ then coalesce shared holes in multicast. Compare equal offered
 rate, actual sender bytes, and time to durable rejoin; the loopback
 demo only establishes transport behavior.
 
+#### Which parts earn their place?
+
+The receiver now keeps actual out-of-order frames in a 128-slot ring
+and checks a sequence marker in the payload on ordered consumption.
+The scheduler tests operate on explicit time and reports without
+sockets. That is a test interface, with no extra runtime service.
+
+Run these pairs over the same sockets and budget:
+
+```sh
+cargo run --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery full
+cargo run --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery no-retry-delay
+cargo run --release -p skiff-transport --example multicast_recovery -- credit-stall selective 1024 fixed full
+cargo run --release -p skiff-transport --example multicast_recovery -- credit-stall selective 1024 fixed no-credit-probe
+```
+
+In single paired ARM64 Docker loopback runs:
+
+- **Retry suppression earns its place.** After the 200 ms pause, with
+  identical selective reports, credit and pacing, recording the socket
+  handoff and waiting briefly before resending reduced repair datagrams
+  from 12,336 to 5,034 and time to rejoin from 678 to 277 ms. All
+  four finished in 0.987 s instead of 1.323 s. On one shared hole both
+  variants sent two repairs, but the timer turned the second multicast
+  repair into a directed retry. The exact 6 ms demo setting is local
+  to this loopback test.
+- **The stalled-credit probe is for liveness.** All four receivers drop
+  their first 128 live packets and continue reporting. Without the
+  blocked-window probe they timed out at prefix zero. With it, one
+  multicast copy of each of the 128 missing packets reopened credit
+  and all four finished in 142 ms. The probe is a small sent-prefix
+  announcement over the existing control path.
+- **Near-tip priority remains an experiment.** A socket-free test
+  verifies an old backlog cannot take every slot ahead of newer holes
+  for peers still able to accept live data. The pause ablation keeps
+  this policy constant; it does not establish a throughput benefit
+  for a split repair budget.
+
+The first Skiff integration should replace periodic UDP replay for
+peers with usable selective reports. Track missing **log ranges**,
+not demo packet numbers, and start a retry deadline only for ranges
+in the kernel-accepted batch prefix. Plan with bounded metadata and
+materialize bodies from the hot log or existing WAL reader only for
+selected ranges. Scope the receiver report and attempts to the leader
+term and receiver incarnation so old traffic cannot retire new work.
+Use the existing append-receipt and status path to carry volatile
+feedback; durable ACKs remain the only follower votes for commitment.
+Start with one repair budget, with coalescing before multicast reads
+or encoding. Carry over adaptive pacing or a separate repair lane only
+if matched-rate runs demonstrate a need. The first acceptance run is
+five-voter Docker at equal offered load, with a clean run and a paused
+follower per mode, reporting useful repair, bytes and all-voter apply.
+
 ## Test matrix
 
 - Deterministic: drop an interior or final live packet, a gap request,

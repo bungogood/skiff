@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use skiff_transport::{Datagram, DatagramTransport, Error, TcpTransport, UdpTransport};
 
 use super::wire::{DATA_BYTES, Packet, Report, WINDOW, data_frames, decode, probe};
-use super::{PEERS, Policy, Profile, wait_limit};
+use super::{Ablation, PEERS, Policy, Profile, wait_limit};
 
 pub const LIVE_PER_TICK: u32 = 8;
 pub const DATA_PER_TICK: usize = 24;
@@ -15,6 +15,7 @@ const RETRY: Duration = Duration::from_millis(6);
 const STALE: Duration = Duration::from_millis(12);
 const MERGE_WAIT: Duration = Duration::from_millis(3);
 const RECOVERY_LIVE_PER_TICK: u32 = LIVE_PER_TICK / 2;
+const NEAR_REPAIR_RESERVE: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Attempt {
@@ -48,14 +49,35 @@ impl Peer {
         if self.reported_at.is_some() && report.serial <= self.report.serial {
             return;
         }
-        if report.prefix >= self.report.prefix
-            && report.prefix <= report.observed
-            && report.observed <= tip
-            && report.limit == report.prefix + WINDOW
+        if report.prefix < self.report.prefix
+            || report.observed < self.report.observed
+            || report.prefix > report.observed
+            || report.observed > tip
+            || report.prefix.checked_add(WINDOW) != Some(report.limit)
+            || report.retained & 1 != 0
+            || report
+                .retained
+                .checked_shr(report.observed - report.prefix)
+                .unwrap_or(0)
+                != 0
         {
-            self.report = report;
-            self.reported_at = Some(now);
+            return;
         }
+        // Within a receiver incarnation, volatile receipt can only advance.
+        let advanced = report.prefix - self.report.prefix;
+        let still_retained = self.report.retained.checked_shr(advanced).unwrap_or(0);
+        if still_retained & !report.retained != 0 {
+            return;
+        }
+        if report.prefix != self.report.prefix || report.retained != self.report.retained {
+            for slot in &mut self.attempts {
+                if slot.is_some_and(|attempt| report.contains(attempt.index)) {
+                    *slot = None;
+                }
+            }
+        }
+        self.report = report;
+        self.reported_at = Some(now);
     }
 
     fn fresh(&self, now: Instant) -> bool {
@@ -73,6 +95,18 @@ impl Peer {
             index,
             retry_at: now + RETRY,
         });
+    }
+
+    fn probe_tip(&self, tip: u32, total: u32, now: Instant, credit_probe: bool) -> Option<u32> {
+        if now < self.next_probe || self.report.prefix >= tip {
+            return None;
+        }
+        let visible = tip.min(self.report.limit);
+        // A group can stall before EOF if nobody saw the end of their
+        // credit window. A fresh but unchanged report still needs a probe.
+        let needs_watermark = (tip == total || (credit_probe && tip >= self.report.limit))
+            && self.report.observed < visible;
+        (needs_watermark || !self.fresh(now)).then_some(visible)
     }
 }
 
@@ -111,7 +145,7 @@ fn repairs(
         }
     }
     pending.retain(|index, _| demand.contains_key(index));
-    demand
+    let mut eligible = demand
         .into_iter()
         .filter(|&(index, recipients)| {
             // Allow a second report to arrive if another receiver might
@@ -127,9 +161,38 @@ fn repairs(
                 });
             !could_merge || now.duration_since(*pending.entry(index).or_insert(now)) >= MERGE_WAIT
         })
-        .take(budget)
-        .map(|(index, recipients)| Data { index, recipients })
-        .collect()
+        .map(|(index, recipients)| Data { index, recipients });
+    if policy != Policy::Selective {
+        return eligible.take(budget).collect();
+    }
+    let mut near = Vec::with_capacity(budget.min(NEAR_REPAIR_RESERVE));
+    let mut oldest = Vec::with_capacity(budget);
+    for item in &mut eligible {
+        let can_use_live = peers
+            .iter()
+            .enumerate()
+            .any(|(id, peer)| item.recipients & (1 << id) != 0 && peer.report.limit > tip);
+        if can_use_live && near.len() < budget.min(NEAR_REPAIR_RESERVE) {
+            near.push(item);
+        } else if oldest.len() < budget {
+            oldest.push(item);
+        }
+        if near.len() == budget.min(NEAR_REPAIR_RESERVE) && oldest.len() == budget {
+            break;
+        }
+    }
+    near.extend(oldest.into_iter().take(budget - near.len()));
+    near
+}
+
+fn record_handoff(peers: &mut [Peer; PEERS], accepted: &[Data], now: Instant) {
+    for item in accepted {
+        for (id, peer) in peers.iter_mut().enumerate() {
+            if item.recipients & (1 << id) != 0 {
+                peer.sent_repair(item.index, now);
+            }
+        }
+    }
 }
 
 fn receive_reports(
@@ -208,6 +271,7 @@ pub fn run(
     policy: Policy,
     profile: Profile,
     total: u32,
+    ablation: Ablation,
 ) -> Result<Run, Error> {
     let started = Instant::now();
     let mut peers = addresses.map(|address| Peer::new(address, started));
@@ -226,10 +290,13 @@ pub fn run(
         }
 
         for peer in &mut peers {
-            let needs_tail = result.live == total && peer.report.observed < total;
-            let needs_status = peer.report.prefix < result.live && !peer.fresh(tick);
-            if (needs_status || needs_tail) && tick >= peer.next_probe {
-                let bytes = probe(result.live);
+            if let Some(watermark) = peer.probe_tip(
+                result.live,
+                total,
+                tick,
+                ablation != Ablation::NoCreditProbe,
+            ) {
+                let bytes = probe(watermark);
                 match transport.try_send(&[Datagram {
                     destination: peer.address,
                     bytes: &bytes,
@@ -287,17 +354,15 @@ pub fn run(
         }
 
         let accepted = send_data(&mut transport, &peers, group, &batch, true)?;
-        let sent_at = Instant::now();
-        for item in batch.into_iter().take(accepted) {
+        let accepted = &batch[..accepted];
+        if ablation != Ablation::NoRetryDelay {
+            record_handoff(&mut peers, accepted, Instant::now());
+        }
+        for item in accepted {
             if item.directed() {
                 result.directed_repairs += 1;
             } else {
                 result.shared_repairs += 1;
-            }
-            for (id, peer) in peers.iter_mut().enumerate() {
-                if item.recipients & (1 << id) != 0 {
-                    peer.sent_repair(item.index, sent_at);
-                }
             }
         }
         thread::sleep(TICK.saturating_sub(tick.elapsed()));
@@ -380,6 +445,83 @@ fn timed_out(total: u32, peers: &[Peer; PEERS]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_reports_can_hide_a_fully_stalled_window() {
+        let now = Instant::now();
+        let mut peer = Peer::new(([127, 0, 0, 1], 1).into(), now);
+        peer.update(peer.report, now, WINDOW);
+        assert_eq!(peer.probe_tip(WINDOW - 1, 1_024, now, true), None);
+        assert_eq!(peer.probe_tip(WINDOW, 1_024, now, false), None);
+        assert_eq!(peer.probe_tip(WINDOW, 1_024, now, true), Some(WINDOW));
+        peer.update(
+            Report {
+                serial: 1,
+                observed: WINDOW,
+                ..peer.report
+            },
+            now,
+            WINDOW,
+        );
+        assert_eq!(peer.probe_tip(WINDOW, 1_024, now, true), None);
+    }
+
+    #[test]
+    fn near_tip_hole_gets_service_alongside_an_older_backlog() {
+        let now = Instant::now();
+        let mut peers = std::array::from_fn(|_| Peer::new(([127, 0, 0, 1], 1).into(), now));
+        let tip = 2 * WINDOW;
+        peers[0].update(
+            Report {
+                observed: tip,
+                limit: WINDOW,
+                ..Report::default()
+            },
+            now,
+            tip,
+        );
+        peers[1].update(
+            Report {
+                prefix: tip - 2,
+                observed: tip,
+                limit: tip - 2 + WINDOW,
+                retained: 0b10,
+                ..Report::default()
+            },
+            now,
+            tip,
+        );
+        let batch = repairs(&peers, tip, Policy::Selective, now, 2, &mut BTreeMap::new());
+        assert_eq!(
+            batch.iter().map(|item| item.index).collect::<Vec<_>>(),
+            [tip - 2, 0]
+        );
+        record_handoff(&mut peers, &batch[..1], now);
+        assert!(peers[0].may_retry(0, now));
+        assert!(!peers[1].may_retry(tip - 2, now));
+        peers[1].update(
+            Report {
+                serial: 1,
+                retained: 0,
+                ..peers[1].report
+            },
+            now,
+            tip,
+        );
+        assert_eq!(peers[1].report.retained, 0b10);
+        peers[1].update(
+            Report {
+                serial: 1,
+                prefix: tip,
+                limit: tip + WINDOW,
+                retained: 0,
+                ..peers[1].report
+            },
+            now,
+            tip,
+        );
+        assert!(peers[1].may_retry(tip - 2, now));
+    }
 
     #[test]
     fn selective_repairs_union_holes_and_respect_handoff_deadlines() {

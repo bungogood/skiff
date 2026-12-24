@@ -3,6 +3,7 @@ use skiff_transport::Frame;
 
 pub const WINDOW: u32 = u128::BITS;
 pub const DATA_BYTES: usize = 1_024;
+pub const BODY_MARKER: usize = DATA_BYTES - size_of::<u32>();
 const LIVE: u8 = 1;
 const REPAIR: u8 = 2;
 const PROBE: u8 = 3;
@@ -72,6 +73,7 @@ pub fn data_frames(indexes: impl ExactSizeIterator<Item = u32>, repair: bool) ->
     for (chunk, index) in bytes.chunks_exact_mut(DATA_BYTES).zip(indexes) {
         chunk[0] = if repair { REPAIR } else { LIVE };
         chunk[1..5].copy_from_slice(&index.to_be_bytes());
+        chunk[BODY_MARKER..].copy_from_slice(&index.to_le_bytes());
     }
     bytes.into()
 }

@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_transport::{Datagram, DatagramTransport, Error, UdpTransport};
+use skiff_transport::{Datagram, DatagramTransport, Error, Frame, UdpTransport};
 
-use super::wire::{DATA_BYTES, Packet, Report, WINDOW, decode};
+use super::wire::{BODY_MARKER, DATA_BYTES, Packet, Report, WINDOW, decode};
 use super::{Scenario, wait_limit};
 
 const REPORT_INTERVAL: Duration = Duration::from_millis(2);
@@ -27,33 +27,59 @@ pub struct Receiver<T> {
     pub address: SocketAddr,
 }
 
-#[derive(Default)]
 struct Window {
     prefix: u32,
     observed: u32,
     retained: u128,
+    bodies: [Option<Frame>; WINDOW as usize],
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            prefix: 0,
+            observed: 0,
+            retained: 0,
+            bodies: std::array::from_fn(|_| None),
+        }
+    }
 }
 
 impl Window {
-    fn receive(&mut self, index: u32, counts: &mut Counts) {
+    fn receive(&mut self, index: u32, body: Frame, counts: &mut Counts) -> Result<(), Error> {
         self.observed = self.observed.max(index + 1);
         if index < self.prefix {
             counts.duplicates += 1;
-            return;
+            return Ok(());
         }
         let offset = index - self.prefix;
         if offset >= WINDOW {
             counts.beyond_credit += 1;
-            return;
+            return Ok(());
         }
         let bit = 1 << offset;
         if self.retained & bit != 0 {
             counts.duplicates += 1;
+            return Ok(());
         }
+        self.bodies[(index % WINDOW) as usize] = Some(body);
         self.retained |= bit;
         let contiguous = self.retained.trailing_ones();
+        for index in self.prefix..self.prefix + contiguous {
+            let body = self.bodies[(index % WINDOW) as usize]
+                .take()
+                .expect("retained bitmap has a body");
+            if body.as_ref()[BODY_MARKER..] != index.to_le_bytes() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("record {index} has the wrong payload marker"),
+                )
+                .into());
+            }
+        }
         self.prefix += contiguous;
         self.retained = self.retained.checked_shr(contiguous).unwrap_or(0);
+        Ok(())
     }
 }
 
@@ -100,6 +126,10 @@ impl<T: DatagramTransport> Receiver<T> {
                             next_report = Instant::now();
                         }
                         Some(Packet::Data { index, repair }) if index < total => {
+                            if scenario == Scenario::CreditStall && !repair && index < WINDOW {
+                                counts.injected_loss += 1;
+                                continue;
+                            }
                             if scenario == Scenario::SharedLoss
                                 && index == FAULT_AT
                                 && id < 2
@@ -127,7 +157,7 @@ impl<T: DatagramTransport> Receiver<T> {
                                     mute_until = Some(Instant::now() + Duration::from_millis(40));
                                 }
                             }
-                            window.receive(index, &mut counts);
+                            window.receive(index, frame.bytes, &mut counts)?;
                         }
                         _ => {}
                     }
@@ -165,20 +195,29 @@ impl<T: DatagramTransport> Receiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::data_frames;
+
+    fn body(index: u32) -> Frame {
+        data_frames(std::iter::once(index), false).into()
+    }
 
     #[test]
     fn receiver_retains_reordering_but_never_beyond_credit() {
         let mut window = Window::default();
         let mut counts = Counts::default();
         for index in 1..=WINDOW {
-            window.receive(index, &mut counts);
+            window.receive(index, body(index), &mut counts).unwrap();
         }
         assert_eq!(counts.beyond_credit, 1);
         assert_eq!(window.prefix, 0);
-        window.receive(0, &mut counts);
+        window.receive(0, body(0), &mut counts).unwrap();
         assert_eq!(window.prefix, WINDOW);
         assert_eq!(window.retained, 0);
-        window.receive(0, &mut counts);
+        window.receive(0, body(0), &mut counts).unwrap();
         assert_eq!(counts.duplicates, 1);
+        window
+            .receive(WINDOW + 1, body(WINDOW + 2), &mut counts)
+            .unwrap();
+        assert!(window.receive(WINDOW, body(WINDOW), &mut counts).is_err());
     }
 }
