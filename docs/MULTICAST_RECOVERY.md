@@ -767,6 +767,38 @@ stall, distinct from the earlier single-follower receive/repair
 stall. Do not interpret the rates as a fixed capacity ordering.
 [1.5M repeat with UDP counters](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077511-udp-pacer650-counters-1500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077511590&to=1798077606945).
 
+At **1.8M/s** and the same 650 Mb/s pace, we reproduced a
+receive-loss transition with Linux instrumentation. Voter 2 had
+**116 UDP receive-buffer drops**, all at 20–30 s; every other
+voter reported zero. Voter 2's apply rate went from about 1.56M/s
+before the loss to about 340k/s afterward, with no further UDP
+receive-buffer errors. At 60 s it had accepted and applied about
+46.61M, roughly 41M behind the leader commit, while its accepted
+and durable indexes were only about 4,100 entries apart. The other
+voters finished in about 74.3 s. All five applied 108M by
+**119.66 s**. The leader handed off 6.73 GB, of which 3.56 GB
+was live. A brief socket loss coincided with a much longer
+repair problem.
+
+NVMe writes averaged about 507–517 MB/s in the first 20 s and
+390–395 MB/s after the lag appeared, with 49–53% block-device
+busy time and approximately 1.8–1.9 ms per flush across those
+intervals. Voter 2's WAL sync averaged 5.47 ms during the offer;
+there was no persistence-latency spike corresponding to its fall
+behind. `ss -um` showed a receive limit of **425,984 accounting
+bytes** on each UDP socket despite requesting 4 MiB. The host
+`net.core.rmem_max` is 212,992 bytes, and Linux reports double
+the accepted request. Forcing a larger buffer was denied in the
+unprivileged lab; no host settings were changed.
+
+A 10-second `perf record` at 49 Hz sampled the leader and voter 2
+around 30–40 s (547 userspace cycle samples, no lost samples).
+The top sampled symbol was `Runtime::queue_effects` (15.5%);
+the WAL history reader accounted for 5.5%, excluding other
+history-related work. This sample identifies replay-path CPU costs,
+not their causal contribution or kernel hot spots.
+[1.8M stress run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077616-udp-perf650-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077616175&to=1798077738834).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
