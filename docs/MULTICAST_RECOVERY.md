@@ -2004,6 +2004,31 @@ crossings, not exact packet timestamps. Use runs without
 gaps for one-to-one stage comparisons; use the first-gap
 trace for evidence about missing ranges.
 
+The replacement Chicago host completed the full
+1× → 2× → 2× → 1× sequence at the same 1.05M/s offer,
+1 ms WAL wait, and 1.2 Gb/s pacer. All three voters
+applied 63M commands in each run, with zero UDP receive
+drops and zero repair handoff. The replacement had the
+same CPU model and ext4 on NVMe; compare within this
+sequence rather than treating absolute rates across hosts
+as matched.
+
+| Leader window | Durable MB/s | Drain (s) | Final 20 s apply / offer | WAL body KiB/sync (voter range) | Mean oldest frame at handoff (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1× | 204.35 | 18.92 | 73.26% | 163–176 | 3.57 |
+| 2× | 253.75 | 3.56 | 90.59% | 220–224 | 5.79 |
+| 2× | 254.42 | 3.39 | 90.69% | 221–224 | 5.75 |
+| 1× | 205.17 | 18.61 | 73.02% | 163–176 | 3.57 |
+
+Doubling the live window increased durable goodput by
+about 24% and grew the WAL groups at the same collection
+delay. It did not sustain the full 268.8 MB/s offer.
+The extra time frames spent waiting for handoff makes
+the sender queue the next boundary to inspect.
+
+Grafana: [1×](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798143773-local-live-repeat-1-1-1050000ps-60s-drain%2Fskiff-node&from=1798143773000&to=1798143858000),
+[2×](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798143878-local-live-repeat-2-2-1050000ps-60s-drain%2Fskiff-node&from=1798143878000&to=1798143946000).
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
