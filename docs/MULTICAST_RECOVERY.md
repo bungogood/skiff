@@ -435,9 +435,108 @@ catching up while live sends continue. The model gives the sender
 an idealized per-tick status exchange, with the sent watermark known
 when scheduling. It has no socket I/O, packet RTT distribution, Raft,
 or durability, so its ticks and packet counts are behavioral checks.
-The next layer is the same fault schedule over real UDP, comparing
-shared repair with directed repair at equal sender budgets before
-integrating the scheduler with Raft.
+
+### Rust UDP demo
+
+The [`multicast_recovery`](../crates/skiff-transport/examples/multicast_recovery/main.rs)
+example runs one publisher and four receivers over real IPv4 UDP
+loopback sockets. It uses Skiff's existing transport, including
+`sendmmsg`/`recvmmsg` on Linux. Run:
+
+```sh
+cargo run --release -p skiff-transport --example multicast_recovery -- all both 16384 fixed
+cargo run --release -p skiff-transport --example multicast_recovery -- clean both 16384 saturated
+cargo run --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery
+```
+
+To reproduce the ARM64 Docker run with an `aarch64-linux-gnu-gcc` cross
+linker installed:
+
+```sh
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  cargo build --locked --release -p skiff-transport --example multicast_recovery \
+    --target aarch64-unknown-linux-gnu
+docker run --rm --network none \
+  --mount "type=bind,source=$PWD/target/aarch64-unknown-linux-gnu/release/examples/multicast_recovery,target=/demo,readonly" \
+  debian:bookworm-slim /demo pause selective 16384 recovery
+```
+
+The demo sends numbered, synthetic 1 KiB packets. Each receiver returns
+its contiguous prefix, a bitmap of later packets it has retained, and
+an absolute credit limit. It consumes a contiguous packet immediately.
+`selective` services the oldest holes within credit. It coalesces a
+shared hole into one multicast repair, or unicasts for one receiver.
+A short merge delay applies only when another receiver might still
+share the hole. A retry deadline starts only for the prefix the UDP
+transport accepted. Stale feedback and a quiet stream tail get a
+point-to-point watermark probe. `window` is a comparison policy: it
+also respects credit and retry deadlines, but replays the eligible
+suffix from the cumulative prefix, including selectively retained
+data. It does not model the Skiff production scheduler.
+
+Both policies share a budget of 24 data datagrams per 1 ms turn, plus
+bounded control traffic. `fixed` caps new live data at eight packets
+per turn; `saturated` guarantees room for eight and lets new live data
+use the budget left after repair. `recovery` starts with the
+saturated policy and reduces live to four packets per turn when
+a recently heard receiver has run out of credit at the live tip.
+It restores normal sending once that receiver can use live traffic
+again. Results
+report kernel-accepted sender data bytes before headers, not physical
+wire usage. Duplicate counts sum receiver deliveries. In the pause
+case, rejoin means the first sampled prefix within 16 packets of live
+after the receiver resumes.
+
+The demo has one sender and a fixed receiver set, with no Raft, WAL,
+connection security, or WAN congestion controller. Loopback results
+isolate the recovery policy and socket I/O. The receive bitmap and
+credit are volatile; moving these ideas into Skiff still requires
+term-scoped range metadata and a separate durable ACK path.
+
+#### Docker loopback results
+
+ARM64 Linux in the four-vCPU Docker Desktop VM. One publisher,
+four receivers, 16,384 packets of 1 KiB, and the same sender budget
+in every row. The paused receiver stopped reading for 200 ms.
+Fixed rows are one pass; saturated clean/window pause and selective
+recovery comparisons are three runs per policy.
+
+| Load and policy | All four received | Sender data | Rejoin after resume |
+| --- | ---: | ---: | ---: |
+| Fixed, window, clean | 2.24 s | 31.75 MB | — |
+| Fixed, selective, clean | 2.24 s | 16.78 MB | — |
+| Fixed, window, paused | 2.25 s | 33.05 MB | 179 ms |
+| Fixed, selective, paused | 2.25 s | 19.39 MB | 177 ms |
+| Saturated, window, clean | 1.40–1.45 s | 31.52–32.49 MB | — |
+| Saturated, selective, clean | 0.747–0.751 s | 16.78 MB | — |
+| Saturated, window, paused | 1.51–1.54 s | 33.64–34.42 MB | 295–344 ms |
+| Saturated, selective, paused | 1.127–1.129 s | 25.14–25.17 MB | 559–563 ms |
+| Recovery, selective, paused | 0.987–0.991 s | 21.91–21.96 MB | 275–280 ms |
+
+At fixed load, selective repair saved bytes without changing the
+offer schedule. It sent one shared repair when two receivers lost
+the same packet, then one directed retry after one receiver lost
+that repair. It sent one directed repair for the lost tail and no
+data repairs when only feedback was suppressed.
+
+At saturated load, spending the saved capacity on live traffic
+nearly doubled clean completion throughput. The same policy let
+the live tip outrun a recovering receiver's credit; roughly 4,000
+received data packets were beyond its credit window. Temporarily
+reserving more repair service brought that count down to roughly
+990, halved the measured time to rejoin, and improved the final
+completion time. These results motivate the policy for Skiff.
+They do not measure durable throughput or establish a physical
+network ceiling.
+
+For Skiff, first add sequence-range metadata to the datagrams that
+actually reach the UDP socket, and feed those accepted ranges to a
+bounded per-peer repair scheduler. Keep receipt and available
+buffer space separate from durable Raft match. Add the selective
+reports and credit-based scheduling experiment to UDP unicast first,
+then coalesce shared holes in multicast. Compare equal offered
+rate, actual sender bytes, and time to durable rejoin; the loopback
+demo only establishes transport behavior.
 
 ## Test matrix
 

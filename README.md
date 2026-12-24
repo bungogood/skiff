@@ -52,4 +52,5 @@ current work.
   proposals are Internet-Drafts.
 
 See the [recovery design and transport-only model](docs/MULTICAST_RECOVERY.md#related-work-and-transport-model)
-for how these ideas apply to Skiff.
+for how these ideas apply to Skiff, and the
+[Rust UDP demo](docs/MULTICAST_RECOVERY.md#rust-udp-demo) for the runnable comparison.

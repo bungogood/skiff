@@ -1,0 +1,424 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use skiff_transport::{Datagram, DatagramTransport, Error, UdpTransport};
+
+use super::wire::{DATA_BYTES, Packet, Report, WINDOW, data_frames, decode, probe};
+use super::{PEERS, Policy, Profile, WAIT_LIMIT};
+
+pub const LIVE_PER_TICK: u32 = 8;
+pub const DATA_PER_TICK: usize = 24;
+const TICK: Duration = Duration::from_millis(1);
+const RETRY: Duration = Duration::from_millis(6);
+const STALE: Duration = Duration::from_millis(12);
+const MERGE_WAIT: Duration = Duration::from_millis(3);
+const RECOVERY_LIVE_PER_TICK: u32 = LIVE_PER_TICK / 2;
+
+#[derive(Clone, Copy)]
+struct Attempt {
+    index: u32,
+    retry_at: Instant,
+}
+
+struct Peer {
+    address: SocketAddr,
+    report: Report,
+    reported_at: Option<Instant>,
+    next_probe: Instant,
+    attempts: [Option<Attempt>; WINDOW as usize],
+}
+
+impl Peer {
+    fn new(address: SocketAddr, now: Instant) -> Self {
+        Self {
+            address,
+            report: Report {
+                limit: WINDOW,
+                ..Report::default()
+            },
+            reported_at: None,
+            next_probe: now,
+            attempts: [None; WINDOW as usize],
+        }
+    }
+
+    fn update(&mut self, report: Report, now: Instant, tip: u32) {
+        if self.reported_at.is_some() && report.serial <= self.report.serial {
+            return;
+        }
+        if report.prefix >= self.report.prefix
+            && report.prefix <= report.observed
+            && report.observed <= tip
+            && report.limit == report.prefix + WINDOW
+        {
+            self.report = report;
+            self.reported_at = Some(now);
+        }
+    }
+
+    fn fresh(&self, now: Instant) -> bool {
+        self.reported_at
+            .is_some_and(|received| now.duration_since(received) <= STALE)
+    }
+
+    fn may_retry(&self, index: u32, now: Instant) -> bool {
+        self.attempts[index as usize % WINDOW as usize]
+            .is_none_or(|attempt| attempt.index != index || now >= attempt.retry_at)
+    }
+
+    fn sent_repair(&mut self, index: u32, now: Instant) {
+        self.attempts[index as usize % WINDOW as usize] = Some(Attempt {
+            index,
+            retry_at: now + RETRY,
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Data {
+    index: u32,
+    recipients: u8,
+}
+
+impl Data {
+    fn directed(self) -> bool {
+        self.recipients.is_power_of_two()
+    }
+}
+
+fn repairs(
+    peers: &[Peer; PEERS],
+    tip: u32,
+    policy: Policy,
+    now: Instant,
+    budget: usize,
+    pending: &mut BTreeMap<u32, Instant>,
+) -> Vec<Data> {
+    let mut demand = BTreeMap::<u32, u8>::new();
+    for (id, peer) in peers.iter().enumerate().filter(|(_, peer)| peer.fresh(now)) {
+        let report = peer.report;
+        let through = match policy {
+            Policy::Selective => tip.min(report.observed),
+            Policy::Window => tip,
+        };
+        for index in report.prefix..through.min(report.limit) {
+            if (policy == Policy::Window || !report.contains(index)) && peer.may_retry(index, now) {
+                *demand.entry(index).or_insert(0) |= 1 << id;
+            }
+        }
+    }
+    pending.retain(|index, _| demand.contains_key(index));
+    demand
+        .into_iter()
+        .filter(|&(index, recipients)| {
+            // Allow a second report to arrive if another receiver might
+            // share this hole. An already outstanding attempt cannot join.
+            let could_merge = policy == Policy::Selective
+                && recipients.is_power_of_two()
+                && peers.iter().enumerate().any(|(id, peer)| {
+                    recipients & (1 << id) == 0
+                        && peer.fresh(now)
+                        && index < peer.report.limit
+                        && !peer.report.contains(index)
+                        && peer.may_retry(index, now)
+                });
+            !could_merge || now.duration_since(*pending.entry(index).or_insert(now)) >= MERGE_WAIT
+        })
+        .take(budget)
+        .map(|(index, recipients)| Data { index, recipients })
+        .collect()
+}
+
+fn receive_reports(
+    transport: &mut UdpTransport,
+    peers: &mut [Peer; PEERS],
+    received: &mut VecDeque<skiff_transport::ReceivedDatagram>,
+    tip: u32,
+) -> Result<(), Error> {
+    let now = Instant::now();
+    // Control receive work has its own turn budget, even during full drain.
+    match transport.try_receive_into(32, DATA_BYTES, received) {
+        Ok(()) | Err(Error::WouldBlock) => {}
+        Err(error) => return Err(error),
+    }
+    for frame in received.drain(..).filter(|frame| !frame.truncated) {
+        if let Some(Packet::Report(report)) = decode(frame.bytes.as_ref())
+            && let Some(peer) = peers.iter_mut().find(|peer| peer.address == frame.source)
+        {
+            peer.update(report, now, tip);
+        }
+    }
+    Ok(())
+}
+
+fn send_data(
+    transport: &mut UdpTransport,
+    peers: &[Peer; PEERS],
+    group: SocketAddr,
+    batch: &[Data],
+    repair: bool,
+) -> Result<usize, Error> {
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let payload = data_frames(batch.iter().map(|item| item.index), repair);
+    let frames: Vec<_> = (0..batch.len())
+        .map(|slot| {
+            payload
+                .slice(slot * DATA_BYTES..(slot + 1) * DATA_BYTES)
+                .into()
+        })
+        .collect();
+    let datagrams: Vec<_> = batch
+        .iter()
+        .zip(&frames)
+        .map(|(item, bytes)| Datagram {
+            destination: if item.directed() {
+                peers[item.recipients.trailing_zeros() as usize].address
+            } else {
+                group
+            },
+            bytes,
+        })
+        .collect();
+    match transport.try_send(&datagrams) {
+        Err(Error::WouldBlock) => Ok(0),
+        result => result,
+    }
+}
+
+#[derive(Default)]
+pub struct Run {
+    pub live: u32,
+    pub live_end: Duration,
+    pub end: Duration,
+    pub shared_repairs: usize,
+    pub directed_repairs: usize,
+    pub probes: usize,
+    pub sample: Vec<(Instant, u32, u32)>,
+}
+
+pub fn run(
+    mut transport: UdpTransport,
+    group: SocketAddr,
+    addresses: [SocketAddr; PEERS],
+    policy: Policy,
+    profile: Profile,
+    total: u32,
+) -> Result<Run, Error> {
+    let started = Instant::now();
+    let mut peers = addresses.map(|address| Peer::new(address, started));
+    let mut received = VecDeque::new();
+    let mut result = Run::default();
+    let mut pending = BTreeMap::new();
+    while started.elapsed() < WAIT_LIMIT {
+        receive_reports(&mut transport, &mut peers, &mut received, result.live)?;
+        let tick = Instant::now();
+        result
+            .sample
+            .push((tick, result.live, peers[0].report.prefix));
+        if peers.iter().all(|peer| peer.report.prefix == total) {
+            result.end = started.elapsed();
+            return Ok(result);
+        }
+
+        for peer in &mut peers {
+            let needs_tail = result.live == total && peer.report.observed < total;
+            let needs_status = peer.report.prefix < result.live && !peer.fresh(tick);
+            if (needs_status || needs_tail) && tick >= peer.next_probe {
+                let bytes = probe(result.live);
+                match transport.try_send(&[Datagram {
+                    destination: peer.address,
+                    bytes: &bytes,
+                }]) {
+                    Ok(n) => result.probes += n,
+                    Err(Error::WouldBlock) => {}
+                    Err(error) => return Err(error),
+                }
+                peer.next_probe = tick + RETRY;
+            }
+        }
+        let old_tip = result.live;
+        let credit = peers
+            .iter()
+            .map(|peer| peer.report.limit)
+            .max()
+            .unwrap_or(0);
+        let live_budget = match profile {
+            Profile::Fixed => LIVE_PER_TICK,
+            Profile::Recovery
+                if peers
+                    .iter()
+                    .any(|peer| peer.fresh(tick) && peer.report.limit <= old_tip) =>
+            {
+                // The receiver cannot use fresh multicast until its oldest
+                // hole moves. Give repair more service while its credit is shut.
+                RECOVERY_LIVE_PER_TICK
+            }
+            Profile::Saturated | Profile::Recovery => {
+                u32::try_from(DATA_PER_TICK).expect("bounded send budget")
+            }
+        };
+        let live_needed = credit.min(total).saturating_sub(old_tip).min(live_budget);
+        let protected_live = live_needed.min(LIVE_PER_TICK) as usize;
+        let batch = repairs(
+            &peers,
+            old_tip,
+            policy,
+            tick,
+            DATA_PER_TICK - protected_live,
+            &mut pending,
+        );
+        let spare = u32::try_from(DATA_PER_TICK - batch.len()).expect("bounded send budget");
+        let through = old_tip + live_needed.min(spare);
+        let live: Vec<_> = (old_tip..through)
+            .map(|index| Data {
+                index,
+                recipients: (1 << PEERS) - 1,
+            })
+            .collect();
+        let sent = send_data(&mut transport, &peers, group, &live, false)?;
+        result.live += u32::try_from(sent).expect("bounded live batch");
+        if old_tip < total && result.live == total {
+            result.live_end = started.elapsed();
+        }
+
+        let accepted = send_data(&mut transport, &peers, group, &batch, true)?;
+        let sent_at = Instant::now();
+        for item in batch.into_iter().take(accepted) {
+            if item.directed() {
+                result.directed_repairs += 1;
+            } else {
+                result.shared_repairs += 1;
+            }
+            for (id, peer) in peers.iter_mut().enumerate() {
+                if item.recipients & (1 << id) != 0 {
+                    peer.sent_repair(item.index, sent_at);
+                }
+            }
+        }
+        thread::sleep(TICK.saturating_sub(tick.elapsed()));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "only reached {:?} of {total}",
+            peers.map(|peer| peer.report.prefix)
+        ),
+    )
+    .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selective_repairs_union_holes_and_respect_handoff_deadlines() {
+        let now = Instant::now();
+        let mut pending = BTreeMap::new();
+        let mut peers = std::array::from_fn(|_| Peer::new(([127, 0, 0, 1], 1).into(), now));
+        let report = Report {
+            observed: 4,
+            limit: WINDOW,
+            retained: 0b1110,
+            ..Report::default()
+        };
+        peers[0].update(report, now, 4);
+        peers[1].update(report, now, 4);
+        let repair = repairs(
+            &peers,
+            4,
+            Policy::Selective,
+            now,
+            DATA_PER_TICK,
+            &mut pending,
+        );
+        assert_eq!(
+            repair
+                .iter()
+                .map(|data| (data.index, data.recipients))
+                .collect::<Vec<_>>(),
+            [(0, 3)]
+        );
+        // An earlier directed attempt to peer 0 is outstanding. Peer 1
+        // need not wait for it or consume its retry credit.
+        peers[0].sent_repair(0, now);
+        assert_eq!(
+            repairs(&peers, 4, Policy::Selective, now, 1, &mut pending)[0].recipients,
+            2
+        );
+        assert_eq!(
+            repairs(&peers, 4, Policy::Selective, now + RETRY, 1, &mut pending)[0].recipients,
+            3
+        );
+        assert!(
+            repairs(
+                &peers,
+                4,
+                Policy::Selective,
+                now + STALE + RETRY,
+                1,
+                &mut pending
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn briefly_holds_only_a_hole_another_receiver_might_share() {
+        let now = Instant::now();
+        let mut pending = BTreeMap::new();
+        let mut peers = std::array::from_fn(|_| Peer::new(([127, 0, 0, 1], 1).into(), now));
+        let report = Report {
+            observed: 2,
+            limit: WINDOW,
+            retained: 0b10,
+            ..Report::default()
+        };
+        peers[0].update(report, now, 2);
+        peers[1].update(
+            Report {
+                limit: WINDOW,
+                ..Report::default()
+            },
+            now,
+            2,
+        );
+        assert!(repairs(&peers, 2, Policy::Selective, now, 1, &mut pending).is_empty());
+        assert_eq!(
+            repairs(
+                &peers,
+                2,
+                Policy::Selective,
+                now + MERGE_WAIT,
+                1,
+                &mut pending
+            )[0]
+            .recipients,
+            1
+        );
+        peers[1].update(
+            Report {
+                serial: 1,
+                ..report
+            },
+            now + MERGE_WAIT,
+            2,
+        );
+        assert_eq!(
+            repairs(
+                &peers,
+                2,
+                Policy::Selective,
+                now + MERGE_WAIT,
+                1,
+                &mut pending
+            )[0]
+            .recipients,
+            3
+        );
+    }
+}

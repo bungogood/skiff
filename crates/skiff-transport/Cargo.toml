@@ -14,5 +14,8 @@ skiff-core = { path = "../skiff-core" }
 socket2.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+socket2 = { workspace = true, features = ["all"] }
+
 [lints]
 workspace = true
