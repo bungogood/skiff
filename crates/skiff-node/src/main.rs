@@ -76,6 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             transport_profile: profile,
             replicate_before_sync: config.performance.replicate_before_sync,
             append_compression: config.performance.append_compression == Compression::Lz4,
+            append_frame_bytes: config.performance.append_frame_bytes,
         },
         telemetry.clone(),
     )?;

@@ -415,6 +415,27 @@ fn incompressible_commands_fall_back_to_ordinary_mtu_frames() {
 }
 
 #[test]
+fn smaller_frame_limit_applies_to_plain_compressed_and_fallback_packets() {
+    const LIMIT: usize = 1422;
+    for (compress, random_bytes, count, packet_count) in
+        [(false, 32, 43, 1), (true, 0, 215, 1), (true, 32, 215, 5)]
+    {
+        let commands = compression_commands(random_bytes, count);
+        let mut batch = AppendBatch::with_frame_limit(commands[0].clone(), LIMIT).unwrap();
+        if compress {
+            batch = batch.with_compression();
+        }
+        for command in &commands[1..] {
+            assert!(batch.try_push(command));
+        }
+        let packets = batch.finish().collect::<Vec<_>>();
+        assert_eq!(packets.len(), packet_count);
+        assert!(packets.iter().all(|(frame, _)| frame.len() <= LIMIT));
+        assert_packets_round_trip(&packets, &commands);
+    }
+}
+
+#[test]
 fn compression_fallback_preserves_mixed_inherited_records_and_predecessors() {
     let term = 1 << 40;
     let mut random = 0x1859_aca1u32;

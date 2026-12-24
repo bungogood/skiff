@@ -21,6 +21,8 @@ pub const MAX_DATAGRAM_BYTES: usize = 1452;
 pub const APPEND_OVERHEAD_BYTES: usize = COMMON_BYTES + 4 * INDEX_BYTES;
 /// Maximum command size when one entry occupies a complete datagram.
 pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
+/// Minimum configurable frame limit, including the largest compressed batch header.
+pub const MIN_APPEND_FRAME_BYTES: usize = BATCH_OVERHEAD + INDEX_BYTES + LENGTH_BYTES;
 
 const MAGIC: &[u8; 4] = b"SKIF";
 const VERSION: u8 = 8;
@@ -197,6 +199,7 @@ pub struct AppendBatch {
     count: u16,
     variable_lengths: bool,
     compress: bool,
+    frame_limit: usize,
     bytes: Vec<u8>,
 }
 
@@ -221,6 +224,19 @@ impl AppendBatch {
     ///
     /// Returns an error if the message is not a valid single data append.
     pub fn new(first: Message) -> Result<Self, Error> {
+        Self::with_frame_limit(first, MAX_DATAGRAM_BYTES)
+    }
+
+    /// Starts a packet with a custom limit on the encoded frame size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the limit is outside the supported range or the
+    /// message is not a valid single data append that fits the limit.
+    pub fn with_frame_limit(first: Message, frame_limit: usize) -> Result<Self, Error> {
+        if !(MIN_APPEND_FRAME_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_limit) {
+            return Err(Error::InvalidLength);
+        }
         let Message::AppendEntries {
             prev_log_index,
             entry: Some(entry),
@@ -232,7 +248,7 @@ impl AppendBatch {
         if prev_log_index.checked_add(1) != Some(entry.index) {
             return Err(Error::InvalidEntries);
         }
-        if entry.command.len() > MAX_COMMAND_BYTES {
+        if entry.command.len() > frame_limit - APPEND_OVERHEAD_BYTES {
             return Err(Error::InvalidLength);
         }
         Ok(Self {
@@ -240,6 +256,7 @@ impl AppendBatch {
             count: 1,
             variable_lengths: false,
             compress: false,
+            frame_limit,
             bytes: Vec::new(),
             first,
         })
@@ -285,15 +302,15 @@ impl AppendBatch {
         let promote = variable && !self.variable_lengths;
         let previous_lengths = usize::from(promote) * usize::from(self.count) * LENGTH_BYTES;
         let record_prefix = usize::from(variable) * LENGTH_BYTES;
-        let mut limit = MAX_DATAGRAM_BYTES;
+        let mut limit = self.frame_limit;
         if self.compress {
-            limit = compressed::MAX_EXPANDED_BYTES;
+            limit *= compressed::EXPANSION;
             if !variable && !first.command.is_empty() {
                 // For incompressible fixed-size entries, end on an ordinary
                 // packet boundary so the fallback does not create a tiny tail.
                 let max_entries = usize::from(MAX_BATCH_ENTRIES);
                 let fit =
-                    ((MAX_DATAGRAM_BYTES - overhead) / first.command.len()).clamp(1, max_entries);
+                    ((self.frame_limit - overhead) / first.command.len()).clamp(1, max_entries);
                 let packets = compressed::EXPANSION.min(max_entries / fit);
                 if packets > 1 && usize::from(self.count) >= packets * fit {
                     return false;
@@ -305,7 +322,7 @@ impl AppendBatch {
             || *next_prev != self.last_index
             || *next_prev_term != first.term
             || entry.term != first.term
-            || entry.command.len() > MAX_COMMAND_BYTES
+            || entry.command.len() > self.frame_limit - APPEND_OVERHEAD_BYTES
             || self.count == MAX_BATCH_ENTRIES
             || self.last_index.checked_add(1) != Some(entry.index)
             || limit

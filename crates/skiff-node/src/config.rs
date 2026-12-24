@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use skiff_core::NodeId;
-use skiff_transport::protocol::MAX_COMMAND_BYTES;
+use skiff_transport::protocol::{
+    APPEND_OVERHEAD_BYTES, MAX_DATAGRAM_BYTES, MIN_APPEND_FRAME_BYTES,
+};
 
 use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, max_wal_record_bytes};
 
@@ -112,6 +114,7 @@ pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
     pub(crate) multicast_repair: MulticastRepair,
     pub(crate) append_compression: Compression,
+    pub(crate) append_frame_bytes: usize,
     pub(crate) wal_compression: Compression,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
@@ -149,6 +152,7 @@ impl Default for Performance {
             replicate_before_sync: false,
             multicast_repair: MulticastRepair::Periodic,
             append_compression: Compression::Off,
+            append_frame_bytes: MAX_DATAGRAM_BYTES,
             wal_compression: Compression::Off,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
@@ -307,14 +311,21 @@ impl NodeConfig {
                 )
             }
         };
+        let frame_bytes = self.performance.append_frame_bytes;
+        if !(MIN_APPEND_FRAME_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
+            return Err(format!(
+                "performance.append_frame_bytes must be between {MIN_APPEND_FRAME_BYTES} and {MAX_DATAGRAM_BYTES}"
+            ));
+        }
+        let max_command_bytes = frame_bytes - APPEND_OVERHEAD_BYTES;
         if let Some((index, proposal)) = self
             .proposals
             .iter()
             .enumerate()
-            .find(|(_, proposal)| proposal.len() > MAX_COMMAND_BYTES)
+            .find(|(_, proposal)| proposal.len() > max_command_bytes)
         {
             return Err(format!(
-                "proposal {} is {} bytes; maximum is {MAX_COMMAND_BYTES}",
+                "proposal {} is {} bytes; maximum is {max_command_bytes}",
                 index + 1,
                 proposal.len()
             ));

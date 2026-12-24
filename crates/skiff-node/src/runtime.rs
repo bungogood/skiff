@@ -7,7 +7,7 @@ use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer,
 };
-use skiff_transport::protocol::{self, AppendBatch, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
+use skiff_transport::protocol::{self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, TcpTransport,
 };
@@ -48,6 +48,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) transport_profile: TransportProfile,
     pub(crate) replicate_before_sync: bool,
     pub(crate) append_compression: bool,
+    pub(crate) append_frame_bytes: usize,
 }
 
 impl TransportProfile {
@@ -254,6 +255,7 @@ pub(crate) struct Runtime<
     submitted_log: Option<Event>,
     replicate_before_sync: bool,
     append_compression: bool,
+    append_frame_bytes: usize,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -349,6 +351,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             submitted_log: None,
             replicate_before_sync: config.replicate_before_sync,
             append_compression: config.append_compression,
+            append_frame_bytes: config.append_frame_bytes,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -405,12 +408,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if let Some((index, proposal)) = proposals
             .iter()
             .enumerate()
-            .find(|(_, proposal)| proposal.len() > MAX_COMMAND_BYTES)
+            .find(|(_, proposal)| proposal.len() > self.append_frame_bytes - APPEND_OVERHEAD_BYTES)
         {
             return Err(RuntimeError::new(format!(
-                "proposal {} is {} bytes; maximum is {MAX_COMMAND_BYTES} bytes",
+                "proposal {} is {} bytes; maximum is {} bytes",
                 index + 1,
-                proposal.len()
+                proposal.len(),
+                self.append_frame_bytes - APPEND_OVERHEAD_BYTES
             )));
         }
         let started = Instant::now();
@@ -923,7 +927,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take(), append_kind)?;
         *pending = Some((
             AppendRoute::Peers(std::mem::take(recipients)),
-            start_append_packet(message, self.append_compression)?,
+            start_append_packet(message, self.append_compression, self.append_frame_bytes)?,
         ));
         Ok(())
     }
@@ -1025,7 +1029,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take(), append_kind)?;
         *pending = Some((
             route,
-            start_append_packet(message, self.append_compression)?,
+            start_append_packet(message, self.append_compression, self.append_frame_bytes)?,
         ));
         Ok(())
     }
@@ -1392,8 +1396,12 @@ fn encode(message: &Message) -> Result<Frame, RuntimeError> {
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
-fn start_append_packet(message: Message, compress: bool) -> Result<AppendBatch, RuntimeError> {
-    let batch = AppendBatch::new(message)
+fn start_append_packet(
+    message: Message,
+    compress: bool,
+    frame_limit: usize,
+) -> Result<AppendBatch, RuntimeError> {
+    let batch = AppendBatch::with_frame_limit(message, frame_limit)
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))?;
     Ok(if compress {
         batch.with_compression()
@@ -1477,6 +1485,7 @@ mod tests {
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
                 append_compression: false,
+                append_frame_bytes: MAX_DATAGRAM_BYTES,
             },
             Telemetry::default(),
         )
@@ -1503,6 +1512,7 @@ mod tests {
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
                 append_compression: false,
+                append_frame_bytes: MAX_DATAGRAM_BYTES,
             },
             Telemetry::default(),
         )
@@ -1777,6 +1787,7 @@ mod tests {
                 transport_profile: profile,
                 replicate_before_sync: false,
                 append_compression: false,
+                append_frame_bytes: MAX_DATAGRAM_BYTES,
             },
             Telemetry::default(),
         )

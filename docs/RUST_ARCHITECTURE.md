@@ -501,6 +501,7 @@ earlier. Entry ceilings bound work even for empty records. Defaults:
 [performance]
 replicate_before_sync = false
 append_compression = "off"
+append_frame_bytes = 1452
 replication_window_bytes = 16384
 uncommitted_bytes = 262144
 wal_queue_bytes = 262144
@@ -512,6 +513,12 @@ wal_group_delay_us = 0
 wal_prepare_ahead = false
 wal_batch_submissions = false
 ```
+
+For IPv4 UDP on a 1450-byte IP MTU, set `append_frame_bytes = 1422` on
+every voter (20 bytes for IPv4 plus 8 bytes for UDP, with no IP options).
+The cap includes Skiff framing and applies to compressed and plain appends.
+Use a fresh cluster or verify that existing commands fit the reduced limit
+before lowering it; a 1422-byte frame fits a command of up to 1372 bytes.
 
 A bulk-throughput starting point for 32-byte commands can use:
 

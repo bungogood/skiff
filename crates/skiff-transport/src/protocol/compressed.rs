@@ -36,7 +36,7 @@ pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
     let (header, commands) = batch.bytes.split_at(header_len);
     let offsets = command_offsets(batch, commands, first.command.len());
     let count = usize::from(batch.count);
-    let plain_room = MAX_DATAGRAM_BYTES - CRC_BYTES - header_len;
+    let plain_room = batch.frame_limit - CRC_BYTES - header_len;
     let compress_room = plain_room - LENGTH_BYTES;
     let mut compression = if commands.len() >= MIN_SAVINGS + LENGTH_BYTES {
         Compression::Probe
@@ -103,7 +103,7 @@ pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
             }
             bytes.extend_from_slice(payload);
         }
-        debug_assert!(bytes.len() + CRC_BYTES <= MAX_DATAGRAM_BYTES);
+        debug_assert!(bytes.len() + CRC_BYTES <= batch.frame_limit);
         packets.push((finish_frame(bytes), size));
         start = end;
     }

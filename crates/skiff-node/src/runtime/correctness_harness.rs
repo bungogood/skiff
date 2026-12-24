@@ -317,6 +317,7 @@ fn runtime_config() -> RuntimeConfig {
         transport_profile: TransportProfile::UdpUnicast,
         replicate_before_sync: false,
         append_compression: false,
+        append_frame_bytes: protocol::MAX_DATAGRAM_BYTES,
     }
 }
 
