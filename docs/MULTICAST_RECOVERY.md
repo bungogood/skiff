@@ -1858,6 +1858,26 @@ recorded. This places the first observed gap after sender
 handoff and coincident with receive-queue overflow; the
 kernel counter alone does not map drops to entry indexes.
 
+The matched follower receive-buffer experiment kept the
+2 Gb/s pacer, 4 ms WAL wait, three real voters, and 750k/s
+256-byte offer. Only the followers' receive buffers changed;
+the leader, send buffers, and host-wide limit stayed fixed.
+
+| Follower socket limit | Follower kernel drops | Repair handoff (GB) | Durable goodput (MB/s) | Drain (s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 416 KiB | 1,051 | 8.345 | 80.36 | 83.35 |
+| 8 MiB | 0 | 0 | 161.91 | 11.15 |
+| 8 MiB | 0 | 0 | 188.39 | 1.15 |
+| 416 KiB | 1,457 | 7.140 | 86.72 | 72.84 |
+
+All runs applied 45M commands at every voter. The two
+enlarged-buffer runs had no gap reports. Removing socket
+overflow removed repair in these trials, but did not make
+the 4 ms WAL profile reliably keep up with the full offer.
+The experimental runner used `SO_RCVBUFFORCE` only on
+follower sockets in their isolated namespaces. Raw artifacts:
+`/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-gapbuf-*`.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
