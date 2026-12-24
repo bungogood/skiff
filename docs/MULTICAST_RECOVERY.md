@@ -1887,6 +1887,37 @@ group sizes. The live 640k/s runs already averaged roughly
 The earlier raw disk control used independent 4 MiB writes
 with no WAL encoding, Raft, or network batch coordination.
 
+The fixed live byte/timeout sweep then used three real
+voters at 750k commands/s for 60 s, with 256-byte commands,
+wire and WAL LZ4, and the 1.2 Gb/s multicast pacer. The
+collection wait was more important than the nominal cap:
+
+| WAL byte cap | Collection wait | Mean logical group (KiB, voter range) | Slowest applied at 60 s | Goodput incl. drain (MB/s) | Total CPU-s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 MiB | 4 ms | 1,057–1,226 | 92.07% | 175.67 | 102.0 |
+| 2 MiB | 0 ms | 25 | 99.59% | 191.52 | 114.7 |
+| 2 MiB | 1 ms | 317–322 | 99.75% | 191.34 | 96.9 |
+| 512 KiB | 1 ms | 317–321 | 99.64% | 191.42 | 96.5 |
+| 2 MiB | 1 ms, repeat | 320–323 | 99.75% | 191.28 | 96.9 |
+| 2 MiB | 4 ms, repeat | 1,094–1,236 | 95.22% | 182.18 | 101.0 |
+
+Both 1 ms / 2 MiB trials applied all 45M commands by about
+60.23 s. Greedy groups reached similar goodput at about
+18% more CPU. The 512 KiB cap hit a similar achieved group
+size to the 2 MiB cap at 1 ms, so the cap was not the
+dominant limit at this offer. This is why the isolated
+writer benefits from large groups under serial sync, while
+the integrated Raft pipeline can run faster with smaller
+groups: quorum progress and admission depend on how soon
+a group becomes durable, not just sustained file write
+throughput. The sweep isolates the fixed tuning change; it
+does not establish the best delay at other offers or on
+other storage.
+
+Grafana: [1 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120302-local-group-short-750000ps-60s-drain%2Fskiff-node&from=1798120302000&to=1798120365000),
+[1 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120468-local-group-short-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120468000&to=1798120531000),
+and [4 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120552-local-group-baseline-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120552000&to=1798120618000).
+
 The transport-only loopback example delivered 300,000
 1 KiB packets to all four receivers. Selective multicast
 took 13.13 s and handed off 307 MB of data; TCP took
