@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use skiff_core::{
@@ -170,6 +170,63 @@ struct AppendRange {
     through: LogIndex,
 }
 
+#[derive(Default)]
+struct GapTrace {
+    reports: u8,
+    live: Option<AppendRange>,
+    last_live_skip: Option<(LogIndex, LogIndex)>,
+}
+
+impl GapTrace {
+    fn handed_off(&mut self, range: AppendRange) {
+        if let Some(previous) = self.live
+            && previous.term == range.term
+            && range.first > previous.through.saturating_add(1)
+        {
+            self.last_live_skip = Some((previous.through + 1, range.first - 1));
+        }
+        self.live = Some(range);
+    }
+
+    fn report(&mut self, direction: &str, peer: NodeId, message: &Message) {
+        if self.reports == 8 {
+            return;
+        }
+        let Message::AppendGap {
+            term,
+            first,
+            through,
+        } = message
+        else {
+            return;
+        };
+        self.reports += 1;
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let live_through = self
+            .live
+            .filter(|range| range.term == *term)
+            .map(|range| range.through);
+        let udp = std::fs::read_to_string("/proc/net/snmp").unwrap_or_default();
+        let mut fields = udp.lines().filter_map(|line| line.strip_prefix("Udp: "));
+        let rcvbuf_errors = fields
+            .next()
+            .zip(fields.next())
+            .and_then(|(header, values)| {
+                header
+                    .split_whitespace()
+                    .zip(values.split_whitespace())
+                    .find_map(|(name, value)| (name == "RcvbufErrors").then_some(value))
+            });
+        eprintln!(
+            "gap_trace unix_ns={time} direction={direction} peer={peer} term={term} first={first} through={through} live_through={live_through:?} last_live_skip={:?} udp_rcvbuf_errors={rcvbuf_errors:?}",
+            self.last_live_skip,
+        );
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OutboundKind {
     Append,
@@ -270,6 +327,7 @@ pub(crate) struct Runtime<
     election_deadline: Instant,
     heartbeat_deadline: Instant,
     telemetry: Telemetry,
+    gap_trace: Option<GapTrace>,
 }
 
 impl<T: DatagramTransport, S: Persistence> Runtime<T, S> {
@@ -366,6 +424,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             election_deadline: now,
             heartbeat_deadline: now + heartbeat_interval,
             telemetry,
+            gap_trace: std::env::var_os("SKIFF_TRACE_FIRST_GAPS").map(|_| GapTrace::default()),
         };
         runtime.reset_election_timer(now);
         runtime.observe_metrics();
@@ -662,6 +721,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             Err(message) => {
                 let kind = if let Message::AppendGap { .. } = message {
+                    if let Some(trace) = &mut self.gap_trace {
+                        trace.report("received", from, &message);
+                    }
                     OutboundKind::GapRepair
                 } else {
                     OutboundKind::Append
@@ -774,6 +836,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     Write::ReplaceSuffix(revision, entry)
                 }
                 Effect::Send { recipient, message } => {
+                    if let Some(trace) = &mut self.gap_trace {
+                        trace.report("reported", recipient, &message);
+                    }
                     if let Some(reply) = receive_reply.as_deref_mut()
                         && self.defer_append_reply(reply, recipient, &message)?
                     {
@@ -1211,6 +1276,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         for outbound in self.outbound.drain(start..start + sent) {
             if let Some(range) = outbound.append_range {
                 if outbound.kind == OutboundKind::MulticastLive {
+                    if let Some(trace) = &mut self.gap_trace {
+                        trace.handed_off(range);
+                    }
                     self.node.live_send_resolved(range.term, range.through);
                 } else if self.tcp_repair.is_none() || !outbound.directed_repair() {
                     let peer = self.sources.get(&outbound.destination).copied();

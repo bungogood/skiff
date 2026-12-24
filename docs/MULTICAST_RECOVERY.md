@@ -1814,6 +1814,20 @@ backlogged sends defer retry/heartbeat work. The sequence
 isolates the configured rate, not which of those mechanisms
 caused the first hole.
 
+For first-gap diagnostics, set `SKIFF_TRACE_FIRST_GAPS=1`
+on the voters. Each process logs at most eight `AppendGap`
+events, with the range, peer, direction, and wall-clock
+timestamp. The leader includes its latest live socket
+handoff and any discontinuity it has seen in that stream.
+On Linux, each report also includes the network namespace's
+cumulative UDP `RcvbufErrors` at observation time. This is
+most useful with one voter per network namespace; the
+counter cannot identify which specific datagram was dropped.
+Verify actual socket limits with `ss -u -a -n -m`: Linux
+can silently clamp a requested UDP buffer. In the earlier
+Chicago pacing run, a 4 MiB request yielded a 425,984-byte
+receive limit including kernel accounting.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
