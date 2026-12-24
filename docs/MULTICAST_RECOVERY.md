@@ -900,6 +900,22 @@ recovery from the changing NVMe state.
 [Selective-directed control](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078342-pause-directed-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078342584&to=1798078510350)
 and [first recovery hold](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078512-pause-hold-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078512824&to=1798078641433).
 
+Removing disk I/O while preserving writer batches isolated the
+first hold's tradeoff. The 150 ms pause caused about 5,800
+receive-buffer drops on voter 3 in both runs. Selective-directed
+repair finished in **113.02 s**; healthy voters finished around
+68.4 s but voter 3 peaked at a 62.27M-entry durable gap. The
+threshold-release hold finished in **100.08 s** and kept the
+peak gap near 235k, but all voters slowed together after the
+pause: the leader averaged just 845k commits/s for the rest of
+the offer. Its 5.55 GB of handoff was an improvement over the
+control's 6.61 GB, but still far beyond the 3.17 GB of live data.
+Neither run met the rate. The test isolates a repair-policy
+problem independently of NVMe latency.
+
+[Threshold hold with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078670-pause-fake-hold-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078670651&to=1798078773732)
+and [selective-directed fake-storage control](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078773-pause-fake-directed-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078772946&to=1798078888966).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
