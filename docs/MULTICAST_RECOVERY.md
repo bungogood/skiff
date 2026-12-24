@@ -1943,6 +1943,19 @@ checks elapsed time when it runs out of ready work, so its
 achieved average can exceed that count. The limit is a wait
 budget, not a fixed group size or a disk requirement.
 
+The automatic search with the 1 ms profile confirmed
+750k/s in two trials (190.24 and 191.46 MB/s through the
+last voter). The 800k/s and 850k/s rates each met the
+one-minute criterion once and missed it once. The best
+clean 850k/s trial delivered 216.73 MB/s and finished in
+60.24 s. At 900k/s the cluster delivered 219.32 MB/s
+including 3.03 s of drain, but applied only 94.95% by
+60 s and kept up with only 88.87% of the final 20 s
+offer. These are variable service points above the
+confirmed rate, not a second repeatable capacity point.
+Raw results:
+`skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/capacity-1798121120273199298.jsonl`.
+
 To diagnose why a group underfills, use
 `skiff.wal.collection.duration` by close reason and
 `skiff.wal.input_wait.duration` for the wait before the
