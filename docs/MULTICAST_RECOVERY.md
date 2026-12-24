@@ -612,6 +612,14 @@ This pair does not establish the loopback saturation rate or a
 between-host network result.
 [Venera batched fake run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075559-tcp-fake-batched-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798075559604&to=1798075622814).
 
+For multicast on Venera, each voter uses a separate Linux network
+namespace. The five namespace interfaces connect through veth pairs
+to a private software bridge with no route to the host Ethernet
+interface. Unlike loopback-bound TCP, that lets us use Skiff's normal
+multicast socket settings, including disabling sender-side multicast
+loopback. Only metrics pass out of the lab, through a Unix socket to
+the existing SSH telemetry tunnel.
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
