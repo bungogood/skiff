@@ -65,37 +65,82 @@ pub(crate) fn pack(
     commands: impl IntoIterator<Item = Bytes>,
     max_payload: usize,
 ) -> io::Result<Vec<Bytes>> {
-    let room = max_payload.saturating_sub(HEADER_BYTES);
     let mut commands = commands.into_iter().peekable();
     if commands.peek().is_none() {
         return Ok(Vec::new());
     }
     let mut blocks = Vec::new();
-    let mut plain = BytesMut::with_capacity(MAX_EXPANDED_BYTES);
-    let mut offsets = Vec::new();
-    let mut scratch = vec![0; get_maximum_output_size(MAX_EXPANDED_BYTES)];
-    let mut table = CompressTable::small();
-    let mut estimated = room.saturating_mul(2);
-    while commands.peek().is_some() {
-        plain.clear();
-        offsets.clear();
-        offsets.push(0);
-        while let Some(command) = commands.peek() {
-            let len = command.len();
-            if room < LENGTH_BYTES || len > max_command_bytes(max_payload) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "command exceeds payload limit",
-                ));
-            }
-            if plain.len() + LENGTH_BYTES + len > MAX_EXPANDED_BYTES {
-                break;
-            }
-            plain.put_u16(u16::try_from(len).expect("command fits the block"));
-            plain.extend_from_slice(&commands.next().expect("peeked command"));
-            offsets.push(plain.len());
-        }
+    BlockPacker::new(max_payload).pack_into(commands, &mut blocks)?;
+    Ok(blocks)
+}
 
+pub(crate) struct BlockPacker {
+    room: usize,
+    max_command: usize,
+    plain: BytesMut,
+    offsets: Vec<usize>,
+    scratch: Vec<u8>,
+    table: CompressTable,
+    estimated: usize,
+}
+
+impl BlockPacker {
+    pub(crate) fn new(max_payload: usize) -> Self {
+        let room = max_payload.saturating_sub(HEADER_BYTES);
+        Self {
+            room,
+            max_command: max_command_bytes(max_payload),
+            plain: BytesMut::with_capacity(MAX_EXPANDED_BYTES),
+            offsets: Vec::new(),
+            scratch: vec![0; get_maximum_output_size(MAX_EXPANDED_BYTES)],
+            table: CompressTable::small(),
+            estimated: room.saturating_mul(2),
+        }
+    }
+
+    pub(crate) fn pack_into(
+        &mut self,
+        commands: impl IntoIterator<Item = Bytes>,
+        blocks: &mut impl Extend<Bytes>,
+    ) -> io::Result<()> {
+        let mut commands = commands.into_iter().peekable();
+        while commands.peek().is_some() {
+            self.plain.clear();
+            self.offsets.clear();
+            self.offsets.push(0);
+            while let Some(command) = commands.peek() {
+                let len = command.len();
+                if self.room < LENGTH_BYTES || len > self.max_command {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "command exceeds payload limit",
+                    ));
+                }
+                if self.plain.len() + LENGTH_BYTES + len > MAX_EXPANDED_BYTES {
+                    break;
+                }
+                self.plain
+                    .put_u16(u16::try_from(len).expect("command fits the block"));
+                self.plain
+                    .extend_from_slice(&commands.next().expect("peeked command"));
+                self.offsets.push(self.plain.len());
+            }
+            self.finish_blocks(blocks);
+        }
+        Ok(())
+    }
+
+    fn finish_blocks(&mut self, blocks: &mut impl Extend<Bytes>) {
+        let Self {
+            room,
+            plain,
+            offsets,
+            scratch,
+            table,
+            estimated,
+            ..
+        } = self;
+        let room = *room;
         let mut start = 0;
         while start + 1 < offsets.len() {
             let offset = offsets[start];
@@ -105,17 +150,17 @@ pub(crate) fn pack(
             let raw_end = fit(room);
             // Start with a bounded ratio probe, refine it for subsequent blocks,
             // and never repeatedly compress an incompressible tail.
-            let mut end = fit(estimated.max(room)).max(raw_end);
+            let mut end = fit((*estimated).max(room)).max(raw_end);
             let mut measure = |end| {
                 let input = &plain[offset..offsets[end]];
-                let encoded = compress_into_with_table(input, &mut scratch, &mut table)
+                let encoded = compress_into_with_table(input, scratch, table)
                     .expect("scratch fits the largest block");
                 (input.len(), encoded)
             };
             let (mut expanded, mut encoded) = measure(end);
-            estimated = expanded * room / encoded;
+            *estimated = expanded * room / encoded;
             if encoded > room && end > raw_end {
-                end = fit(estimated).min(end - 1).max(raw_end);
+                end = fit(*estimated).min(end - 1).max(raw_end);
                 (expanded, encoded) = measure(end);
             }
             let (codec, end, body) = if encoded <= room && encoded < expanded {
@@ -129,11 +174,10 @@ pub(crate) fn pack(
             block.put_u16(u16::try_from(end - start).expect("bounded command count"));
             block.put_u16(u16::try_from(offsets[end] - offsets[start]).expect("bounded block"));
             block.extend_from_slice(body);
-            blocks.push(block.freeze());
+            blocks.extend(std::iter::once(block.freeze()));
             start = end;
         }
     }
-    Ok(blocks)
 }
 
 #[derive(Default)]
