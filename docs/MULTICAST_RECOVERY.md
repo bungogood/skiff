@@ -958,6 +958,19 @@ cannot declare socket receipt or make an entry durable. The
 explicit discard case ensures a dropped final live frame
 can still be requested when no later live packet is sent.
 
+In the matched fake-storage pause runs, both versions delivered
+about 1.57M/s to the slowest voter before the pause, and voter 3
+recorded 5,821 versus 5,829 drops during it. After the pause,
+the planned-watermark version stayed near 1.36M/s while
+handing off about 562 Mb/s; the resolved-send version mostly
+held 1.6M/s at about 425 Mb/s. All five applied by **60.21 s**
+instead of **68.21 s**. Total handoff fell from 4.52 GB to
+3.19 GB, with essentially the same live volume. The new
+watermark improved recovery without preventing the initial
+drop burst. This isolates waste from the premature probe in
+this pair; it does not identify the trigger in every slow run.
+[Resolved-send watermark with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798079246-pause-fake-sent-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798079246032&to=1798079309242).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
