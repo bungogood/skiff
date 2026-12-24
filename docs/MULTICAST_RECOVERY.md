@@ -1229,6 +1229,49 @@ Run indexes under `/var/tmp/skiff-venera-QKMdDu/`:
 `campaign-1798085370.jsonl` (durable low-rate trials).
 Grafana: [500k/s, zero drops](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798085440-paper-durable-floor-30m-udp-r1-500000ps-60s-drain%2Fskiff-node&from=1798085440000&to=1798085518000).
 
+#### A working lower rate and a storage-only reproduction
+
+At **250k/s for 60 s**, all three modes applied the full 15M
+on all five real voters by 60.24 s. TCP and selective UDP
+temporarily accumulated 1.27M and 0.95M unapplied offered
+entries, respectively, then cleared that backlog during the
+offer. The hybrid's sampled backlog peaked at 25k in this
+particular run. Leader handoff was 3.09 GB for TCP and
+0.50 GB for each multicast mode. Neither multicast run
+recorded UDP socket drops. This is a demonstrated working
+point, not a repeated capacity estimate or a durable
+head-to-head ranking.
+
+The storage-only control used five paced processes on the
+same ext4/NVMe volume, with no Skiff or network traffic.
+Each process appended 256 KiB to its own growing file at
+32 MB/s and overwrote one of two 4 KiB header slots before
+each `fdatasync`. The five streams offered 9.60 GB of body
+writes in 60 s, about the nominal WAL payload at 500k
+entries/s across five voters. This omits Raft, WAL record
+encoding, segment rotation, and history reads.
+
+| Storage-only repeat | Last completed flush (s) | Body MB/s, 40–50 s / 50–60 s | p99 `fdatasync` (ms) | Max `fdatasync` (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 60.01 | 159.9 / 160.0 | 7.7 | 13.4 |
+| 2 | 69.08 | 53.9 / 74.8 | 48.4 | 99.1 |
+
+The second disk-only run serviced just 7.69 of 9.60 GB by
+the end of the offer. It reproduced the late throughput
+collapse without a transport, although it did not match
+the worst Skiff trial's magnitude. The shared filesystem and
+device path can therefore produce a nonlinear drain on its
+own. The data does not distinguish writeback, filesystem
+journaling, device cache behavior, or background device work.
+For a transport comparison, report the real-WAL result
+alongside an isolated recovery control and characterize the
+storage service regime before claiming a transport limit.
+
+Venera artifacts under `/var/tmp/skiff-venera-QKMdDu/`:
+`campaign-1798085908.jsonl`, `device-control-1798086159.json`,
+`device-control-1798086230.json`, and `skiff-wal-device-control.py`.
+Grafana: [250k/s selective UDP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798085908-paper-low-durable-15m-udp-r1-250000ps-60s-drain%2Fskiff-node&from=1798085908000&to=1798085971000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
