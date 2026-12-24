@@ -1356,6 +1356,39 @@ Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798103923.jsonl`.
 Grafana: [2.0M/s UDP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798104074-paper-three-voter-120m-udp-r2-2000000ps-60s-drain%2Fskiff-node&from=1798104074000&to=1798104138000),
 [2.0M/s TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103989-paper-three-voter-120m-tcp-r2-2000000ps-60s-drain%2Fskiff-node&from=1798103989000&to=1798104074000).
 
+#### 128-byte commands and WAL block compression
+
+For three voters, an uncompressed WAL stores 64 bytes per
+32-byte command and 160 bytes per 128-byte command. At 2M/s
+with 32-byte commands, the offer is 64 MB/s of user data
+and 384 MB/s of aggregate WAL records. With 128-byte
+commands, compare 500k/s for the same 64 MB/s of user data
+and 800k/s for the same 384 MB/s of WAL records. User
+goodput counts each command once and includes the drain.
+
+The storage-only `wal_block_probe` takes a bounded corpus
+from the current WAL encoder (including record headers,
+checksums, and padding). Three independent writers cycle
+through it, group up to about 1 MiB of original records per
+`fdatasync`, and compare plain writes with LZ4 over 256-record
+blocks. The probe reports bytes submitted to writes
+including checkpoint rewrites, process CPU, `fdatasync`
+latency, and warm sequential replay that verifies the bytes.
+It uses growing test files; it does not implement the
+production segmented format or exercise Raft recovery.
+
+On Venera, from a directory on the NVMe under test:
+
+```sh
+cargo run --release -p skiff-storage --example wal_block_probe -- . off 128 128 60
+cargo run --release -p skiff-storage --example wal_block_probe -- . lz4 128 128 60
+```
+
+The last three arguments are command bytes, offered original
+MB/s **per writer**, and offer duration in seconds. The
+sample commands are counter-derived and compressible; repeat
+with representative payloads before choosing a default.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a

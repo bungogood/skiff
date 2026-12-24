@@ -13,6 +13,7 @@ skiff-core = { path = "../skiff-core" }
 thiserror.workspace = true
 
 [dev-dependencies]
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 tempfile = "3"
 
 [lints]
