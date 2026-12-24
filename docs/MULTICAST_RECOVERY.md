@@ -1914,6 +1914,18 @@ throughput. The sweep isolates the fixed tuning change; it
 does not establish the best delay at other offers or on
 other storage.
 
+The group metric uses pre-compression record charges. In the
+first 1 ms run, each voter committed about 5.30 GB of WAL
+body across 39,282–39,885 syncs. That is about 1,128–1,146
+commands or 130–132 KiB of physical WAL body per sync, excluding
+the checkpoint and filesystem overhead. The raw 4 MiB disk
+control had a much larger request size and no quorum feedback.
+A 1 ms delay at 750k/s would accumulate about 750 new commands
+in an empty queue; the writer first drains queued appends and
+checks elapsed time when it runs out of ready work, so its
+achieved average can exceed that count. The limit is a wait
+budget, not a fixed group size or a disk requirement.
+
 Grafana: [1 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120302-local-group-short-750000ps-60s-drain%2Fskiff-node&from=1798120302000&to=1798120365000),
 [1 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120468-local-group-short-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120468000&to=1798120531000),
 and [4 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120552-local-group-baseline-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120552000&to=1798120618000).
