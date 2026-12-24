@@ -1749,6 +1749,32 @@ slowdown. Mean WAL sync remained 0.24–0.25 ms. Wire and WAL
 encoding accounted for about 40–44% of sampled cycles across
 the leader and one follower in these profiles.
 
+At a 750k/s offer and a 2 Gb/s pacer, alternating wire LZ4
+on and off with WAL LZ4 fixed produced a different regime.
+All four trials fully applied 45M commands:
+
+| Wire LZ4 | Finish (s) | Goodput incl. drain (MB/s) | Live handoff (GB) | Gap and directed repair handoff (GB) |
+| --- | ---: | ---: | ---: | ---: |
+| On | 145.13 | 79.38 | 4.95 | 8.74 |
+| Off | 180.90 | 63.68 | 11.92 | 20.03 |
+| Off | 192.74 | 59.77 | 11.92 | 22.99 |
+| On | 137.31 | 83.90 | 4.95 | 7.58 |
+
+Removing wire LZ4 lowered CPU use during the sampled
+window but increased live and repair bytes, and neither
+uncompressed run beat the compressed runs. The third trial
+overlapped the first standalone CPU probe for about 30 s,
+so the second trial is the clean uncompressed comparison.
+The earlier compressed 750k/s run with a 1.2 Gb/s pacer
+handed off the same 4.95 GB live, plus only 0.20 GB directed
+repair, and delivered 156.19 MB/s. Different runs do not
+isolate pacer causality, but the 2 Gb/s runs establish that
+amplified repair, rather than a higher mean sync time, can
+coincide with an on-box throughput collapse. Their mean
+sync time was 0.12–0.17 ms. Receive-buffer drop counters
+were small compared with the number of repair packets and
+cannot explain the amplification on their own.
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
