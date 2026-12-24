@@ -2250,6 +2250,28 @@ from runtime wakeup or burst scheduling.
 
 Capacity archive: `capacity-1798153053168351039.jsonl`.
 
+At the same 1.8M/s offer, the matched 2.4 → 3.0 → 3.0
+→ 2.4 Gb/s pace comparison delivered 445.77, 460.77,
+460.77 and 446.41 MB/s. Both 3.0 Gb/s runs drained
+within 5 ms. In the first pair, mean oldest-frame age
+fell from 10.86 to 0.05 ms and the median outbound
+queue fell from 2.26 MB to zero. Neither rate dropped
+UDP packets.
+
+The 3.0 Gb/s capacity search confirmed 2.3M commands/s:
+587.50–587.62 MB/s, each applying 138M commands at all
+three voters with about 0.12–0.13 s of drain. At 2.4M/s
+(614.4 MB/s offered), goodput reached 596.78 MB/s
+including drain, with only 96.12% of the final third
+applied. No UDP drops, leader admission deferrals, or
+standing sender queue were observed in that final third.
+Mean WAL sync reached about 0.51–0.52 ms, while the
+oldest packet waited about 0.05 ms for handoff. The
+next boundary to profile is how quickly the leader
+generates, packs, and submits new entries.
+
+Capacity archive: `capacity-1798153710014730599.jsonl`.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
