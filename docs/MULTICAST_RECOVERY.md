@@ -2084,6 +2084,25 @@ the tracked workers at either rate. Compression is a
 large CPU cost, but frame preparation did not explain
 the change in sender delay.
 
+At the higher 1.2M/s offer (307.2 MB/s), the first
+1.6, 1.8 and 2.0 Gb/s runs completed at 302.54, 306.44
+and 306.42 MB/s respectively, with zero reported socket
+drops and all voters applying 72M commands. The 1.8 and
+2.0 Gb/s runs kept up in the final 20 s and drained in
+about 0.15 s. A Grafana query timed out during the second
+2.0 Gb/s trial, so this is a partial comparison; the
+remaining controls need to be repeated.
+
+The next codec comparison preserves wire and WAL LZ4
+and their formats. It reuses the wire packetizer's
+output, command offsets, and LZ4 table across batches.
+The WAL writer keeps separate reusable LZ4 tables for
+small and large blocks, preserving the encoder's
+original table selection. This removes repeated setup
+and scratch allocations; the wire and WAL still encode
+their own blocks. Compare CPU and sustainable apply at
+equal offered load before attributing a throughput gain.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
