@@ -1698,9 +1698,10 @@ through `vfio-pci` with the OS default DDP package
 1.3.43.0. The physical link stayed down with both default
 settings and forced 25 Gb/s with RS-FEC requested. No
 traffic was forwarded. Linux `ice`, the private address,
-and MTU 1450 were restored, but carrier did not recover
-before reboot. The server then refused SSH, blocking
-further checks. Raw test logs are `dpdk-smoke-1798113990.log`
+and MTU 1450 were restored, but carrier did not recover.
+SSH returned after reboot. The private interface was
+administratively up under `ice`, but still had no carrier.
+Raw test logs are `dpdk-smoke-1798113990.log`
 and `dpdk-fixed-1798114053.log` alongside the scale data.
 
 #### Estimating the sustainable offer
