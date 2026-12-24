@@ -63,11 +63,17 @@ but cannot predict the combined pipeline's rate.
    fanout work without allowing either receiver to build backlog;
    it does not model concurrent receivers or their repair
    behavior. Keep the isolated transport test as a control.
-3. Replace mock storage with the real WAL at the same offered load.
-   Compare the leader's generated, admitted, locally durable and
-   committed progress, both voters' apply progress, and where queue
-   age changes. Repeat the storage-only control with the same bytes
-   and group size when attributing an observed slowdown to sync.
+3. Pass an existing directory as the optional second argument to
+   `pipeline_probe` to add the one-receiver real LZ4 WAL row. It uses
+   the same prebuilt frames and 256-entry groups, measures five
+   short serial trials, excludes WAL creation, and reopens each WAL
+   to check the durable frontier. This adds real appends and syncs
+   to the one-thread probe; it does not model the live writer
+   thread's overlap or adaptive group size. Next measure that same
+   substitution in the concurrent pipeline at a matched offered
+   load, checking generated, admitted, durable, committed and
+   applied progress. Repeat the storage-only control with the
+   same bytes and group size when attributing slowdown to sync.
 4. Compare the resulting full cluster with normal repair and with
    loss or a paused receiver, holding the sender budget fixed.
    Track live and repair bytes separately. A saturated transport

@@ -1816,6 +1816,15 @@ encoding; the in-process encode/decode rows do not use a
 socket. They are separate branches of the component
 ladder, not interchangeable ceilings.
 
+With prebuilt frames and mock storage on Chicago, the
+one-thread UDP fanout probe reached 1,460 MB/s of LZ4
+user data with one unicast follower and 797 MB/s with two
+multicast followers. Plain frames reached 1,049 and
+636 MB/s. The sender transmitted each multicast frame
+once and both receivers had to apply the complete stream.
+This measures the added receive and follower work without
+concurrent scheduling, accumulated backlog, or gap repair.
+
 The transport-only loopback example delivered 300,000
 1 KiB packets to all four receivers. Selective multicast
 took 13.13 s and handed off 307 MB of data; TCP took

@@ -3,10 +3,12 @@
 use std::collections::VecDeque;
 use std::hint::black_box;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use skiff_core::{Effect, Entry, Event, HardState, Message, Node, NodeId};
+use skiff_storage::{Config, FileStorage, Storage, WalCompression};
 use skiff_transport::protocol::{AppendBatch, MAX_DATAGRAM_BYTES, decode_packet};
 use skiff_transport::{Datagram, DatagramTransport, Error, Frame, UdpTransport};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -113,16 +115,20 @@ fn start_follower(id: NodeId) -> Node {
     node
 }
 
-fn accept(node: &mut Node, message: Message) {
+fn accept(node: &mut Node, message: Message, sync: impl FnOnce(Entry) -> Option<u64>) {
     let (revision, entry) = node
         .accept_next_append(1, message)
         .expect("in-order append");
-    let through = entry.index;
-    black_box(entry);
-    if through % GROUP == 0 {
+    if let Some(through) = sync(entry) {
         let effects = node.step(Event::LogDurable { revision, through });
         complete_apply(node, effects);
     }
+}
+
+fn mock_sync(entry: Entry) -> Option<u64> {
+    let through = entry.index;
+    black_box(entry);
+    (through % GROUP == 0).then_some(through)
 }
 
 fn finish_follower(mut node: Node) {
@@ -143,7 +149,7 @@ fn finish_follower(mut node: Node) {
 fn follower(messages: impl IntoIterator<Item = Message>) {
     let mut node = start_follower(2);
     for message in messages {
-        accept(&mut node, message);
+        accept(&mut node, message, mock_sync);
     }
     finish_follower(node);
 }
@@ -231,7 +237,7 @@ impl SocketTrial {
         }
     }
 
-    fn run(&mut self, datagrams: &[Datagram<'_>]) {
+    fn run(&mut self, datagrams: &[Datagram<'_>], mut sync: impl FnMut(Entry) -> Option<u64>) {
         const BATCH: usize = 16;
         let mut nodes = (2..)
             .take(self.receivers.len())
@@ -253,7 +259,7 @@ impl SocketTrial {
                             for packet in inbound.drain(..) {
                                 assert!(!packet.truncated);
                                 for message in frame_messages(packet.bytes) {
-                                    accept(node, message);
+                                    accept(node, message, &mut sync);
                                 }
                             }
                         }
@@ -268,6 +274,55 @@ impl SocketTrial {
         }
         nodes.into_iter().for_each(finish_follower);
     }
+}
+
+fn measure_wal(directory: &Path, sockets: &mut SocketTrial, datagrams: &[Datagram<'_>]) {
+    let mut samples = Vec::new();
+    let mut batch = Vec::with_capacity(usize::try_from(GROUP).expect("bounded batch"));
+    for _ in 0..5 {
+        let directory = tempfile::tempdir_in(directory).expect("create WAL directory");
+        let mut storage = FileStorage::open_with_compression(
+            directory.path(),
+            Config::default(),
+            WalCompression::Lz4,
+        )
+        .expect("create WAL");
+        storage
+            .persist_hard_state(HardState {
+                current_term: 1,
+                voted_for: None,
+            })
+            .expect("persist benchmark leader term");
+        let start = Instant::now();
+        sockets.run(datagrams, |entry| {
+            let through = entry.index;
+            batch.push(entry);
+            if through % GROUP != 0 {
+                return None;
+            }
+            storage.append_log(&batch).expect("append WAL group");
+            let durable = storage.sync_log().expect("sync WAL group");
+            assert_eq!(durable, through);
+            batch.clear();
+            Some(durable)
+        });
+        samples.push(start.elapsed());
+        drop(storage);
+        let reopened = FileStorage::open(directory.path(), Config::default()).expect("reopen WAL");
+        let follower = reopened.recover_node(2, [1, 3]).expect("recover WAL");
+        assert_eq!(follower.durable_index(), ENTRIES);
+    }
+    samples.sort_unstable();
+    let seconds = samples[samples.len() / 2].as_secs_f64();
+    let bytes = u32::try_from(ENTRIES).expect("bounded corpus")
+        * u32::try_from(COMMAND_BYTES).expect("bounded command");
+    println!(
+        "LZ4 UDP unicast + one follower (prebuilt frames, real LZ4 WAL): {:.1} user MB/s \
+         (median of {} short trials, {:.3} s for the median trial)",
+        f64::from(bytes) / seconds / 1e6,
+        samples.len(),
+        seconds,
+    );
 }
 
 fn measure(label: &str, minimum: Duration, mut run: impl FnMut()) {
@@ -288,9 +343,19 @@ fn measure(label: &str, minimum: Duration, mut run: impl FnMut()) {
 }
 
 fn main() {
-    let seconds = std::env::args()
-        .nth(1)
-        .map_or(3, |value| value.parse::<u64>().expect("seconds"));
+    let mut args = std::env::args_os().skip(1);
+    let seconds = args.next().map_or(3, |value| {
+        value
+            .to_str()
+            .expect("seconds")
+            .parse::<u64>()
+            .expect("seconds")
+    });
+    let wal_directory = args.next();
+    assert!(
+        args.next().is_none(),
+        "usage: pipeline_probe [seconds] [WAL_DIRECTORY]"
+    );
     assert!(seconds > 0);
     let minimum = Duration::from_secs(seconds);
     let corpus = commands();
@@ -342,9 +407,19 @@ fn main() {
                 &format!("{codec} {name} (prebuilt frames, mock WAL)"),
                 minimum,
                 || {
-                    sockets.run(&datagrams);
+                    sockets.run(&datagrams, mock_sync);
                 },
             );
+        }
+        if compress && let Some(directory) = &wal_directory {
+            let datagrams = packets
+                .iter()
+                .map(|(bytes, _)| Datagram {
+                    destination: unicast.destination,
+                    bytes,
+                })
+                .collect::<Vec<_>>();
+            measure_wal(Path::new(directory), &mut unicast, &datagrams);
         }
     }
 }

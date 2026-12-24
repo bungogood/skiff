@@ -944,7 +944,9 @@ dependencies = [
  "libc",
  "lz4_flex",
  "skiff-core",
+ "skiff-storage",
  "socket2",
+ "tempfile",
  "thiserror",
 ]
 
