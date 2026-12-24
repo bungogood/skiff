@@ -564,6 +564,24 @@ measurements can identify what caused it.
 [RAM](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21550-02-tcp-2m-0-hb20-ram-burst-pause0-ram-wal-5v-1000000ps-5s-drain%2Fskiff-node&var-window=5s&from=1798075041936&to=1798075050244),
 and [disk repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21550-03-tcp-2m-0-hb20-overlay-burst-repeat-pause0-5v-1000000ps-5s-drain%2Fskiff-node&var-window=5s&from=1798075050628&to=1798075058851).
 
+### Native Linux storage bypass
+
+Venera is a 16-CPU x86-64 Linux host with 61 GiB RAM and an NVMe
+drive. The TCP control puts five independent Skiff processes on
+`127.0.0.1`, with a separate listening port for each voter. All
+replication traffic stays on-box. The physical Ethernet link
+reported 100 Mb/s full duplex, but is not used for the data path;
+only SSH management and sparse OTLP export leave the box.
+
+The temporary fake-storage build substitutes immediate in-process
+completions for the WAL and writer queue. It still runs the usual
+Raft quorum, socket and apply paths. It regenerates only known
+benchmark commands for cold repair reads, using a bounded durable
+index as the visibility fence instead of retaining millions of
+payloads. The build refuses a term change or suffix replacement and
+offers no restart durability. The normal build still opens its
+disk WAL. OTLP for both builds uses the same Grafana instance.
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
