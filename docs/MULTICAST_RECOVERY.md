@@ -1551,6 +1551,44 @@ Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798109981.jsonl`.
 Grafana: [425k/s, steady](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798110144-paper-live-wal-256-lz4-capacity-25m-udp-r3-425000ps-60s-drain%2Fskiff-node&from=1798110144000&to=1798110215000)
 and [350k/s, slow repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798110285-paper-live-wal-256-lz4-capacity-21m-udp-r5-350000ps-60s-drain%2Fskiff-node&from=1798110285000&to=1798110400000).
 
+##### Reusing encoded bytes
+
+The current live path decompresses replication packets
+before Raft accepts their entries, then encodes the entries
+again for the WAL. Both operations can consume CPU even when
+the consumer only needs the committed index. The ordinary
+append path does not read the WAL back.
+
+The storage-only probe has two further modes:
+
+```sh
+cargo run --release -p skiff-storage --example wal_block_probe -- . reencode 256 180 60
+cargo run --release -p skiff-storage --example wal_block_probe -- . opaque 256 180 60
+```
+
+Both charge one producer for encoding every group and write
+the same bytes with three `fdatasync` writers. In `reencode`,
+each writer decodes and re-encodes before writing, then hands
+the decoded bytes to a consumer. In `opaque`, each writer
+persists the shared encoded buffer directly; a different
+thread decodes and verifies it after sync. Queues are bounded
+to two groups each. Compare verified user bytes, sync and
+consumer finish times, and total CPU. The slowest consumer's
+verified progress is the useful throughput measure; the
+sync-only counter does not include content validation.
+
+This is a data-path control without Raft, network traffic,
+and user state-machine work. It tests whether moving
+decompression off the writer and avoiding duplicate encoding
+is worth integrating. For a live design, keep Raft envelope
+fields separate from the immutable block header (index
+range, entry terms, command lengths, codec and checksum).
+Require block validation and the synced WAL checkpoint
+before durable acknowledgment, and state-machine completion
+before advancing apply. Compare the real implementation with
+identical input, including both representative compressible
+bytes and a low-compressibility control.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a

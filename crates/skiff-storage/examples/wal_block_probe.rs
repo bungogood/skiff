@@ -15,6 +15,9 @@ use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
 use skiff_core::Entry;
 use skiff_storage::{Config, SegmentedWal, wal_record_bytes};
 
+#[path = "wal_block_probe/opaque.rs"]
+mod opaque;
+
 const WRITERS: usize = 3;
 const BLOCK_RECORDS: usize = 256;
 const CHECKPOINT_ROOM: u64 = 4096;
@@ -26,17 +29,17 @@ fn main() -> Result<(), ProbeError> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [directory, mode, command_bytes, rate, seconds] = args.as_slice() else {
         return Err(
-            "usage: wal_block_probe DIRECTORY off|lz4 COMMAND_BYTES MB_PER_WRITER SECONDS".into(),
+            "usage: wal_block_probe DIRECTORY off|lz4|reencode|opaque COMMAND_BYTES MB_PER_WRITER SECONDS".into(),
         );
     };
     let compressed = match mode.as_str() {
         "off" => false,
-        "lz4" => true,
-        _ => return Err("mode must be off or lz4".into()),
+        "lz4" | "reencode" | "opaque" => true,
+        _ => return Err("unknown probe mode".into()),
     };
     let command_bytes: usize = command_bytes.parse()?;
-    if ![32, 128].contains(&command_bytes) {
-        return Err("use 32- or 128-byte commands".into());
+    if ![32, 128, 256].contains(&command_bytes) {
+        return Err("use 32-, 128-, or 256-byte commands".into());
     }
     let bytes_per_second = rate
         .parse::<u64>()?
@@ -73,6 +76,9 @@ fn main() -> Result<(), ProbeError> {
         block_bytes,
         compressed,
     };
+    if ["reencode", "opaque"].contains(&mode.as_str()) {
+        return opaque::run(&mut files, &corpus, parameters, mode, command_bytes);
+    }
     let start = Instant::now() + Duration::from_millis(100);
     let cpu = cpu_seconds()?;
     let results = thread::scope(|scope| {
@@ -169,40 +175,90 @@ fn write_stream(
     let mut written = 0;
     file.seek(SeekFrom::Start(CHECKPOINT_ROOM))?;
     for index in 1..=offer.groups {
-        let offered = index * (offer.group_blocks * offer.block_bytes) as u64;
-        let elapsed_ns = u128::from(offered) * 1_000_000_000 / u128::from(offer.bytes_per_second);
-        let deadline = start + Duration::from_nanos(u64::try_from(elapsed_ns)?);
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        pace(offer, start, index)?;
         group.clear();
         for _ in 0..offer.group_blocks {
             let raw = stream.next().expect("nonempty corpus");
             if offer.compressed {
-                let size = compress_into(raw, &mut scratch)?;
-                let (length, payload) = if size + 8 < raw.len() {
-                    (
-                        u32::try_from(size).expect("bounded block"),
-                        &scratch[..size],
-                    )
-                } else {
-                    (0, raw)
-                };
-                group.extend_from_slice(&length.to_le_bytes());
-                group.extend_from_slice(&crc32c(payload).to_le_bytes());
-                group.extend_from_slice(payload);
+                encode_block(raw, &mut group, &mut scratch)?;
             } else {
                 group.extend_from_slice(raw);
             }
         }
-        file.write_all(&group)?;
-        written += group.len() as u64;
-        let mut checkpoint = [0; 128];
-        checkpoint[..8].copy_from_slice(&written.to_le_bytes());
-        file.write_all_at(&checkpoint, index % 2 * 128)?;
-        let started = Instant::now();
-        file.sync_data()?;
-        syncs.push(started.elapsed());
+        syncs.push(persist_group(file, &group, index, &mut written)?);
     }
     Ok((written + offer.groups * 128, syncs))
+}
+
+fn pace(offer: Offer, start: Instant, index: u64) -> Result<(), ProbeError> {
+    thread::sleep(deadline(offer, start, index)?.saturating_duration_since(Instant::now()));
+    Ok(())
+}
+
+fn deadline(offer: Offer, start: Instant, index: u64) -> Result<Instant, ProbeError> {
+    let offered = index * (offer.group_blocks * offer.block_bytes) as u64;
+    let elapsed_ns = u128::from(offered) * 1_000_000_000 / u128::from(offer.bytes_per_second);
+    Ok(start + Duration::from_nanos(u64::try_from(elapsed_ns)?))
+}
+
+fn persist_group(
+    file: &mut File,
+    group: &[u8],
+    index: u64,
+    written: &mut u64,
+) -> Result<Duration, ProbeError> {
+    file.write_all(group)?;
+    *written += group.len() as u64;
+    let mut checkpoint = [0; 128];
+    checkpoint[..8].copy_from_slice(&written.to_le_bytes());
+    file.write_all_at(&checkpoint, index % 2 * 128)?;
+    let started = Instant::now();
+    file.sync_data()?;
+    Ok(started.elapsed())
+}
+
+fn encode_block(raw: &[u8], output: &mut Vec<u8>, scratch: &mut [u8]) -> Result<(), ProbeError> {
+    let size = compress_into(raw, scratch)?;
+    let (length, payload) = if size + 8 < raw.len() {
+        (
+            u32::try_from(size).expect("bounded block"),
+            &scratch[..size],
+        )
+    } else {
+        (0, raw)
+    };
+    output.extend_from_slice(&length.to_le_bytes());
+    output.extend_from_slice(&crc32c(payload).to_le_bytes());
+    output.extend_from_slice(payload);
+    Ok(())
+}
+
+fn decode_block<'a>(
+    reader: &mut impl Read,
+    payload: &'a mut [u8],
+    unpacked: &'a mut [u8],
+) -> Result<&'a [u8], ProbeError> {
+    let mut header = [0; 8];
+    reader.read_exact(&mut header)?;
+    let encoded = u32::from_le_bytes(header[..4].try_into()?) as usize;
+    let checksum = u32::from_le_bytes(header[4..].try_into()?);
+    let stored = if encoded == 0 {
+        unpacked.len()
+    } else {
+        encoded
+    };
+    let payload = payload.get_mut(..stored).ok_or("invalid block length")?;
+    reader.read_exact(payload)?;
+    if crc32c(payload) != checksum {
+        return Err("block checksum mismatch".into());
+    }
+    if encoded == 0 {
+        return Ok(payload);
+    }
+    if decompress_into(payload, unpacked)? != unpacked.len() {
+        return Err("wrong expanded block size".into());
+    }
+    Ok(unpacked)
 }
 
 fn replay(file: &mut File, corpus: &[u8], offer: Offer) -> Result<(), ProbeError> {
@@ -218,28 +274,7 @@ fn replay(file: &mut File, corpus: &[u8], offer: Offer) -> Result<(), ProbeError
         .map(|(block, _)| block)
     {
         let actual: &[u8] = if offer.compressed {
-            let mut header = [0; 8];
-            reader.read_exact(&mut header)?;
-            let encoded = u32::from_le_bytes(header[..4].try_into()?) as usize;
-            let checksum = u32::from_le_bytes(header[4..].try_into()?);
-            let stored = if encoded == 0 {
-                offer.block_bytes
-            } else {
-                encoded
-            };
-            let payload = payload.get_mut(..stored).ok_or("invalid block length")?;
-            reader.read_exact(payload)?;
-            if crc32c(payload) != checksum {
-                return Err("block checksum mismatch".into());
-            }
-            if encoded == 0 {
-                &*payload
-            } else {
-                if decompress_into(payload, &mut unpacked)? != offer.block_bytes {
-                    return Err("wrong expanded block size".into());
-                }
-                &unpacked
-            }
+            decode_block(&mut reader, &mut payload, &mut unpacked)?
         } else {
             reader.read_exact(&mut payload)?;
             &payload
