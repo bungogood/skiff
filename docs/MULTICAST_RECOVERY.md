@@ -644,6 +644,41 @@ Venera for this duration, not a sustained bandwidth ceiling.
 [selective-directed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075960-udp-disk-selective-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075960515&to=1798075983761),
 and [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075983-tcp-disk-control-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075983507&to=1798076006752).
 
+### Venera 60-second durable ramp
+
+Five NVMe-backed voters use the same private bridge. UDP uses
+`selective-directed` and a configured 450 Mb/s pacer. The offer
+rate is stepped up and each run drains to full apply. At 800k/s,
+steady leader commit was 800k/s for both modes after startup.
+At 1M/s, neither kept up for the minute; both drained fully.
+The TCP run was first at that rate.
+
+| Offered/s | Transport | Committed at 60 s | All five applied | All-voter goodput | Leader handoff |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 800k | TCP | 47.82M | 60.24 s | 797k/s | 6.46 GB |
+| 800k | selective UDP multicast | 47.82M | 60.24 s | 797k/s | 1.59 GB |
+| 1M | TCP | 56.36M | 72.59 s | 827k/s | 9.50 GB |
+| 1M | selective UDP multicast | 49.81M | 69.06 s | 869k/s | 2.42 GB |
+
+The 1M/s runs hit different I/O regimes. TCP committed about 1M/s
+from 10–50 s, then fell to 658k/s at 50–60 s and about 289k/s while
+draining. Mean leader WAL sync rose from 5 ms to 9.9 ms and then
+52 ms in those intervals. Multicast committed 479–541k/s for the
+first 30 s, with mean leader sync around 30–32 ms; it recovered
+to roughly 1.19M/s at 40–60 s with 5.2 ms syncs, catching up on
+the scheduled offer backlog. Host I/O pressure rose in the slow
+intervals. The completion ordering is real for these runs but
+does not isolate the transport ceiling or the cause of the NVMe
+variability. At 64 WAL bytes per entry per voter, the 800k/s and
+1M/s offers represent 256 MB/s and 320 MB/s, respectively, of
+aggregate WAL records on Venera's one shared drive, before
+filesystem and checkpoint overhead.
+
+Grafana: [800k TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076108-tcp-ramp-800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076108306&to=1798076171546),
+[800k UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076044-udp-ramp-800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076044301&to=1798076107546),
+[1M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076172-tcp-ramp-1000000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076172235&to=1798076247823),
+and [1M UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076248-udp-ramp-1000000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076249033&to=1798076321097).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
