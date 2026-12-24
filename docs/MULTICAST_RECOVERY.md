@@ -2087,11 +2087,20 @@ the change in sender delay.
 At the higher 1.2M/s offer (307.2 MB/s), the first
 1.6, 1.8 and 2.0 Gb/s runs completed at 302.54, 306.44
 and 306.42 MB/s respectively, with zero reported socket
-drops and all voters applying 72M commands. The 1.8 and
-2.0 Gb/s runs kept up in the final 20 s and drained in
-about 0.15 s. A Grafana query timed out during the second
-2.0 Gb/s trial, so this is a partial comparison; the
-remaining controls need to be repeated.
+drops and all voters applying 72M commands. A Grafana
+query timed out during the second 2.0 Gb/s trial. The
+three resumed controls completed with zero socket drops
+or repair traffic:
+
+| Pacer | Durable MB/s, first / repeat | Final 20 s apply / offer, first / repeat |
+| ---: | ---: | ---: |
+| 1.6 Gb/s | 302.54 / 303.28 | 98.27% / 97.56% |
+| 1.8 Gb/s | 306.44 / 306.36 | 100.01% / 100.11% |
+| 2.0 Gb/s | 306.42 / 306.03 | 100.30% / 101.05% |
+
+Both 1.8 and 2.0 Gb/s kept up at this offer. The higher
+configured byte rate did not improve durable goodput
+once the sender kept up.
 
 The next codec comparison preserves wire and WAL LZ4
 and their formats. It reuses the wire packetizer's
@@ -2100,8 +2109,26 @@ The WAL writer keeps separate reusable LZ4 tables for
 small and large blocks, preserving the encoder's
 original table selection. This removes repeated setup
 and scratch allocations; the wire and WAL still encode
-their own blocks. Compare CPU and sustainable apply at
-equal offered load before attributing a throughput gain.
+their own blocks.
+
+At 1.3M/s (332.8 MB/s offered), the alternating codec
+comparison kept the pacer at 1.8 Gb/s. All four runs
+applied 78M commands per voter with zero socket drops and
+no repair traffic:
+
+| Codec | Durable MB/s | Drain (s) | All voters' CPU-s |
+| --- | ---: | ---: | ---: |
+| Control | 331.44 | 0.25 | 160.41 |
+| Scratch reuse | 331.72 | 0.20 | 160.19 |
+| Scratch reuse | 331.56 | 0.22 | 160.64 |
+| Control | 331.63 | 0.21 | 160.37 |
+
+Reuse was indistinguishable from the control at this
+offer. The sender took about 22–23 µs to prepare each
+sampled frame, and wire plus WAL LZ4 still accounted
+for roughly half the sampled task cycles. The larger
+target is reducing how often the same command payload is
+compressed, rather than just reusing encoder memory.
 
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
