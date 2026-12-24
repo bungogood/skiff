@@ -1797,6 +1797,23 @@ duplicate or late repairs. These counters can use bounded
 labels; use a small triggered trace for indexes and
 timestamps instead of encoding indexes as metric labels.
 
+A matched 1.2 → 2.0 → 2.0 → 1.2 Gb/s sequence reproduced
+the repair amplification with the same 4 ms WAL group
+wait, LZ4 settings, and 750k/s offer:
+
+| Pacer (Gb/s) | Slowest applied at 60 s | Goodput incl. drain (MB/s) | Live handoff (GB) | Gap + directed repair (GB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1.2 | 95.83% | 182.71 | 4.951 | 0.059 |
+| 2.0 | 54.39% | 89.05 | 4.947 | 7.063 |
+| 2.0 | 50.12% | 85.13 | 4.948 | 7.693 |
+| 1.2 | 96.50% | 185.18 | 4.950 | 0.019 |
+
+All four runs reached full apply. The configured pacing
+rate affects not only packet spacing but also whether
+backlogged sends defer retry/heartbeat work. The sequence
+isolates the configured rate, not which of those mechanisms
+caused the first hole.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
