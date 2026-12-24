@@ -150,7 +150,7 @@ impl Telemetry {
             multicast_bytes_sent: counter(
                 &meter,
                 "skiff.network.multicast.bytes.sent",
-                "Encoded multicast payload bytes accepted by UDP, by traffic class",
+                "Encoded payload bytes accepted by multicast profiles, by traffic class",
                 "By",
             ),
             logical_deliveries_sent: counter(
@@ -311,12 +311,19 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn multicast_bytes_sent(&self, live: usize, gap_repair: usize, replay: usize) {
+    pub(crate) fn multicast_bytes_sent(
+        &self,
+        live: usize,
+        gap_repair: usize,
+        replay: usize,
+        tcp_repair: usize,
+    ) {
         if let Some(inner) = &self.inner {
             for (kind, bytes) in [
                 ("live", live),
                 ("gap_repair", gap_repair),
                 ("replay", replay),
+                ("tcp_repair", tcp_repair),
             ] {
                 if bytes != 0 {
                     inner

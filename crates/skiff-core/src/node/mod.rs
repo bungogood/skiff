@@ -20,7 +20,9 @@ use crate::{
     LogRevision, Message, NodeId, Role, Term,
 };
 use election::PendingHardState;
-use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
+use replication::{
+    FollowerProgress, LiveStream, MulticastRepairPolicy, PeerProgress, PendingReplacement,
+};
 
 pub use recovery::RecoveryError;
 
@@ -231,8 +233,11 @@ impl Node {
     #[must_use]
     pub fn with_multicast_selective_repair(mut self, directed: bool) -> Self {
         let live = self.multicast.get_or_insert_with(LiveStream::default);
-        live.selective = true;
-        live.directed = directed;
+        live.repair = if directed {
+            MulticastRepairPolicy::Directed
+        } else {
+            MulticastRepairPolicy::Selective
+        };
         self
     }
 
@@ -240,22 +245,29 @@ impl Node {
     #[must_use]
     pub fn with_multicast_recovery_hold(mut self) -> Self {
         let live = self.multicast.get_or_insert_with(LiveStream::default);
-        live.selective = true;
-        live.directed = true;
-        live.hold_for_recovery = true;
+        live.repair = MulticastRepairPolicy::RecoveryHold;
+        self
+    }
+
+    /// Emits every selective gap repair as a peer-specific send.
+    #[must_use]
+    pub fn with_multicast_tcp_recovery(mut self) -> Self {
+        self.multicast
+            .get_or_insert_with(LiveStream::default)
+            .repair = MulticastRepairPolicy::Tcp;
         self
     }
 
     #[must_use]
     pub fn multicast_selective_repair(&self) -> bool {
-        self.multicast.as_ref().is_some_and(|live| live.selective)
+        self.multicast.as_ref().is_some_and(LiveStream::selective)
     }
 
     #[must_use]
     pub fn multicast_recovery_hold(&self) -> bool {
         self.multicast
             .as_ref()
-            .is_some_and(|live| live.hold_for_recovery)
+            .is_some_and(LiveStream::hold_for_recovery)
     }
 
     #[must_use]

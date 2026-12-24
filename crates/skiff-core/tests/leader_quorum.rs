@@ -680,6 +680,38 @@ fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request()
 }
 
 #[test]
+fn tcp_recovery_keeps_live_multicast_and_targets_each_gap_peer() {
+    let mut node = elect(Node::new(1, 2..=5).unwrap().with_multicast_tcp_recovery());
+    for _ in 0..4 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    let live = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 4,
+    });
+    assert!(live_indexes(&live).eq(1..=4));
+    node.live_send_resolved(1, 4);
+    for peer in [2, 3] {
+        node.step(Event::Received {
+            from: peer,
+            message: Message::AppendGap {
+                term: 1,
+                first: 2,
+                through: 3,
+            },
+        });
+    }
+    let repairs = node.step(Event::FlushRepairs);
+    assert_eq!(repair_indexes(&repairs).count(), 0);
+    assert!(
+        appends(&repairs)
+            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .eq([(2, 2), (3, 2), (2, 3), (3, 3)])
+    );
+    assert_eq!(node.commit_index(), 0);
+}
+
+#[test]
 fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
     for recovered in [false, true] {
         let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());

@@ -971,6 +971,42 @@ drop burst. This isolates waste from the premature probe in
 this pair; it does not identify the trigger in every slow run.
 [Resolved-send watermark with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798079246-pause-fake-sent-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798079246032&to=1798079309242).
 
+### Multicast live and TCP repair
+
+The hybrid is a separate transport mode:
+
+```toml
+[transport]
+mode = "udp-multicast-tcp"
+group = "239.192.0.101:36500"
+interface = "10.83.194.11"
+```
+
+Use the same mode on every voter. Live appends still use one
+UDP multicast copy; repair bodies go over nonblocking, framed
+TCP streams bound to the peer's primary IP and port (a
+different socket protocol from UDP). Raft control and durable
+ACKs still use UDP unicast. The same total sender pacer charges
+the two data paths. The TCP transport applies backpressure on
+its bounded queue in this mode; a blocked TCP send can be
+bypassed by queued UDP work. A TCP queue handoff is not a
+socket receipt, and a failed stream can discard queued frames,
+so the Raft repair deadline remains necessary.
+
+For the Venera research runs, keep the same five-voter private
+bridge and NVMe WAL. Compare TCP, selective UDP multicast and
+multicast-plus-TCP in alternating orders. The fixed-volume
+comparison offers 50M and 60M entries at 1.6M/s, with the same
+150 ms interruption of voter 3; compare the extra offer time
+with the extra time until all voters apply. The load sweep uses
+40-second clean runs at 1.4M/s, 1.8M/s and 2M/s, and the
+recovery stress run applies the pause at 1.8M/s for a 60-second
+offer. Keep incomplete runs in the record. Archive per-voter
+frontiers, UDP drops, NVMe counters and sampled userspace
+profiles alongside the Grafana job IDs. A long drain is a
+failure to sustain the offer even if the complete run
+eventually applies every entry.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a

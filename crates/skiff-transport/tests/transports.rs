@@ -35,6 +35,41 @@ fn tcp_retains_frames_across_partial_reads_and_reconnects() {
 }
 
 #[test]
+fn tcp_repair_backpressure_returns_only_the_enqueued_prefix() {
+    let sender_port = TcpListener::bind(localhost(0)).unwrap();
+    let source = sender_port.local_addr().unwrap();
+    let mut receiver = TcpTransport::bind(localhost(0), [source]).unwrap();
+    let destination = receiver.local_addr();
+    drop(sender_port);
+    let mut sender = TcpTransport::bind(source, [destination]).unwrap();
+    let frames: Vec<_> = (0_u16..1_025)
+        .map(|index| Frame::copy_from_slice(&index.to_be_bytes()))
+        .collect();
+    let datagrams: Vec<_> = frames
+        .iter()
+        .map(|bytes| Datagram { destination, bytes })
+        .collect();
+    let mut handed = sender.try_send_backpressured(&datagrams).unwrap();
+    assert_eq!(handed, 1_024);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut delivered = Vec::new();
+    while delivered.len() < frames.len() {
+        handed += sender.try_send_backpressured(&datagrams[handed..]).unwrap();
+        match receiver.try_receive(128, 64) {
+            Ok(batch) => delivered.extend(batch.into_iter().map(|packet| packet.bytes)),
+            Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
+            Err(error) => panic!("TCP repair receive failed: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retry of the unaccepted suffix did not drain"
+        );
+    }
+    assert_eq!(handed, frames.len());
+    assert_eq!(delivered, frames);
+}
+
+#[test]
 fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
     let sender_port = TcpListener::bind(localhost(0)).unwrap();
     let address = sender_port.local_addr().unwrap();

@@ -65,6 +65,54 @@ impl TcpTransport {
         self.local
     }
 
+    /// Enqueues a prefix, applying backpressure instead of discarding
+    /// whole frames when the next peer's queue cannot accept more.
+    ///
+    /// A returned frame count refers to the TCP transport queue. A
+    /// connection failure can still discard that queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid frame or endpoint at the start
+    /// of the batch.
+    pub fn try_send_backpressured(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+        self.send_frames(datagrams, true)
+    }
+
+    fn send_frames(
+        &mut self,
+        datagrams: &[Datagram<'_>],
+        backpressure: bool,
+    ) -> Result<usize, Error> {
+        let now = Instant::now();
+        if backpressure {
+            self.pump_sends(now);
+        }
+        let mut accepted = 0;
+        for datagram in datagrams {
+            if datagram.bytes.is_empty() || datagram.bytes.len() > usize::from(u16::MAX) {
+                return if accepted == 0 {
+                    Err(Error::InvalidInput("invalid TCP frame length"))
+                } else {
+                    Ok(accepted)
+                };
+            }
+            let Some(peer) = self.peers.get_mut(&datagram.destination) else {
+                return if accepted == 0 {
+                    Err(Error::InvalidInput("unknown TCP peer"))
+                } else {
+                    Ok(accepted)
+                };
+            };
+            if !peer.enqueue(datagram.bytes, now) && backpressure {
+                break;
+            }
+            accepted += 1;
+        }
+        self.pump_sends(now);
+        Ok(accepted)
+    }
+
     fn pump_sends(&mut self, now: Instant) {
         for (&address, peer) in &mut self.peers {
             if peer.pump(self.local, address, &self.hello, now).is_err() {
@@ -100,26 +148,7 @@ impl TcpTransport {
 
 impl DatagramTransport for TcpTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
-        let now = Instant::now();
-        for (index, datagram) in datagrams.iter().enumerate() {
-            if datagram.bytes.is_empty() || datagram.bytes.len() > usize::from(u16::MAX) {
-                return if index == 0 {
-                    Err(Error::InvalidInput("invalid TCP frame length"))
-                } else {
-                    Ok(index)
-                };
-            }
-            let Some(peer) = self.peers.get_mut(&datagram.destination) else {
-                return if index == 0 {
-                    Err(Error::InvalidInput("unknown TCP peer"))
-                } else {
-                    Ok(index)
-                };
-            };
-            peer.enqueue(datagram.bytes, now);
-        }
-        self.pump_sends(now);
-        Ok(datagrams.len())
+        self.send_frames(datagrams, false)
     }
 
     fn try_receive(
@@ -200,7 +229,7 @@ impl Outgoing {
         }
     }
 
-    fn enqueue(&mut self, frame: &Frame, now: Instant) {
+    fn enqueue(&mut self, frame: &Frame, now: Instant) -> bool {
         // Bound each peer independently. On overload, discard the new whole
         // frame rather than stall peers that can still form a quorum.
         if now >= self.retry_at
@@ -209,6 +238,9 @@ impl Outgoing {
         {
             self.queued_bytes += frame.len();
             self.queue.push_back(frame.clone());
+            true
+        } else {
+            false
         }
     }
 

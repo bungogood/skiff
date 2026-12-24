@@ -43,6 +43,10 @@ pub(crate) enum Transport {
         interface: Ipv4Addr,
         repair: Option<RepairMulticast>,
     },
+    UdpMulticastTcp {
+        group: SocketAddrV4,
+        interface: Ipv4Addr,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -55,6 +59,20 @@ pub(crate) struct RepairMulticast {
 impl Default for Transport {
     fn default() -> Self {
         Self::UdpUnicast {}
+    }
+}
+
+impl Transport {
+    fn multicast_settings(self) -> Option<(SocketAddrV4, Ipv4Addr, Option<RepairMulticast>)> {
+        match self {
+            Self::UdpMulticast {
+                group,
+                interface,
+                repair,
+            } => Some((group, interface, repair)),
+            Self::UdpMulticastTcp { group, interface } => Some((group, interface, None)),
+            Self::UdpUnicast {} | Self::Tcp {} => None,
+        }
     }
 }
 
@@ -260,13 +278,10 @@ impl NodeConfig {
         {
             return Err("bind must use a local or wildcard address and a nonzero port".into());
         }
-        let (local_endpoint, repair_endpoint) = match self.transport {
-            Transport::UdpUnicast {} | Transport::Tcp {} => (self.bind, None),
-            Transport::UdpMulticast {
-                group,
-                interface,
-                repair,
-            } => {
+        let multicast = self.transport.multicast_settings();
+        let (local_endpoint, repair_endpoint) = match multicast {
+            None => (self.bind, None),
+            Some((group, interface, repair)) => {
                 if self.bind.ip() != Ipv4Addr::UNSPECIFIED || self.bind.port() != group.port() {
                     return Err("multicast bind must use 0.0.0.0 and the group port".into());
                 }
@@ -321,7 +336,7 @@ impl NodeConfig {
                     peer.id
                 ));
             }
-            if let Transport::UdpMulticast { group, .. } = self.transport
+            if let Some((group, _, _)) = multicast
                 && (!peer.address.is_ipv4() || peer.address.port() != group.port())
             {
                 return Err(format!(

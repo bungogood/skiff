@@ -135,11 +135,19 @@ impl PeerProgress {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum MulticastRepairPolicy {
+    #[default]
+    Periodic,
+    Selective,
+    Directed,
+    RecoveryHold,
+    Tcp,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct LiveStream {
-    pub(super) selective: bool,
-    pub(super) directed: bool,
-    pub(super) hold_for_recovery: bool,
+    pub(super) repair: MulticastRepairPolicy,
     // Inherited entries are repaired by unicast. A leader must be able to send
     // a current-term entry even if its inherited suffix exceeds a window.
     start: LogIndex,
@@ -149,6 +157,18 @@ pub(super) struct LiveStream {
 }
 
 impl LiveStream {
+    pub(super) fn selective(&self) -> bool {
+        self.repair != MulticastRepairPolicy::Periodic
+    }
+
+    pub(super) fn hold_for_recovery(&self) -> bool {
+        [
+            MulticastRepairPolicy::RecoveryHold,
+            MulticastRepairPolicy::Tcp,
+        ]
+        .contains(&self.repair)
+    }
+
     fn sent_through(&self) -> LogIndex {
         self.sent.max(self.repaired_through)
     }
@@ -312,7 +332,7 @@ impl Node {
         if self
             .multicast
             .as_ref()
-            .is_some_and(|live| live.hold_for_recovery)
+            .is_some_and(LiveStream::hold_for_recovery)
         {
             // A lease can expire while the leader has nothing new to persist.
             self.replicate_all(Replicate::New, &mut effects);
@@ -426,7 +446,7 @@ impl Node {
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
         if entry.is_none()
             && let RoleState::Follower(Some(progress)) = &mut self.role
-            && !self.multicast.as_ref().is_some_and(|live| live.selective)
+            && !self.multicast.as_ref().is_some_and(LiveStream::selective)
         {
             // A keepalive gives a new chance to ask for a gap if the
             // previous request or repair was lost.
@@ -586,17 +606,17 @@ impl Node {
         }
         let multicast_sent = self.multicast.as_ref().map_or(0, |live| {
             let sent = live.sent_through();
-            if live.selective {
+            if live.selective() {
                 sent.max(live.start)
             } else {
                 sent
             }
         });
-        let selective = self.multicast.as_ref().is_some_and(|live| live.selective);
+        let selective = self.multicast.as_ref().is_some_and(LiveStream::selective);
         let hold_for_recovery = self
             .multicast
             .as_ref()
-            .is_some_and(|live| live.hold_for_recovery);
+            .is_some_and(LiveStream::hold_for_recovery);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -683,7 +703,7 @@ impl Node {
             if let Some((first, through)) = progress.pending_gap.take()
                 && through > progress.match_index
             {
-                if live.selective {
+                if live.selective() {
                     progress.sent_through = progress.sent_through.max(through);
                     progress.repair = Some(RepairAttempt {
                         through,
@@ -700,14 +720,19 @@ impl Node {
         }
         let mut effects = Vec::new();
         let term = self.hard_state.current_term;
-        if live.directed {
-            Self::emit_selective_ranges(&self.log, term, live, &ranges, &mut effects);
-        } else {
+        if [
+            MulticastRepairPolicy::Periodic,
+            MulticastRepairPolicy::Selective,
+        ]
+        .contains(&live.repair)
+        {
             let mut shared: Vec<_> = ranges
                 .into_iter()
                 .map(|(after, through, _)| (after, through))
                 .collect();
             Self::emit_multicast_ranges(&self.log, term, live, &mut shared, &mut effects);
+        } else {
+            Self::emit_selective_ranges(&self.log, term, live, &ranges, &mut effects);
         }
         effects
     }
@@ -772,7 +797,19 @@ impl Node {
             let Some(&(_, _, peer)) = demand.next() else {
                 continue;
             };
-            if demand.next().is_some() {
+            if live.repair == MulticastRepairPolicy::Tcp {
+                for index in (after + 1)..=through {
+                    let message = Self::append_message(log, term, index - 1, Some(index));
+                    for recipient in
+                        core::iter::once(peer).chain(demand.clone().map(|&(_, _, id)| id))
+                    {
+                        effects.push(Effect::Send {
+                            recipient,
+                            message: message.clone(),
+                        });
+                    }
+                }
+            } else if demand.next().is_some() {
                 Self::emit_multicast_ranges(log, term, live, &mut [(after, through)], effects);
             } else {
                 Self::emit_appends(log, term, peer, after, through, effects);
@@ -947,9 +984,7 @@ impl Node {
         self.log.inherited_index = self.last_log_index();
         if let Some(live) = &mut self.multicast {
             *live = LiveStream {
-                selective: live.selective,
-                directed: live.directed,
-                hold_for_recovery: live.hold_for_recovery,
+                repair: live.repair,
                 start: durable,
                 ..LiveStream::default()
             };
@@ -1022,14 +1057,14 @@ impl Node {
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
-                let watermark = if live.hold_for_recovery {
+                let watermark = if live.hold_for_recovery() {
                     available.min(live.start.max(live.resolved_live))
                 } else {
                     available
                 };
                 let mut ranges = Vec::new();
                 for (&peer, progress) in peers {
-                    if live.selective && progress.probe_previous.is_none() {
+                    if live.selective() && progress.probe_previous.is_none() {
                         effects.push(Effect::SendKeepalive {
                             recipient: peer,
                             message: Self::append_message(
@@ -1052,8 +1087,8 @@ impl Node {
                     }
                     let through = progress.eligible(&self.log, available, window, bytes);
                     if let Some((after, through)) = progress.plan_appends(through, mode) {
-                        if after == through {
-                            effects.push(Self::append_effect(&self.log, term, peer, after, None));
+                        if after == through || live.repair == MulticastRepairPolicy::Tcp {
+                            Self::emit_appends(&self.log, term, peer, after, through, effects);
                         } else {
                             ranges.push((after, through));
                         }
@@ -1068,7 +1103,7 @@ impl Node {
                     .window_tip(base, available.min(base.saturating_add(window)), bytes);
             let after = live.sent.max(live.start);
             let mut recovering = false;
-            if live.hold_for_recovery {
+            if live.hold_for_recovery() {
                 for peer in peers.values_mut() {
                     recovering |= peer.hold_live(after, window);
                 }
@@ -1138,6 +1173,7 @@ impl Node {
             if let Some((after, through)) = progress.plan_appends(through, mode) {
                 if let Some(live) = &mut self.multicast
                     && after < through
+                    && live.repair != MulticastRepairPolicy::Tcp
                 {
                     Self::emit_multicast_ranges(
                         &self.log,
