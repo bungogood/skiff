@@ -1833,6 +1833,19 @@ result is the median of five trials. Each WAL reopened at
 the expected durable index. This is one synchronous
 follower over a short corpus, without quorum or repair.
 
+With one thread per multicast follower, prebuilt LZ4
+frames and mock syncs reached 1,222 MB/s through both
+followers. Giving each follower a real LZ4 WAL brought
+the same path to 270 MB/s, versus 341 MB/s for the
+single-follower real-WAL row in the same run. The
+sender waits after every 16 datagrams so buffering and
+recovery cannot hide receiver work. The real-WAL rows
+are five short trials with 256-entry sync groups. Each
+follower reached the apply target and its WAL reopened
+at the matching durable index. The leader's live
+encoding, own WAL, quorum feedback, and repair were
+outside this timed path.
+
 The transport-only loopback example delivered 300,000
 1 KiB packets to all four receivers. Selective multicast
 took 13.13 s and handed off 307 MB of data; TCP took
