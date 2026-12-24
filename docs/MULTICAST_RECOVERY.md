@@ -1998,6 +1998,31 @@ counts entries discarded after socket receipt, improving
 the distinction between a growing reorder gap and socket
 receive-buffer loss.
 
+In the instrumented 750k/s runs at 1.2 Gb/s, the 1 ms
+profile delivered 191.18 MB/s and the 4 ms profile
+180.10 MB/s. Between offer seconds 20 and 60:
+
+| Leader indicator | 1 ms | 4 ms |
+| --- | ---: | ---: |
+| Mean wait for the first record in a group | 0.008 ms | 0.522 ms |
+| Mean collection time for timeout-closed groups | 1.045 ms | 4.044 ms |
+| Mean checkpoint sync | 0.129 ms | 0.271 ms |
+| Mean sync completion to runtime pickup | 0.041 ms | 0.094 ms |
+| Proposal deferrals at the Raft gate | 0 | 35,576 |
+| Proposal deferrals at a WAL admission gate | 0 | 0 |
+| Median leader durable lead over fastest peer's acknowledged durable index | 709 entries | 2,295 entries |
+
+Almost every group closed on the input deadline rather
+than a byte or entry cap. The 4 ms follower counters also
+recorded 559k entries discarded beyond the reorder horizon
+after socket receipt, versus zero in the 1 ms run. These
+observations place the 4 ms admission throttle before the
+writer, on the quorum feedback path: the leader frequently
+had a durable prefix that its peers had not acknowledged.
+The per-voter exported snapshots are not synchronized
+packet traces, so they do not establish what initiated
+each gap or the exact time from follower sync to ACK.
+
 Grafana: [1 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120302-local-group-short-750000ps-60s-drain%2Fskiff-node&from=1798120302000&to=1798120365000),
 [1 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120468-local-group-short-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120468000&to=1798120531000),
 and [4 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120552-local-group-baseline-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120552000&to=1798120618000).
