@@ -731,6 +731,19 @@ repair behavior. Raising the pacer improved quorum progress at
 [1.4M multicast at 650 Mb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076646-udp-pacer650-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076646452&to=1798076739453)
 and [1.6M multicast at 650 Mb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076741-udp-pacer650-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076741324&to=1798076890340).
 
+A repeat at 1.4M/s and 650 Mb/s **did sustain the offer**: the
+leader committed 83.68M by 60 s, and all five applied all 84M
+by 60.24 s (1.394M/s including drain). The leader handed off
+2.79 GB, of which 2.78 GB was live traffic. All five network
+namespaces reported zero UDP receive-buffer errors, send-buffer
+errors and other UDP input errors. Voter 3 applied its final
+entry within one telemetry interval of the other voters. This
+raises the best observed all-voter rate; the earlier 90 s run
+at the same settings means 1.4M/s is not yet repeatable. The
+zero counters in the successful repeat cannot identify the
+cause of the earlier stall.
+[1.4M repeat with UDP counters](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076950-udp-pacer650-counters-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076950119&to=1798077013361).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
