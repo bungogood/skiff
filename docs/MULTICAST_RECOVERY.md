@@ -1104,11 +1104,16 @@ indexes all the run directories, per-voter metrics, and selected
 [clean hybrid, zero drops](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798081982-paper-rate-72m-hybrid-r1-1800000ps-40s-drain%2Fskiff-node&from=1798081982000&to=1798082131000),
 and [recent runs](http://127.0.0.1:3000/d/skiff-recent-runs).
 
-The first matched **non-durable** batched fake-storage repeat
-at 1.8M/s took 32.30 → 38.76 s for TCP, 33.20 → 39.70 s
-for UDP, and 33.60 → 39.95 s for the hybrid. The additional
-10M entries added only 0.80–0.95 s beyond the 5.56 s extra
-offer time. All modes still drained past the offer (about
+Both **non-durable** batched fake-storage repeats at 1.8M/s
+completed on all five voters. Median 50M → 60M completion was
+32.30 → 38.68 s for TCP, 33.28 → 39.73 s for selective UDP,
+and 33.48 → 39.91 s for the hybrid. The additional 10M entries
+added only 0.74–0.95 s beyond the 5.56 s extra offer time
+in every paired comparison. At 60M the leader handed off
+8.18 GB for TCP and about 2.00 GB for either multicast mode.
+Both multicast modes finished despite roughly 5,100 UDP
+receive-buffer drops at the paused voter per trial. All modes
+still drained past the offer (about
 4.5–6.6 s), so the control does not establish sustainable
 1.8M/s goodput. The multicast modes still had the 450 Mb/s
 pacer, and target rate differs from the durable volume sweep.
@@ -1116,6 +1121,10 @@ The result shows that the much larger durable cliffs are not
 required by the wire protocol at these volumes. It does not
 give a numerical estimate of the effect of substituting the
 backend at the same load.
+
+Venera artifacts: `/var/tmp/skiff-venera-QKMdDu/campaign-1798082924.jsonl`.
+Grafana: [50M UDP repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798083314-paper-fake-density-50m-udp-r2-1800000ps-28s-drain%2Fskiff-node&from=1798083314000&to=1798083350000)
+and [60M UDP repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798083194-paper-fake-density-60m-udp-r2-1800000ps-34s-drain%2Fskiff-node&from=1798083194000&to=1798083236000).
 
 #### Estimating the sustainable offer
 
