@@ -1966,6 +1966,32 @@ ACK by a median 8,043–8,148 entries. The cheaper channel
 handoff did not relieve that constraint. Raw artifacts:
 `/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-feed-*`.
 
+Two trials from the next sequence finished before Chicago
+was decommissioned. They kept the 1 ms WAL wait, batched
+submissions, the same 1.05M/s offer and admission cap,
+and changed only the leader's live replication byte limit.
+The larger window allowed about 10,347 entries ahead of
+commit instead of 5,173.
+
+| Leader live window | Durable MB/s incl. drain | Drain (s) | Final 20 s apply / offer | Logical KiB/group (voter range) |
+| --- | ---: | ---: | ---: | ---: |
+| 1× | ~239.8 | ~7.2 | ~80% | 433–446 |
+| 2× | ~260.9 | ~1.8 | ~95% | 487–492 |
+
+Both trials applied all 63M commands with no reported
+socket drops and no repair handoff. The mean age of the
+oldest frame at each leader handoff increased from 1.90
+to 3.51 ms. This suggests the original replication limit
+left useful headroom, but the wider window also shifted
+more work into the sender queue and did not fully keep up.
+Timings are approximate: the original artifacts were on
+the decommissioned host, and offer start was reconstructed
+from early proposal telemetry in retained Prometheus data.
+The last two trials of the alternating sequence did not run.
+
+Grafana: [original window](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798125457-local-fill-live-1-1-1050000ps-60s-drain%2Fskiff-node&from=1798125457000&to=1798125530000),
+[doubled window](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798125556-local-fill-live-2-2-1050000ps-60s-drain%2Fskiff-node&from=1798125556000&to=1798125623000).
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
