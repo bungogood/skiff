@@ -7,7 +7,9 @@ use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer,
 };
-use skiff_transport::protocol::{self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES};
+use skiff_transport::protocol::{
+    self, APPEND_OVERHEAD_BYTES, AppendBatch, AppendScratch, MAX_DATAGRAM_BYTES,
+};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, TcpTransport,
 };
@@ -315,6 +317,7 @@ pub(crate) struct Runtime<
     replicate_before_sync: bool,
     append_compression: bool,
     append_frame_bytes: usize,
+    append_scratch: AppendScratch,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -413,6 +416,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             replicate_before_sync: config.replicate_before_sync,
             append_compression: config.append_compression,
             append_frame_bytes: config.append_frame_bytes,
+            append_scratch: AppendScratch::default(),
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -1045,7 +1049,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         let (term, mut first) = batch.start_position();
         let track_repairs = self.node.multicast_selective_repair();
-        for (frame, entries) in batch.finish() {
+        for (frame, entries) in batch.finish_with_scratch(&mut self.append_scratch) {
             let through = first + (entries as u64 - 1);
             match &route {
                 AppendRoute::Peers(peers) => {

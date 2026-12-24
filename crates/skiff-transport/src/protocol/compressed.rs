@@ -1,10 +1,14 @@
+use std::ops::Range;
+
 use bytes::{Buf, BufMut};
-use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
+use lz4_flex::block::{
+    CompressTable, compress_into_with_table, decompress_into, get_maximum_output_size,
+};
 use skiff_core::Message;
 
 use super::{
-    AppendBatch, BATCH_OVERHEAD, CRC_BYTES, DATA_APPEND, Error, INDEX_BYTES, LENGTH_BYTES,
-    MAX_DATAGRAM_BYTES, TAG_BYTES, encode_header, finish_frame, set_batch_count,
+    AppendBatch, AppendScratch, BATCH_OVERHEAD, CRC_BYTES, DATA_APPEND, Error, INDEX_BYTES,
+    LENGTH_BYTES, MAX_DATAGRAM_BYTES, TAG_BYTES, encode_header, finish_frame, set_batch_count,
 };
 use crate::Frame;
 
@@ -20,7 +24,7 @@ enum Compression {
     Skip,
 }
 
-pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
+pub(super) fn pack(batch: &AppendBatch, scratch: &mut AppendScratch) -> Vec<(Frame, usize)> {
     let Message::AppendEntries {
         term,
         prev_log_index,
@@ -34,7 +38,12 @@ pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
     };
     let header_len = BATCH_OVERHEAD - CRC_BYTES + usize::from(first.term != *term) * INDEX_BYTES;
     let (header, commands) = batch.bytes.split_at(header_len);
-    let offsets = command_offsets(batch, commands, first.command.len());
+    let AppendScratch {
+        output,
+        offsets,
+        table,
+    } = scratch;
+    command_offsets(batch, commands, first.command.len(), offsets);
     let count = usize::from(batch.count);
     let plain_room = batch.frame_limit - CRC_BYTES - header_len;
     let compress_room = plain_room - LENGTH_BYTES;
@@ -43,23 +52,24 @@ pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
     } else {
         Compression::Skip
     };
-    let mut scratch = if compression == Compression::Skip {
-        Vec::new()
-    } else {
-        vec![0; get_maximum_output_size(commands.len())]
-    };
+    if compression != Compression::Skip {
+        let required = get_maximum_output_size(commands.len());
+        if output.len() < required {
+            output.resize(required, 0);
+        }
+    }
     let mut packets = Vec::new();
     let mut start = 0;
     while start < count {
-        let plain_end = fitting_end(&offsets, start, count, plain_room).max(start + 1);
+        let plain_end = fitting_end(offsets, start, count, plain_room).max(start + 1);
         let encoded = if compression != Compression::Skip && count - start >= 2 {
             compressed_prefix(
                 commands,
-                &offsets,
-                start,
-                count,
+                offsets,
+                start..count,
                 compress_room,
-                &mut scratch,
+                output,
+                table.get_or_insert_with(CompressTable::default),
                 &mut compression,
             )
         } else {
@@ -67,7 +77,7 @@ pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
         };
         let (end, payload) = encoded.map_or(
             (plain_end, &commands[offsets[start]..offsets[plain_end]]),
-            |(end, size)| (end, &scratch[..size]),
+            |(end, size)| (end, &output[..size]),
         );
         let previous = prev_log_index + start as u64;
         let previous_term = if start == 0 {
@@ -110,12 +120,19 @@ pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
     packets
 }
 
-fn command_offsets(batch: &AppendBatch, commands: &[u8], fixed_len: usize) -> Vec<usize> {
+fn command_offsets(
+    batch: &AppendBatch,
+    commands: &[u8],
+    fixed_len: usize,
+    offsets: &mut Vec<usize>,
+) {
     let count = usize::from(batch.count);
+    offsets.clear();
     if !batch.variable_lengths {
-        return (0..=count).map(|index| index * fixed_len).collect();
+        offsets.extend((0..=count).map(|index| index * fixed_len));
+        return;
     }
-    let mut offsets = Vec::with_capacity(count + 1);
+    offsets.reserve(count + 1);
     let mut remaining = commands;
     offsets.push(0);
     for _ in 0..count {
@@ -123,7 +140,6 @@ fn command_offsets(batch: &AppendBatch, commands: &[u8], fixed_len: usize) -> Ve
         remaining.advance(len);
         offsets.push(commands.len() - remaining.len());
     }
-    offsets
 }
 
 fn fitting_end(offsets: &[usize], start: usize, end: usize, room: usize) -> usize {
@@ -134,12 +150,13 @@ fn fitting_end(offsets: &[usize], start: usize, end: usize, room: usize) -> usiz
 fn compressed_prefix(
     commands: &[u8],
     offsets: &[usize],
-    start: usize,
-    mut end: usize,
+    entries: Range<usize>,
     room: usize,
     scratch: &mut [u8],
+    table: &mut CompressTable,
     compression: &mut Compression,
 ) -> Option<(usize, usize)> {
+    let Range { start, mut end } = entries;
     // Estimate from the last packet instead of recompressing the whole
     // remaining run for each packet. Bound retries when the ratio changes.
     if let Compression::Estimate { plain, encoded } = *compression {
@@ -150,7 +167,7 @@ fn compressed_prefix(
             break;
         }
         let payload = &commands[offsets[start]..offsets[end]];
-        let size = compress_into(payload, scratch).ok()?;
+        let size = compress_into_with_table(payload, scratch, table).ok()?;
         if size + LENGTH_BYTES + MIN_SAVINGS > payload.len() {
             *compression = Compression::Skip;
             break;

@@ -203,6 +203,14 @@ pub struct AppendBatch {
     bytes: Vec<u8>,
 }
 
+/// Reusable working memory for finishing compressed append batches.
+#[derive(Default)]
+pub struct AppendScratch {
+    output: Vec<u8>,
+    offsets: Vec<usize>,
+    table: Option<lz4_flex::block::CompressTable>,
+}
+
 impl AppendBatch {
     /// Returns the leader term and first log index covered by the batch.
     #[must_use]
@@ -369,14 +377,27 @@ impl AppendBatch {
     /// # Panics
     ///
     /// Panics if the private builder state violates its validated packet layout.
-    pub fn finish(mut self) -> impl Iterator<Item = (Frame, usize)> {
+    pub fn finish(self) -> impl Iterator<Item = (Frame, usize)> {
+        self.finish_with_scratch(&mut AppendScratch::default())
+    }
+
+    /// Finishes a batch using reusable compression memory. Returned packets
+    /// own their bytes and can outlive or overlap subsequent uses of `scratch`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the private builder state violates its validated packet layout.
+    pub fn finish_with_scratch(
+        mut self,
+        scratch: &mut AppendScratch,
+    ) -> impl Iterator<Item = (Frame, usize)> + use<> {
         let (first, rest) = if self.count == 1 {
             (
                 Some((encode(&self.first).expect("validated single append"), 1)),
                 Vec::new(),
             )
         } else if self.compress {
-            (None, compressed::pack(&self))
+            (None, compressed::pack(&self, scratch))
         } else {
             set_batch_count(&mut self.bytes, self.count);
             (

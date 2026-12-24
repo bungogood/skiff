@@ -55,7 +55,7 @@ pub struct SegmentedWal {
 #[derive(Default)]
 struct BlockBuffers {
     plain: Vec<u8>,
-    scratch: Vec<u8>,
+    scratch: block::CompressionScratch,
     marks: Vec<(LogIndex, u64, u64)>,
 }
 

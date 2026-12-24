@@ -3,7 +3,9 @@ use std::path::Path;
 
 use bytes::Bytes;
 use crc32c::crc32c;
-use lz4_flex::block::{compress_into, decompress_into, get_maximum_output_size};
+use lz4_flex::block::{
+    CompressTable, compress_into_with_table, decompress_into, get_maximum_output_size,
+};
 
 use super::format::{MIN_RECORD_BYTES, read_u32};
 use super::history::INDEX_STRIDE;
@@ -66,19 +68,41 @@ impl Header {
     }
 }
 
-pub(super) fn append(plain: &[u8], entries: u32, output: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+#[derive(Default)]
+pub(super) struct CompressionScratch {
+    output: Vec<u8>,
+    small: Option<CompressTable>,
+    large: Option<CompressTable>,
+}
+
+pub(super) fn append(
+    plain: &[u8],
+    entries: u32,
+    output: &mut Vec<u8>,
+    scratch: &mut CompressionScratch,
+) {
     if entries >= 2 {
-        scratch.resize(get_maximum_output_size(plain.len()), 0);
-        let stored = compress_into(plain, scratch).expect("WAL compression scratch fits");
+        let table = if plain.len() < usize::from(u16::MAX) {
+            scratch.small.get_or_insert_with(CompressTable::small)
+        } else {
+            scratch.large.get_or_insert_with(CompressTable::large)
+        };
+        let required = get_maximum_output_size(plain.len());
+        if scratch.output.len() < required {
+            scratch.output.resize(required, 0);
+        }
+        let stored = compress_into_with_table(plain, &mut scratch.output, table)
+            .expect("WAL compression scratch fits");
         if stored + HEADER_BYTES < plain.len() {
+            let encoded = &scratch.output[..stored];
             let header = Header {
                 stored: u32::try_from(stored).expect("bounded block"),
                 expanded: u32::try_from(plain.len()).expect("bounded block"),
                 entries,
-                checksum: crc32c(&scratch[..stored]),
+                checksum: crc32c(encoded),
             };
             output.extend_from_slice(&header.encode());
-            output.extend_from_slice(&scratch[..stored]);
+            output.extend_from_slice(encoded);
             return;
         }
     }
@@ -111,4 +135,22 @@ pub(super) fn read(
         ));
     }
     Ok(expanded.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lz4_flex::block::compress;
+
+    #[test]
+    fn reused_tables_preserve_blocks_across_the_table_size_boundary() {
+        let mut scratch = CompressionScratch::default();
+        let mut blocks = Vec::new();
+        for (len, byte) in [(65_534, 1), (65_535, 2), (1024, 3), (65_536, 4)] {
+            let plain = vec![byte; len];
+            let start = blocks.len();
+            append(&plain, 2, &mut blocks, &mut scratch);
+            assert_eq!(&blocks[start + HEADER_BYTES..], compress(&plain));
+        }
+    }
 }
