@@ -1184,6 +1184,51 @@ Run indexes under `/var/tmp/skiff-venera-QKMdDu/`:
 Grafana: [large-credit hybrid](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798083985-paper-wal-groups-60m-hybrid-r2-1600000ps-38s-drain%2Fskiff-node&from=1798083985000&to=1798084134000)
 and [controlled long pause](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798084697-paper-bulk-48m-hybrid-r1-1600000ps-30s-drain%2Fskiff-node&from=1798084697000&to=1798084729000).
 
+#### Separating credit from the durable service rate
+
+In a **non-durable** matched control (1.6M/s × 30 s,
+150 ms pause), both multicast modes finished in 30.20 s
+with baseline credit, 4× WAL queue/admission credit alone,
+or 4× WAL queue/admission and replication credit together.
+Leader handoff stayed within 1.60–1.64 GB in all six runs.
+Wider credit alone did not reproduce the multi-GB repair
+amplification observed with real WAL. This control did
+not inject storage stalls and cannot identify which limit
+triggers amplification during a stall.
+
+The next clean durable trials deliberately backed off the
+rate, retained baseline credit, and offered for 60 s. Every
+trial completed, but none sustained the offered load on this
+device state. Values at offer end are millions of entries.
+
+| Offer/s | Transport | Admitted | Committed | Slowest applied | All applied (s) | Leader GB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 500k | TCP | 21.44 | 21.38 | 21.36 | 66.39 | 7.65 |
+| 500k | Selective UDP | 21.89 | 21.85 | 21.85 | 75.70 | 0.99 |
+| 500k | Hybrid | 25.14 | 25.08 | 25.01 | 73.51 | 0.99 |
+| 800k | TCP | 36.45 | 36.43 | 36.11 | 67.55 | 9.95 |
+| 800k | Selective UDP | 36.23 | 36.17 | 36.17 | 93.70 | 1.59 |
+| 800k | Hybrid | 40.14 | 40.07 | 40.07 | 75.00 | 1.59 |
+
+For example, the 500k/s UDP leader applied roughly 488k/s
+and 500k/s in the first two 10 s windows at 4.7 ms mean
+WAL sync. At 30–40 s and 40–50 s it fell to 186k/s and
+152k/s while mean sync grew to 107 and 123 ms. Whole-device
+write throughput for those windows fell to 61 and 49 MB/s
+from 165–172 MB/s initially, and mean block-write latency
+rose from about 1 ms to 35–44 ms. Both UDP
+runs saw zero receive-buffer drops. All six trials had at
+least one 10 s window with leader sync averaging 100 ms or
+more. Faster earlier runs on this host remain valid evidence
+of what it can do in a better service state. Neither those
+peaks nor this degraded set establish a hardware-independent
+sustainable rate.
+
+Run indexes under `/var/tmp/skiff-venera-QKMdDu/`:
+`campaign-1798085176.jsonl` (non-durable credit control) and
+`campaign-1798085370.jsonl` (durable low-rate trials).
+Grafana: [500k/s, zero drops](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798085440-paper-durable-floor-30m-udp-r1-500000ps-60s-drain%2Fskiff-node&from=1798085440000&to=1798085518000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
