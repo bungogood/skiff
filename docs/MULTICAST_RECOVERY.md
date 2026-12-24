@@ -2111,6 +2111,42 @@ original table selection. This removes repeated setup
 and scratch allocations; the wire and WAL still encode
 their own blocks.
 
+### Venera: shared opaque payloads on the live path
+
+The first live pass used three real voters on Venera's
+isolated bridge, 256-byte counter-derived commands, a
+1.2 Gb/s pacer, and a 1 ms WAL collection wait. The
+benchmark-only feeder generated and compressed commands
+inside the timed run, in bounded batches of up to 256.
+The follower no-op application counted logical commands
+from the durable block headers, without decompression.
+
+| Offer (MB/s) | Durable MB/s incl. drain | Drain | Final third apply / offer | Follower UDP buffer drops | Leader repair handoff |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 (5 s check) | 63.87 | 0.01 s | — | 0 | — |
+| 192 | 110.05 | 44.68 s | 30.26% | 4,869 | 7.17 MB |
+| 256 | 255.91 | 0.02 s | 100.17% | 0 | 0 |
+| 256, repeat | 241.27 | 3.66 s | 81.71% | 263 | 183.79 MB |
+
+All runs finished at the intended apply count on every
+voter. Both 256 MB/s trials wrote 6.94 GB of WAL body
+per voter and took 54–56 CPU-s across the three voters.
+The clean trial demonstrates one full minute at 256 MB/s;
+the repeat does not confirm sustained capacity. Linux
+granted each socket only 416 KiB despite requesting 4 MiB.
+The rootless lab could not override that cap. The 192
+MB/s run lost substantial goodput with relatively little
+repair handoff, so packet overflow alone does not explain
+its entire drain. There is no matched old-code control
+on this host for this benchmark.
+
+Raw results:
+`venera:/var/tmp/skiff-venera-QKMdDu/opaque-live-rate-y4rwdT/`.
+Grafana: [clean 256 MB/s run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798150875-opaque-live-1000000ps-60s%2Fskiff-node&from=1798150875000&to=1798150940000),
+[256 MB/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798150938-opaque-live-1000000ps-60s%2Fskiff-node&from=1798150938000&to=1798151007000).
+
+### Chicago: scratch reuse comparison
+
 At 1.3M/s (332.8 MB/s offered), the alternating codec
 comparison kept the pacer at 1.8 Gb/s. All four runs
 applied 78M commands per voter with zero socket drops and
