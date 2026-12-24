@@ -2327,6 +2327,16 @@ about 186 to 216 MB/s in the sampled window. Recovering
 a bounded part of late wakeups helped but did not make
 the larger ingress burst keep up.
 
+Waking early and spinning for up to 50 µs before a
+backlogged send raised the same catch-up profile from
+455.59–455.62 to 470.83–470.90 MB/s. In the first
+pair, mean send lateness fell from 117 to 88 µs and
+oldest-frame age fell from 10.54 to 10.08 ms. Total
+voter CPU rose from about 101.3 to 103.8 CPU-s. All
+trials completed without UDP receive-buffer drops.
+This is a modest benefit under backlog; the offer
+still exceeded the sender's sustained service rate.
+
 At the same offer, a benchmark-only worker encoded
 64 KiB of original command bytes at a time and handed
 each encoded batch to the leader over a one-batch
