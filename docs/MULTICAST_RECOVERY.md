@@ -2045,6 +2045,28 @@ remaining delay was before socket handoff. That stage
 includes encoding and time in the paced outbound queue;
 the trace alone does not separate those costs.
 
+With the doubled window fixed, a 1.2 → 1.6 → 1.6 → 1.2
+Gb/s pacer sequence held the 1.05M/s offer and the 1 ms
+WAL wait. Each run reached full apply with zero UDP
+receive-buffer drops or repair traffic. Leader live
+handoff remained about 7.03 GB in each run.
+
+| Pacer | Durable MB/s | Drain (s) | Final 20 s apply / offer | Median selection to handoff (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1.2 Gb/s | 253.52 | 3.62 | 90.89% | 6.89 |
+| 1.6 Gb/s | 268.50 | 0.07 | 99.69% | 0.13 |
+| 1.6 Gb/s | 268.12 | 0.15 | 99.75% | 0.12 |
+| 1.2 Gb/s | 260.80 | 1.84 | 94.92% | 0.91 |
+
+Total voter CPU stayed within 128.6–129.6 CPU-s. At
+1.6 Gb/s the sender reached the 268.8 MB/s offer in
+both trials. The result is tied to the wider window
+and larger follower socket limits; it does not reverse
+the earlier overflow result with smaller socket limits.
+
+Grafana: [1.2 Gb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798144406-local-live-pace-1-1200-1050000ps-60s-drain%2Fskiff-node&from=1798144406000&to=1798144475000),
+[1.6 Gb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798144497-local-live-pace-2-1600-1050000ps-60s-drain%2Fskiff-node&from=1798144497000&to=1798144559000).
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
