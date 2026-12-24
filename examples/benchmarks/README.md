@@ -1,0 +1,70 @@
+# Durable capacity search
+
+`find_capacity.py` drives a fixed-rate benchmark runner from a single
+command. It starts at the requested offer, raises the rate until the
+slowest voter falls behind, narrows the observed range, and retests its
+highest clean rate. Each trial starts a fresh cluster through the
+supplied runner. It does not change Raft behavior or the production
+admission policy.
+
+The runner command receives `{label}`, `{rate}`, and `{seconds}`. For
+each trial it must create `*-{label}-{rate}ps-*-drain` under `--artifacts`
+and write `run.json`, `metrics.json`, and the leader's `1.log`. The run
+record supplies `count`, `command_bytes`, `offer_seconds`, and `voters`.
+The metrics file must contain the Prometheus range series
+`skiff_log_apply_index`, keyed by voter `instance`, and `1.log` must
+include `bench_offer_start_unix_ns=<unix nanoseconds>`.
+
+For example, supply the existing fixed-offer runner with its binary
+and transport options, keeping the same storage and pacing for every
+trial:
+
+```sh
+python3 examples/benchmarks/find_capacity.py \
+    --artifacts /path/to/runs --min 400000 --start 600000 --max 900000 \
+    -- python3 /path/to/runner.py /path/to/skiff-node '{label}' \
+    --rate '{rate}' --seconds '{seconds}' --voters 3 --command-bytes 256
+```
+
+A clean trial applies at least 98% of offered commands by the end of
+the window, applies at least 98% of the final third's offer during that
+third, and fully drains within two seconds. A watchdog or missing voter
+ends the search as incomplete. The JSONL records preserve individual
+results and identify conflicting results rather than assuming the
+machine has a fixed threshold. For durable claims, use real voters and
+real storage; the controller cannot infer durability from a runner's
+binary.
+
+## Component controls
+
+Run these sequentially on the same host so they do not compete for CPU
+or storage. A component's isolated rate can rule out some explanations,
+but cannot predict the combined pipeline's rate.
+
+| Component | Control | What it establishes |
+| --- | --- | --- |
+| Command generation, append codec, follower core and no-op apply | `cargo run --release -p skiff-transport --example pipeline_probe -- 5` | Single-process rate for each stage on a shared 256-byte input pattern; follower durability is synthetic |
+| Synced WAL and post-sync decode | `cargo run --release -p skiff-storage --example wal_block_probe -- . opaque 256 216 30`; repeat with `reencode` | Three writers with identical stored bytes, without Raft or sockets |
+| UDP multicast and TCP transport | `cargo run --release -p skiff-transport --example multicast_recovery -- clean compare 300000 saturated` | Isolated loopback transport and simulated receiver progress, without the Raft codec, storage, or a real application |
+| Integrated cluster | Capacity search with real voters | Slowest-voter durable user rate, including drain and any interaction between stages |
+
+## Client backpressure
+
+The core already returns `ProposalError::Retry` when it cannot admit a
+proposal, including when its uncommitted-byte budget is exhausted. The
+runtime also has WAL capacity checks. Today the CLI runtime retains a
+rejected proposal for a later pass. A client endpoint needs a bounded
+request or byte queue and a way to return overload before admitting more
+requests. It should distinguish overload from a leader redirect and
+from an ambiguous outcome after acceptance. An explicit pre-admission
+rejection can be retried with bounded, jittered backoff; any retry after
+ambiguous acceptance needs a stable request ID and deduplication if
+commands are not idempotent.
+
+Begin with a fixed queue and a retryable overload response; measure
+offered, admitted, rejected, committed, and completed requests plus
+queue age. An adaptive limit can be evaluated later using queue delay
+and commit progress. The benchmark judges capacity by the last voter
+to apply, but normal client success can follow the service's existing
+quorum durability and application contract. A slow follower must not
+silently change what client success means.
