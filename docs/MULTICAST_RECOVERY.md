@@ -221,6 +221,19 @@ Compare at the same rate and pacing, with the acceptance criterion
 that the impaired voter's durable gap closes while the generator
 is still offering and the healthy quorum stays near its clean rate.
 
+For UDP unicast, start with the transport behaviors QUIC validates in
+userspace: [receiver-advertised byte limits](https://www.rfc-editor.org/rfc/rfc9000.html#section-4),
+[selective ACK ranges and loss detection](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1),
+and a [probe timeout](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2)
+that does not declare every outstanding packet lost. Apply the ideas to
+Skiff's log ranges rather than making Raft interpret transport ACKs as
+durability. Each peer needs a bounded record of outstanding attempts,
+including which ranges the receiver has kept, which still need service,
+and how far the receiver can accept more. Refresh volatile state within
+the current term and receiver incarnation; a reset or expired hint
+must leave a finite path to retransmission. The sender should still be
+able to advance healthy peers when one peer has no receive credit.
+
 ### Dedicated transmit worker experiment
 
 The benchmark build compares the same UDP socket send path called
@@ -261,6 +274,117 @@ the offer, and sent more replay than the direct runs. Keep the
 worker out of the default transport. These measurements apply to
 this shared VM; they do not test a pinned worker on a separate CPU
 on physical Linux.
+
+### Packet captures and runtime scheduling
+
+Capture only the benchmark port at both the leader and the impaired
+follower's virtual interfaces. A separate container in each node's
+network namespace keeps the capture running when the voter process
+is paused. Limit the snapshot to the transport and Skiff headers;
+parse append ranges offline and count repeated entry indexes per
+destination. Separate interface arrival, UDP receive-buffer drops,
+contiguous accepted progress, and durable progress. Use TCP advertised
+windows and TCP sequence-space overlap as transport signals, distinct
+from Skiff's Raft ACKs.
+
+The initial file-backed capture altered the multicast timing enough to
+invalidate it as a performance baseline. The repeat captures write
+to VM memory and collect files after all voters apply. On diagnostic
+builds, the runtime samples one turn per 128, summarizes every
+250 ms, and measures heartbeat work separately. These are sampled wall
+times subject to descheduling, not CPU profiles; the high-level
+phases include any nested core or transport work they invoke.
+
+The initial clean UDP-unicast capture is sufficient to establish
+amplification without visible delivery loss: of 56.80M leader data
+entry occurrences, 25.60M were the four intended copies of 6.40M
+commands and 31.20M (55%) were repeated indexes at the same
+destination. All 325,014 captured leader data datagrams to voter 5
+matched its interface capture, and every voter reported zero
+UDP receive-buffer drops. This establishes traffic amplification in
+the application, independently of a slow follower or multicast.
+The initial paused TCP trace shows the opposite receiver behavior:
+voter 5 sent 39 zero-window packets on the leader-to-follower
+TCP connection over about 202 ms. The kernel made the receiver's
+capacity visible to that peer even while the voter process was stopped.
+
+The RAM-backed multicast repeat paired all 301,783 leader append
+datagrams with copies at the paused follower's interface, with no
+reported capture drops. Of 13.09M transmitted entry occurrences,
+6.69M (51%) repeated indexes. Voter 5 still reported 6,531 UDP
+receive-buffer errors, and its durable gap grew by roughly 276k
+entries/s during the remaining offer. Interface delivery therefore
+did not imply socket admission or useful log progress. All five
+applied 6.4M by 11.76 s. These are Docker VM interface observations,
+not physical wire measurements.
+
+Without interface capture, the lightly sampled clean unicast run
+at a 1,000 Mbps pacing target took 24.05 s for full apply. In the
+8 s offer it reported a peak sampled outbound queue of 12.09 MB,
+about 3.1 ms mean wall time per heartbeat call, and no writer gate
+in sampled leader receive turns. The leader's main thread spent
+roughly 0.20 s runnable but waiting for CPU in the measured offer
+interval. In the packet capture the leader sent about 615 Mbps of
+virtual-interface traffic during offering, despite the pacing target.
+Between seconds 1 and 8, the median gap between leader data
+datagrams was 3.8 µs, but the 99th percentile was 375 µs. This is
+bursty pacing, not a steady link clock; the long gaps include
+intentional batch spacing as well as application and scheduler delay.
+These measurements separate configured pacing, actual traffic, and
+useful goodput.
+
+For the measured offer, four copies of just the 32-byte commands
+already require 819.2 Mbps. At the observed 615 Mbps, even a perfect
+loss-recovery policy could not sustain 800k/s on this unicast run;
+it also needs the scheduler to make more of the configured send
+budget available. That calculation ignores headers and is a lower
+bound on the required rate.
+
+A separate unpaced unicast run applied everywhere by 16.16 s and
+handed off 977 MB, versus 1,842 MB in the paced diagnostic run.
+It also generated receive-buffer drops; the leader's maximum
+heartbeat lateness rose from about 2 ms to 31 ms during offering and
+213 ms during drain. Removing pacing trades a deep send queue for
+bursts and long runtime turns in this setup.
+
+### UDP-unicast progress probes
+
+The first benchmark-only change used one empty append instead of
+bulk replay when a peer showed fresh contiguous receive or durable
+progress. With the same 1,000 Mbps pacing and sparse tracing, the
+clean run fell from 24.05 s and 1,842 MB to 10.01 s and 845 MB.
+It failed the pause test: four voters applied 6.4M entries, but
+the paused voter reached only 1.90M at the 150 s drain watchdog.
+After the leader finished, the follower advanced about 2,300/s,
+with barely any accepted-to-durable backlog. That is consistent
+with a 2 KiB exact-repair allowance every 20 ms for 32-byte commands.
+The trickle refreshed the probe shortcut often enough to displace
+bulk service. A progress check must not treat a stream of small
+gap repairs as evidence that the receiver can catch up.
+
+A second benchmark-only variant required at least 512 newly observed
+entries since the previous retry and allowed the probe only if the
+peer's eligible repair window reached leader commit. Otherwise it
+kept normal replay. This threshold was chosen to distinguish steady
+progress from small exact repairs in this workload.
+
+| UDP unicast at 1,000 Mbps, 800k/s for 8 s | All five applied 6.4M | Leader encoded handoff |
+| --- | ---: | ---: |
+| Original, clean (no capture, sparse tracing) | 24.05 s | 1,842 MB |
+| Progress-only probe, clean | 10.01 s | 845 MB |
+| Progress-only probe, pause | Incomplete at watchdog | 713 MB |
+| Progress threshold and window guard, clean | 9.79 s | 845 MB |
+| Progress threshold and window guard, 199–208 ms pause (two runs) | 12.79–13.09 s | 962–963 MB |
+
+The initial paused UDP-unicast capture completed in 24.30 s and
+handed off 1,839 MB; the captured TCP pause control completed in
+8.81 s and handed off 916 MB. The captured and uncaptured timings
+are separate controls. The guarded prototype reduced amplification
+without stranding the paused voter in either repeat, but did not
+beat the TCP pause control. Neither probe variant is enabled in
+production; the follow-up is bounded per-peer tracking of actual
+repair attempts and receive credit rather than a workload-specific
+progress threshold.
 
 ### Test matrix
 
