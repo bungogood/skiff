@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use crc32c::crc32c;
 use skiff_core::{Entry, LogIndex};
 
@@ -12,13 +12,15 @@ const SEGMENT_HEADER_LEN_U32: u32 = 4096;
 pub(crate) const HEADER_SLOT_BYTES: usize = 128;
 const SEGMENT_MAGIC: &[u8; 8] = b"SKIFFWAL";
 const SEGMENT_VERSION: u32 = 2;
+const BLOCK_SEGMENT_VERSION: u32 = 3;
 const RECORD_MAGIC: &[u8; 4] = b"SKR1";
 const RECORD_HEADER_BYTES: usize = 28;
 const RECORD_TRAILER_BYTES: usize = 4;
 pub(crate) const MIN_RECORD_BYTES: usize = RECORD_HEADER_BYTES + RECORD_TRAILER_BYTES;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct SegmentHeader {
+    pub(crate) blocks: bool,
     pub(crate) id: u64,
     pub(crate) first_index: LogIndex,
     pub(crate) capacity: u64,
@@ -32,7 +34,12 @@ pub(crate) struct SegmentHeader {
 pub(crate) fn encode_header_slot(header: SegmentHeader) -> [u8; HEADER_SLOT_BYTES] {
     let mut bytes = [0_u8; HEADER_SLOT_BYTES];
     bytes[0..8].copy_from_slice(SEGMENT_MAGIC);
-    bytes[8..12].copy_from_slice(&SEGMENT_VERSION.to_be_bytes());
+    let version = if header.blocks {
+        BLOCK_SEGMENT_VERSION
+    } else {
+        SEGMENT_VERSION
+    };
+    bytes[8..12].copy_from_slice(&version.to_be_bytes());
     bytes[12..16].copy_from_slice(&SEGMENT_HEADER_LEN_U32.to_be_bytes());
     bytes[16..24].copy_from_slice(&header.id.to_be_bytes());
     bytes[24..32].copy_from_slice(&header.first_index.to_be_bytes());
@@ -67,20 +74,22 @@ pub(super) fn decode_segment_headers(
         (None, None) => Err(Error::corruption(
             path,
             0,
-            "no valid version 2 segment header generation",
+            "no valid segment header generation",
         )),
     }
 }
 
 fn decode_header_slot(bytes: &[u8]) -> Option<SegmentHeader> {
+    let version = read_u32(&bytes[8..12]);
     if &bytes[0..8] != SEGMENT_MAGIC
-        || read_u32(&bytes[8..12]) != SEGMENT_VERSION
+        || ![SEGMENT_VERSION, BLOCK_SEGMENT_VERSION].contains(&version)
         || read_u32(&bytes[12..16]) != SEGMENT_HEADER_LEN_U32
         || read_u32(&bytes[76..80]) != crc32c(&bytes[..76])
     {
         return None;
     }
     Some(SegmentHeader {
+        blocks: version == BLOCK_SEGMENT_VERSION,
         id: read_u64(&bytes[16..24]),
         first_index: read_u64(&bytes[24..32]),
         capacity: read_u64(&bytes[32..40]),
@@ -96,7 +105,7 @@ pub(super) fn record_len(entry: &Entry) -> Result<u32, Error> {
     wal_record_bytes(entry.command.len()).ok_or(Error::RecordTooLarge { index: entry.index })
 }
 
-/// Encoded WAL record bytes, including its checksum and alignment padding.
+/// Uncompressed WAL record bytes, including its checksum and alignment padding.
 /// Returns `None` if the record length cannot be represented on disk.
 #[must_use]
 pub fn wal_record_bytes(command_bytes: usize) -> Option<u32> {
@@ -127,7 +136,7 @@ pub(super) fn encode_record(entry: &Entry, length: u32, output: &mut Vec<u8>) ->
 pub(super) fn decode_record(
     path: &Path,
     offset: u64,
-    record: Vec<u8>,
+    mut record: Bytes,
 ) -> Result<(Entry, u32), Error> {
     let index = read_u64(&record[8..16]);
     let term = read_u64(&record[16..24]);
@@ -143,11 +152,13 @@ pub(super) fn decode_record(
     if record.len() - (crc_offset + 4) >= 8 {
         return Err(Error::corruption(path, offset, "invalid record padding"));
     }
+    record.truncate(crc_offset);
+    record.advance(RECORD_HEADER_BYTES);
     Ok((
         Entry {
             index,
             term,
-            command: Bytes::from(record).slice(RECORD_HEADER_BYTES..crc_offset),
+            command: record,
         },
         checksum,
     ))
@@ -189,7 +200,7 @@ mod tests {
         encode_record(&entry, record_len(&entry).unwrap(), &mut record);
         let expected_pointer = record[RECORD_HEADER_BYTES..].as_ptr();
 
-        let (decoded, _) = decode_record(Path::new("segment.wal"), 4096, record).unwrap();
+        let (decoded, _) = decode_record(Path::new("segment.wal"), 4096, record.into()).unwrap();
 
         assert_eq!(decoded, entry);
         assert_eq!(decoded.command.as_ptr(), expected_pointer);

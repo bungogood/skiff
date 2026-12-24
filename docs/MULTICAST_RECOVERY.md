@@ -1454,6 +1454,34 @@ ceiling or recovery-time budget for Raft.
 
 Raw probe log: `/var/tmp/skiff-venera-QKMdDu/wal-block-1798105607.log`.
 
+#### Live WAL LZ4
+
+`wal_compression = "lz4"` under `[performance]` enables the
+version 3 block-capable WAL for new writes. It is independent
+of `append_compression`, which controls replication frames.
+The default is `"off"`. The current binary reads both WAL
+versions; enabling compression on an existing version 2 WAL
+starts a new segment. Turning it off stops writing compressed
+blocks but does not convert existing segments. Older binaries
+cannot open a directory that contains a version 3 segment.
+
+The writer groups existing encoded records into blocks up to
+256 records and 256 KiB, without crossing a sparse history index
+boundary. If the LZ4 envelope would not save bytes, it writes
+the original records. Checkpoint batch checksums and durable ACKs
+still cover the same logical entries; there is no new sync on
+the normal append path. Recovery and indexed history validate
+the block before decompressing. A suffix cut inside a block
+stages a copy of the segment's retained prefix and publishes it
+under the crash-recoverable truncation intent. This rare path
+can copy up to a segment; the normal append path does not copy it.
+
+The live A/B holds three voters, workload, wire LZ4, sender
+budget, and window settings fixed. It records applied progress,
+bytes in the durable segment prefixes (excluding preallocation),
+whole-device writes, CPU, and warm WAL open time. These bytes are
+distinct from the queue's conservative uncompressed WAL budget.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a

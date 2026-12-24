@@ -106,6 +106,14 @@ pub struct Config {
     pub prepare_at_percent: u8,
 }
 
+/// Encoding for newly written WAL data. Older segments remain readable.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WalCompression {
+    #[default]
+    Off,
+    Lz4,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {

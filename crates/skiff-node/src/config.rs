@@ -111,7 +111,8 @@ impl Default for Timing {
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
     pub(crate) multicast_repair: MulticastRepair,
-    pub(crate) append_compression: AppendCompression,
+    pub(crate) append_compression: Compression,
+    pub(crate) wal_compression: Compression,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
     pub(crate) uncommitted_bytes: NonZeroU64,
@@ -128,7 +129,7 @@ pub(crate) struct Performance {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum AppendCompression {
+pub(crate) enum Compression {
     Off,
     Lz4,
 }
@@ -147,7 +148,8 @@ impl Default for Performance {
         Self {
             replicate_before_sync: false,
             multicast_repair: MulticastRepair::Periodic,
-            append_compression: AppendCompression::Off,
+            append_compression: Compression::Off,
+            wal_compression: Compression::Off,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
             uncommitted_bytes: NonZeroU64::new(256 * 1024).unwrap(),
@@ -503,7 +505,7 @@ mod tests {
         assert!(config.performance.wal_batch_submissions);
         assert_eq!(
             config.performance.append_compression,
-            super::AppendCompression::Lz4
+            super::Compression::Lz4
         );
         assert_eq!(config.performance.replication_window.get(), 524_288);
         assert_eq!(config.performance.wal_queue_entries.get(), 524_288);

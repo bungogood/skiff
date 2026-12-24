@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use crc32c::crc32c_append;
 use skiff_core::{Entry, LogIndex};
 
@@ -13,8 +14,10 @@ use super::format::{
     decode_record, decode_record_len, decode_segment_header, decode_segment_headers,
     encode_header_slot,
 };
+use super::{block, history::INDEX_STRIDE};
 
 pub(super) struct ActiveSegment {
+    pub(super) blocks: bool,
     pub(super) id: u64,
     pub(super) first_index: LogIndex,
     pub(super) file: File,
@@ -60,8 +63,10 @@ pub(super) fn activate(
     directory: &Path,
     first_index: LogIndex,
     capacity: u64,
+    blocks: bool,
 ) -> Result<(ActiveSegment, u64), Error> {
     let header = encode_header_slot(SegmentHeader {
+        blocks,
         id: prepared.id,
         first_index,
         capacity,
@@ -79,6 +84,7 @@ pub(super) fn activate(
     sync_directory(directory)?;
     Ok((
         ActiveSegment {
+            blocks,
             id: prepared.id,
             first_index,
             file: prepared.file,
@@ -116,6 +122,7 @@ pub(super) fn recover<T: Default>(
         && previous.id == latest.id
         && previous.first_index == latest.first_index
         && previous.capacity == latest.capacity
+        && previous.blocks == latest.blocks
         && previous.write_offset == latest.batch_start
         && previous.durable_index < latest.durable_index
     {
@@ -154,30 +161,38 @@ fn read_prefix(
     let mut batch_crc = 0;
     let mut expected = header.first_index;
     file.seek(SeekFrom::Start(offset))?;
+    let mut reader = RecordReader::default();
 
     while offset < header.write_offset {
-        let (entry, checksum, end) = read_record(file, path, offset, header.write_offset)?;
+        let record = reader.read(file, path, offset, header.write_offset, header.blocks)?;
         if offset >= header.batch_start {
-            batch_crc = crc32c_append(batch_crc, &checksum.to_be_bytes());
-        } else if end > header.batch_start {
+            batch_crc = crc32c_append(batch_crc, &record.checksum.to_be_bytes());
+        } else if record.block.end > header.batch_start {
             return Err(Error::corruption(
                 path,
                 offset,
                 "checkpoint splits a record",
             ));
         }
-        if entry.index != expected {
+        if record.entry.index != expected {
             return Err(Error::corruption(
                 path,
                 offset,
                 "record index is not contiguous",
             ));
         }
-        visit(offset, &entry);
+        if expected.is_multiple_of(INDEX_STRIDE) && record.block.prefix_entries != 0 {
+            return Err(Error::corruption(
+                path,
+                offset,
+                "LZ4 block crosses a WAL index boundary",
+            ));
+        }
+        visit(offset, &record.entry);
         expected = expected
             .checked_add(1)
             .ok_or_else(|| Error::corruption(path, offset, "record index is exhausted"))?;
-        offset = end;
+        offset = record.next;
     }
     let recovered_index = expected - 1;
     if offset != header.write_offset || recovered_index != header.durable_index {
@@ -197,29 +212,113 @@ fn read_prefix(
     Ok(())
 }
 
-pub(super) fn read_record(
-    file: &mut impl Read,
-    path: &Path,
-    offset: u64,
-    limit: u64,
-) -> Result<(Entry, u32, u64), Error> {
-    let mut prefix = [0_u8; 8];
-    file.read_exact(&mut prefix)?;
-    let Some(total) = decode_record_len(prefix) else {
-        return Err(Error::corruption(path, offset, "bad record magic"));
-    };
-    let end = offset
-        .checked_add(total as u64)
-        .filter(|&end| end <= limit)
-        .ok_or_else(|| Error::corruption(path, offset, "record exceeds segment prefix"))?;
+#[derive(Clone, Copy)]
+pub(super) struct BlockPosition {
+    pub end: u64,
+    pub prefix_entries: u32,
+}
+
+pub(super) struct Record {
+    pub entry: Entry,
+    checksum: u32,
+    pub block: BlockPosition,
+    pub next: u64,
+}
+
+#[derive(Default)]
+pub(super) struct RecordReader {
+    plain: Bytes,
+    end: u64,
+    remaining: u32,
+    prefix_entries: u32,
+}
+
+impl RecordReader {
+    pub fn read(
+        &mut self,
+        file: &mut impl Read,
+        path: &Path,
+        offset: u64,
+        limit: u64,
+        blocks: bool,
+    ) -> Result<Record, Error> {
+        if self.remaining == 0 {
+            let mut prefix = [0; 8];
+            file.read_exact(&mut prefix)?;
+            if blocks && &prefix[..4] == block::MAGIC {
+                let mut bytes = [0; block::HEADER_BYTES];
+                bytes[..8].copy_from_slice(&prefix);
+                file.read_exact(&mut bytes[8..])?;
+                let header = block::Header::decode(path, offset, &bytes)?;
+                self.end = header.end(offset, limit, path)?;
+                self.plain = block::read(file, path, offset, &header)?;
+                self.remaining = header.entries;
+                self.prefix_entries = 0;
+            } else {
+                let total = record_length(prefix, path, offset)?;
+                let end = offset
+                    .checked_add(total as u64)
+                    .filter(|&end| end <= limit)
+                    .ok_or_else(|| {
+                        Error::corruption(path, offset, "record exceeds segment prefix")
+                    })?;
+                let mut record = vec![0; total];
+                record[..8].copy_from_slice(&prefix);
+                file.read_exact(&mut record[8..])?;
+                let (entry, checksum) = decode_record(path, offset, record.into())?;
+                return Ok(Record {
+                    entry,
+                    checksum,
+                    block: BlockPosition {
+                        end,
+                        prefix_entries: 0,
+                    },
+                    next: end,
+                });
+            }
+        }
+
+        let prefix = self
+            .plain
+            .get(..8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                Error::corruption(path, offset, "LZ4 block ends before record prefix")
+            })?;
+        let total = record_length(prefix, path, offset)?;
+        if total > self.plain.len() {
+            return Err(Error::corruption(path, offset, "record exceeds LZ4 block"));
+        }
+        let (entry, checksum) = decode_record(path, offset, self.plain.split_to(total))?;
+        let block = BlockPosition {
+            end: self.end,
+            prefix_entries: self.prefix_entries,
+        };
+        self.prefix_entries += 1;
+        self.remaining -= 1;
+        let next = if self.remaining == 0 {
+            // A suffix cut may leave unreferenced records in the physical block.
+            self.plain = Bytes::new();
+            self.end
+        } else {
+            offset
+        };
+        Ok(Record {
+            entry,
+            checksum,
+            block,
+            next,
+        })
+    }
+}
+
+fn record_length(prefix: [u8; 8], path: &Path, offset: u64) -> Result<usize, Error> {
+    let total = decode_record_len(prefix)
+        .ok_or_else(|| Error::corruption(path, offset, "bad record magic"))?;
     if total < MIN_RECORD_BYTES || !total.is_multiple_of(8) {
         return Err(Error::corruption(path, offset, "invalid record length"));
     }
-    let mut record = vec![0_u8; total];
-    record[..8].copy_from_slice(&prefix);
-    file.read_exact(&mut record[8..])?;
-    let (entry, checksum) = decode_record(path, offset, record)?;
-    Ok((entry, checksum, end))
+    Ok(total)
 }
 
 pub(super) fn stabilize(file: &mut File, recovered: SegmentHeader) -> Result<(), Error> {

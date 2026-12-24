@@ -6,7 +6,7 @@ use std::path::Path;
 use skiff_core::{Entry, HardState, LogIndex, Node, NodeId, RecoveredState, RecoveryError};
 
 use crate::fs::sync_directory;
-use crate::{Config, Error, HardStateStore, PreparedLog, SegmentedWal, Storage};
+use crate::{Config, Error, HardStateStore, PreparedLog, SegmentedWal, Storage, WalCompression};
 
 const MANIFEST_FILE_NAME: &str = "storage.manifest";
 const MANIFEST_PREP_FILE_NAME: &str = "storage.manifest.prep";
@@ -27,6 +27,19 @@ impl FileStorage {
     /// corruption failures. An initialized directory missing its hard state
     /// or committed WAL segments is rejected rather than treated as a new node.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
+        Self::open_with_compression(directory, config, WalCompression::Off)
+    }
+
+    /// Opens durable storage with the given encoding for new WAL writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::open`].
+    pub fn open_with_compression(
+        directory: impl AsRef<Path>,
+        config: Config,
+        compression: WalCompression,
+    ) -> Result<Self, Error> {
         let directory = directory.as_ref().to_path_buf();
         let initialized = read_manifest(&directory)?;
         if initialized && !crate::wal::has_committed_segments(&directory)? {
@@ -38,7 +51,7 @@ impl FileStorage {
         } else {
             HardStateStore::open(&directory)?
         };
-        let wal = SegmentedWal::open_indexed(&directory, config)?;
+        let wal = SegmentedWal::open_indexed(&directory, config, compression)?;
         if !initialized {
             publish_manifest(&directory)?;
         }

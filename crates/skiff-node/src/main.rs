@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{AppendCompression, MulticastRepair, NodeConfig, Transport};
+use config::{Compression, MulticastRepair, NodeConfig, Transport};
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
-use skiff_storage::{Config, FileStorage};
+use skiff_storage::{Config, FileStorage, WalCompression};
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
 
@@ -33,7 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
-    let storage = FileStorage::open(&config.data_dir, Config::default())?;
+    let storage = open_storage(&config)?;
     let mut node = storage
         .recover_node(config.node_id, peers.keys().copied())?
         .with_replication_window(config.performance.replication_window)
@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             heartbeat_interval: config.heartbeat_interval(),
             transport_profile: profile,
             replicate_before_sync: config.performance.replicate_before_sync,
-            append_compression: config.performance.append_compression == AppendCompression::Lz4,
+            append_compression: config.performance.append_compression == Compression::Lz4,
         },
         telemetry.clone(),
     )?;
@@ -123,6 +123,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime.application().applied_index(),
     );
     Ok(())
+}
+
+fn open_storage(config: &NodeConfig) -> Result<FileStorage, skiff_storage::Error> {
+    let compression = match config.performance.wal_compression {
+        Compression::Off => WalCompression::Off,
+        Compression::Lz4 => WalCompression::Lz4,
+    };
+    FileStorage::open_with_compression(&config.data_dir, Config::default(), compression)
 }
 
 fn open_tcp_repair(
