@@ -1482,6 +1482,47 @@ bytes in the durable segment prefixes (excluding preallocation),
 whole-device writes, CPU, and warm WAL open time. These bytes are
 distinct from the queue's conservative uncompressed WAL budget.
 
+All ten measured trials on Venera applied the full target
+on all three voters and reopened the leader's WAL. The
+table pairs runs by repeat; order was reversed in the
+second repeat. All offers lasted 60 s.
+
+| Command / offer | Run | All applied (s), off → LZ4 | User MB/s, off → LZ4 | Whole-device writes (GB), off → LZ4 |
+| --- | --- | ---: | ---: | ---: |
+| 128 B / 800k/s | 1 | 85.45 → 75.81 | 71.90 → 81.05 | 23.44 → 10.10 |
+| 128 B / 800k/s | 2 | 124.72 → 65.95 | 49.26 → 93.16 | 23.48 → 10.11 |
+| 256 B / 450k/s | 1 | 91.71 → 89.96 | 75.37 → 76.83 | 23.77 → 9.84 |
+| 256 B / 450k/s | 2 | 116.12 → 91.78 | 59.53 → 75.31 | 23.77 → 9.85 |
+| 256 B / 450k/s | 3 s voter pause | 113.62 → 65.86 | 60.84 → 104.96 | 23.77 → 9.86 |
+
+The compressed WALs held **9.64 GB** instead of **23.04 GB**
+for 128-byte commands and **9.39 GB** instead of **23.33 GB**
+for 256-byte commands across all three voters. Each voter
+used three committed segments instead of eight. Whole-device
+writes dropped **57–59%**. Across the four clean pairs,
+aggregate process CPU through target application rose **19–26%**;
+warm leader WAL open rose from **3.39–3.49 to 3.89–3.92 s**
+for 128-byte entries and from **2.80–2.86 to 3.66–3.67 s**
+for 256-byte entries. The restart metric includes rebuilding
+the WAL's sparse index and stabilizing its last checkpoint;
+it is not time to rejoin the cluster.
+
+Completion improved in all five pairs, but no trial fully
+sustained its stated offer for the whole minute. In the pause
+pair, the compressed run had admitted more work during the
+pause: its sampled peak gap was 1.14M entries versus 217k
+without compression. The gaps took about 4.0 and 1.5 s
+respectively to settle below 100k. The total completion win
+in that pair does not demonstrate quicker catch-up for an
+equal gap. Results are for the compressible synthetic
+payload on one shared NVMe; keep the setting opt-in while
+validating representative payloads and cold history reads.
+
+Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798108568.jsonl`.
+Grafana: [128-byte off](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798109272-paper-live-wal-128-off-48m-udp-r2-800000ps-60s-drain%2Fskiff-node&from=1798109272000&to=1798109410000),
+[128-byte LZ4](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798109194-paper-live-wal-128-lz4-48m-udp-r2-800000ps-60s-drain%2Fskiff-node&from=1798109194000&to=1798109272000),
+and [256-byte LZ4 pause](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798109535-paper-live-wal-256-lz4-pause-27m-udp-r1-450000ps-60s-drain%2Fskiff-node&from=1798109535000&to=1798109610000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
