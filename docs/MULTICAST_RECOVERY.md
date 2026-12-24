@@ -694,6 +694,15 @@ pacer and spent 349 MB on shared gap repair alone. This makes
 the pace cap and repair overhead candidates for the multicast
 limit; the comparison does not separate them.
 
+The time series distinguishes the slowdowns: TCP held about
+1.40M commits/s at 20–40 s with 5.3 ms mean leader WAL sync,
+then fell to 464k/s at 50–60 s while sync rose to 30.9 ms.
+Multicast's leader held about 398 Mb/s of encoded handoff from
+20 s through the drain, with a nonempty paced queue, no observed
+paced-queue drops and mean sync near 5.1 ms. The leader's paced
+egress was constraining that multicast run; this was an on-box
+software limit, not a measurement of Ethernet bandwidth.
+
 Grafana: [1.2M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076393-tcp-ramp-1200000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076393374&to=1798076456618),
 [1.2M UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076329-udp-ramp-1200000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076329050&to=1798076392295),
 [1.4M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076458-tcp-ramp-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076457996&to=1798076543946),
