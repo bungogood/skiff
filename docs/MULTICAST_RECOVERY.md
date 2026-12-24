@@ -2229,6 +2229,27 @@ with zero UDP receive-buffer drops, 24–30 ms drain,
 and about 67.2 CPU-s total. This still served the full
 offer and does not locate the ceiling.
 
+A fixed 2.4 Gb/s pace capacity search confirmed
+1.7M commands/s (435.17 MB/s) twice. All 102M commands
+applied on each voter in about 60.005 s. At 1.8M/s
+(460.8 MB/s offered), the cluster delivered 442.66 MB/s
+including 2.46 s of drain and applied 95.85% of the
+final-third offer. All trials completed with zero UDP
+receive-buffer drops.
+
+During the final 20 s of the overloaded run, the
+leader's median outbound queue was 2.28 MB and mean
+oldest-frame age at socket handoff was 10.87 ms, versus
+0.12 MB and 0.59 ms at the confirmed rate. Mean WAL
+syncs, at 0.25–0.27 ms, were no longer than at the
+confirmed rate. The leader handed off about 209 MB/s
+of live bytes over that overloaded window. These
+observations point at sender queue service rather than
+the SSD. This does not distinguish the byte pacer itself
+from runtime wakeup or burst scheduling.
+
+Capacity archive: `capacity-1798153053168351039.jsonl`.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
