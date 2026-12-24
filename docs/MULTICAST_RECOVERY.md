@@ -916,6 +916,25 @@ problem independently of NVMe latency.
 [Threshold hold with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078670-pause-fake-hold-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078670651&to=1798078773732)
 and [selective-directed fake-storage control](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078773-pause-fake-directed-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078772946&to=1798078888966).
 
+Using the fixed handoff point with the same fake-storage
+workload, all five applied 96M entries in **68.21 s**, with
+5,821 pause-induced receive-buffer drops on voter 3. Its
+peak sampled durable gap was 94k. Every voter finished within
+0.15 s of the others; the remaining 8.21 s drain was chiefly
+an offer/admission backlog, not one lagging voter. The leader
+handed off 4.52 GB, including 3.17 GB live. After the pause,
+the leader averaged 1.36M commits/s and about 562 Mb/s handoff,
+so this still did not sustain 1.6M/s.
+[Fixed handoff with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078906-pause-fake-fence-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078906753&to=1798078977965).
+
+The recovery hold now also uses the live-send frontier known
+to the runtime. Probes advance through live batches accepted
+by the UDP socket or explicitly discarded by the bounded
+outbound queue, not just batches planned by Raft. A probe
+cannot declare socket receipt or make an entry durable. The
+explicit discard case ensures a dropped final live frame
+can still be requested when no later live packet is sent.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a

@@ -159,11 +159,11 @@ struct Outbound {
     kind: OutboundKind,
     logical_deliveries: usize,
     queued_at: Option<Instant>,
-    repair: Option<RepairRange>,
+    append_range: Option<AppendRange>,
 }
 
 #[derive(Clone, Copy)]
-struct RepairRange {
+struct AppendRange {
     term: Term,
     first: LogIndex,
     through: LogIndex,
@@ -897,7 +897,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             match &route {
                 AppendRoute::Peers(peers) => {
                     let repair =
-                        (track_repairs && kind == OutboundKind::GapRepair).then_some(RepairRange {
+                        (track_repairs && kind == OutboundKind::GapRepair).then_some(AppendRange {
                             term,
                             first,
                             through,
@@ -905,19 +905,20 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.route_unicast(peers, frame, kind, entries, repair)?;
                 }
                 AppendRoute::Group(group, kind) => {
-                    let repair = (track_repairs && *kind == OutboundKind::GapRepair).then_some(
-                        RepairRange {
-                            term,
-                            first,
-                            through,
-                        },
-                    );
-                    self.enqueue_packet_with_repair(
+                    let track = (track_repairs && *kind == OutboundKind::GapRepair)
+                        || (*kind == OutboundKind::MulticastLive
+                            && self.node.multicast_recovery_hold());
+                    let range = track.then_some(AppendRange {
+                        term,
+                        first,
+                        through,
+                    });
+                    self.enqueue_packet_with_range(
                         *group,
                         frame,
                         *kind,
                         entries * self.peers.len(),
-                        repair,
+                        range,
                     )?;
                 }
             }
@@ -932,16 +933,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         frame: Frame,
         kind: OutboundKind,
         entries: usize,
-        repair: Option<RepairRange>,
+        repair: Option<AppendRange>,
     ) -> Result<(), RuntimeError> {
         let Some((&last, others)) = recipients.split_last() else {
             return Ok(());
         };
         for &recipient in others {
             let destination = self.peer_address(recipient)?;
-            self.enqueue_packet_with_repair(destination, frame.clone(), kind, entries, repair)?;
+            self.enqueue_packet_with_range(destination, frame.clone(), kind, entries, repair)?;
         }
-        self.enqueue_packet_with_repair(self.peer_address(last)?, frame, kind, entries, repair)
+        self.enqueue_packet_with_range(self.peer_address(last)?, frame, kind, entries, repair)
     }
 
     fn queue_multicast(
@@ -1093,10 +1094,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn retire_sent(&mut self, sent: usize) {
         for outbound in self.outbound.drain(..sent) {
-            if let Some(repair) = outbound.repair {
-                let peer = self.sources.get(&outbound.destination).copied();
-                self.node
-                    .repair_handed_off(repair.term, peer, repair.first, repair.through);
+            if let Some(range) = outbound.append_range {
+                if outbound.kind == OutboundKind::MulticastLive {
+                    self.node.live_send_resolved(range.term, range.through);
+                } else {
+                    let peer = self.sources.get(&outbound.destination).copied();
+                    self.node
+                        .repair_handed_off(range.term, peer, range.first, range.through);
+                }
             }
         }
     }
@@ -1108,16 +1113,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         kind: OutboundKind,
         logical_deliveries: usize,
     ) -> Result<(), RuntimeError> {
-        self.enqueue_packet_with_repair(destination, frame, kind, logical_deliveries, None)
+        self.enqueue_packet_with_range(destination, frame, kind, logical_deliveries, None)
     }
 
-    fn enqueue_packet_with_repair(
+    fn enqueue_packet_with_range(
         &mut self,
         destination: SocketAddr,
         frame: Frame,
         kind: OutboundKind,
         logical_deliveries: usize,
-        repair: Option<RepairRange>,
+        append_range: Option<AppendRange>,
     ) -> Result<(), RuntimeError> {
         let heartbeat = kind.is_heartbeat();
         let urgent = self.udp_pacing.is_some()
@@ -1183,6 +1188,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
 
         let Some(next_bytes) = self.reserve_outbound(frame.len(), max_datagrams, max_bytes)? else {
+            if kind == OutboundKind::MulticastLive
+                && let Some(range) = append_range
+            {
+                self.node.live_send_resolved(range.term, range.through);
+            }
             return Ok(());
         };
         let next_logical_deliveries = self
@@ -1195,7 +1205,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             kind,
             logical_deliveries,
             queued_at,
-            repair,
+            append_range,
         };
         self.push_outbound(outbound, urgent, priority_repair);
         self.outbound_bytes = next_bytes;

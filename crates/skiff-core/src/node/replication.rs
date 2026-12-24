@@ -144,6 +144,7 @@ pub(super) struct LiveStream {
     // a current-term entry even if its inherited suffix exceeds a window.
     start: LogIndex,
     sent: LogIndex,
+    resolved_live: LogIndex,
     repaired_through: LogIndex,
 }
 
@@ -738,6 +739,18 @@ impl Node {
         }
     }
 
+    /// Records a live multicast frame that reached the UDP socket or was
+    /// explicitly discarded by the bounded send queue. A discarded range
+    /// can still be requested, including when it was the final live frame.
+    pub fn live_send_resolved(&mut self, term: Term, through: LogIndex) {
+        if term == self.hard_state.current_term
+            && let RoleState::Leader(_) = self.role
+            && let Some(live) = &mut self.multicast
+        {
+            live.resolved_live = live.resolved_live.max(through.min(live.sent));
+        }
+    }
+
     fn emit_selective_ranges(
         log: &LogState,
         term: Term,
@@ -1009,6 +1022,11 @@ impl Node {
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
+                let watermark = if live.hold_for_recovery {
+                    available.min(live.start.max(live.resolved_live))
+                } else {
+                    available
+                };
                 let mut ranges = Vec::new();
                 for (&peer, progress) in peers {
                     if live.selective && progress.probe_previous.is_none() {
@@ -1021,12 +1039,12 @@ impl Node {
                                 None,
                             ),
                         });
-                        if available > progress.match_index {
+                        if watermark > progress.match_index {
                             effects.push(Effect::Send {
                                 recipient: peer,
                                 message: Message::AppendProbe {
                                     term,
-                                    through: available,
+                                    through: watermark,
                                 },
                             });
                         }

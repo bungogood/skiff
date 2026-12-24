@@ -252,6 +252,13 @@ impl Node {
     }
 
     #[must_use]
+    pub fn multicast_recovery_hold(&self) -> bool {
+        self.multicast
+            .as_ref()
+            .is_some_and(|live| live.hold_for_recovery)
+    }
+
+    #[must_use]
     pub fn id(&self) -> NodeId {
         self.id
     }

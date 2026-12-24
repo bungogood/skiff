@@ -739,6 +739,40 @@ fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
 }
 
 #[test]
+fn recovery_probe_advertises_only_resolved_live_sends() {
+    let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());
+    for _ in 0..8 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 8,
+    });
+    let watermarks = |node: &mut Node| {
+        node.step(Event::HeartbeatTimeout)
+            .into_iter()
+            .filter_map(|effect| {
+                let Effect::Send {
+                    message: Message::AppendProbe { through, .. },
+                    ..
+                } = effect
+                else {
+                    return None;
+                };
+                Some(through)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(watermarks(&mut node).is_empty());
+    node.live_send_resolved(1, 4);
+    node.live_send_resolved(2, 8);
+    assert_eq!(watermarks(&mut node), [4, 4]);
+    node.live_send_resolved(1, 8);
+    assert_eq!(watermarks(&mut node), [8, 8]);
+    assert_eq!(node.commit_index(), 0);
+}
+
+#[test]
 fn selective_retry_waits_for_the_socket_batch_and_has_a_queue_deadline() {
     let mut node = elect(
         Node::new(1, [2, 3])
