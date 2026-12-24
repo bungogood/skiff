@@ -1849,6 +1849,15 @@ recovered with little repair traffic. The initial loss
 and the much larger repair amplification are separate
 effects to measure.
 
+The first range trace at 4 ms / 2 Gb/s caught both
+followers requesting entries 622,005–622,535, 0.832 s
+into the offer. Both namespace counters already showed
+29 UDP receive-buffer drops. The leader had handed off
+through entry 624,263 with no live-stream discontinuity
+recorded. This places the first observed gap after sender
+handoff and coincident with receive-queue overflow; the
+kernel counter alone does not map drops to entry indexes.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
