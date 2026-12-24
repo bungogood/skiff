@@ -1846,6 +1846,25 @@ at the matching durable index. The leader's live
 encoding, own WAL, quorum feedback, and repair were
 outside this timed path.
 
+Varying only the number of entries per sync in that
+probe left the packet boundaries and total user payload
+unchanged. Larger groups amortized sync cost:
+
+| Entries per sync | Syncs per follower | One follower (MB/s) | Two followers (MB/s) | Two-follower append mean per group (ms) | Two-follower sync mean per group (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 64 | 340.5 | 267.3 | 0.060 | 0.104–0.108 |
+| 1,024 | 16 | 484.3 | 407.4 | 0.245–0.246 | 0.141–0.153 |
+| 4,096 | 4 | 545.6 | 470.9 | 0.953–0.959 | 0.340–0.368 |
+
+For each of the two followers, total measured append time
+stayed near 3.8–3.9 ms, while time inside sync dropped
+from 6.7–6.9 ms to 1.4–1.5 ms. These are synchronous
+short-trial costs, not a prescription to raise production
+group sizes. The live 640k/s runs already averaged roughly
+3,300–3,400 entries per sync and include a third writer.
+The earlier raw disk control used independent 4 MiB writes
+with no WAL encoding, Raft, or network batch coordination.
+
 The transport-only loopback example delivered 300,000
 1 KiB packets to all four receivers. Selective multicast
 took 13.13 s and handed off 307 MB of data; TCP took
