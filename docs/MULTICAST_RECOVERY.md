@@ -2156,6 +2156,23 @@ control. The shorter wait raised total voter CPU to
 The 174.57 MB/s result shows that overflow is not
 necessary for a sustained slowdown on Venera.
 
+After raising the host `rmem_max` to 4 MiB, `ss`
+verified an 8 MiB effective receive limit on the two
+followers while the leader stayed at 416 KiB. At the
+256 MB/s offer the 416 KiB control completed at
+98.86 MB/s with 7,235 follower socket drops. The first
+8 MiB trial had no observed socket drops through
+118 s and no recorded repair handoff, but hit the
+runner's deadline at 28.76M of 60M commands. Its
+observed WAL checkpoint sync averaged about 67 ms
+across all three voters over a late 40 s window,
+versus about 5 ms in the earlier clean run. During
+the stall the sampled median leader outbound queue was
+empty and its durable and committed frontiers usually
+coincided. This trial shows a shared storage stall with
+the network out of the way. It is incomplete and does
+not provide a durable goodput number.
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
