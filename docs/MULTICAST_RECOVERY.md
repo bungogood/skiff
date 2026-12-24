@@ -2173,6 +2173,15 @@ coincided. This trial shows a shared storage stall with
 the network out of the way. It is incomplete and does
 not provide a durable goodput number.
 
+The next 8 MiB trial did finish all 60M commands, with
+zero socket drops, but took 305.85 s (50.22 MB/s including
+drain). During the offer, the whole NVMe device wrote about
+55–59 MB/s in sampled windows, average NVMe write completion
+was 23–24 ms, and `io.full` pressure accumulated for about
+48% of those windows. This locates a host storage slowdown
+without network loss. It does not distinguish SSD firmware
+or media behavior from filesystem and competing host I/O.
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
