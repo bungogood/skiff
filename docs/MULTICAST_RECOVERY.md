@@ -1797,6 +1797,23 @@ establishes a working storage stage at that offer, including
 payload verification; it does not include Raft, sockets,
 or an application state machine.
 
+Separate Chicago CPU controls on prebuilt 256-byte inputs
+measured 780 MB/s for LZ4 wire encoding, 3.16 GB/s for LZ4
+wire decoding, and 4.88 GB/s for the follower core with
+synthetic durability and no-op apply. Command generation
+alone reached 4.29 GB/s. These rates describe each stage
+in isolation. They do not include the leader's Raft work,
+application computation, or contention between stages.
+
+The transport-only loopback example delivered 300,000
+1 KiB packets to all four receivers. Selective multicast
+took 13.13 s and handed off 307 MB of data; TCP took
+52.70 s and handed off 1.23 GB, with no application-level
+repairs in either run. Both used roughly 23.3 MB/s of
+sender handoff, near the example's fixed allowance of 24
+packets per 1 ms tick. This is a fanout control at a
+bounded sender budget, not a raw local network limit.
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
