@@ -1775,6 +1775,28 @@ sync time was 0.12–0.17 ms. Receive-buffer drop counters
 were small compared with the number of repair packets and
 cannot explain the amplification on their own.
 
+The follower can discard a frame's entries even after UDP
+delivers it. The reorder buffer only keeps entries up to
+`min(replication_window, 256)` ahead of the contiguous
+tail. Entries beyond that range still advance the highest
+index observed. One hole can therefore trigger both a
+large range of discarded live data and a broad repair
+request, without a corresponding receive-buffer error.
+This is a candidate explanation for the measured repair
+amplification, not proof of what caused the first hole.
+
+First compare 1.2 and 2 Gb/s with the same binary, logical
+offer, WAL and wire settings, and sender queue limits.
+Then separate the sender's 32-frame pacing quantum from
+the configured byte rate and from heartbeat retry deferral.
+For the first divergent range, correlate sender handoff
+with follower socket dequeue and classify the entries as
+contiguous, retained ahead, discarded past the horizon,
+or duplicate. Count useful first repairs separately from
+duplicate or late repairs. These counters can use bounded
+labels; use a small triggered trace for indexes and
+timestamps instead of encoding indexes as metric labels.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
