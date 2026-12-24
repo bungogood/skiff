@@ -1672,6 +1672,7 @@ selective-recovery multicast, wire and WAL LZ4, and a
 | 750 | 84.00% | 73.75 | 156.19 | 651 | 0.44–0.46 |
 | 670 | 94.50% | 63.69 | 161.58 | 52 | 0.44–0.47 |
 | 600, repeat | 99.63% | 60.22 | 153.04 | 46 | 0.39–0.46 |
+| 640, after power cycle | 97.21% | 62.21 | 158.02 | 143 | 0.23 |
 
 Both 600k/s runs kept up in the final 20 s and applied all
 36M commands within 0.3 s of the offer's end. At the two
@@ -1703,7 +1704,10 @@ SSH returned after reboot. The private interface was
 administratively up under `ice`, but still had no carrier.
 A Vultr API halt/start cycle confirmed the host stopped and
 booted again; SSH returned and the private port still had
-no carrier.
+no carrier. The subsequent 640k/s run on the virtual bridge
+applied all 38.4M commands with the physical port still down.
+It applied 92.68% of the final 20 s offer in that window,
+so this run did not sustain its offered rate. [Grafana](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798114937-local-post-power-cycle-640000ps-60s-drain%2Fskiff-node&from=1798114937000&to=1798115001000).
 Raw test logs are `dpdk-smoke-1798113990.log`
 and `dpdk-fixed-1798114053.log` alongside the scale data.
 
