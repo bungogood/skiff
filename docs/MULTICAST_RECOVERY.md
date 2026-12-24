@@ -859,11 +859,12 @@ live-send hold to selective-directed repair. When the live tip
 is at least four replication windows beyond a follower that
 recently reported an advancing gap prefix, the leader stops
 extending the live stream so repair can use the existing pacer.
-The hold ends when the follower is close again or after four
+The current version records the live tip at the start of the
+hold and waits for that follower to reach it, or for four
 heartbeat ticks without a newer gap prefix. Repeated requests
-without progress do not renew it, so an unresponsive voter cannot
-hold the stream indefinitely. A heartbeat can resume the pending live tail even
-if the application offers no new commands.
+without progress do not renew it, so an unresponsive voter
+cannot hold the stream indefinitely. A heartbeat can resume the
+pending live tail even if the application offers no new commands.
 
 Live handoff already in the queue can still complete. This policy
 trades some healthy-voter throughput during catch-up for a chance
@@ -872,6 +873,32 @@ A deterministic test checks both resumption after catch-up and
 expiry when the same request is repeated. The matched Venera
 experiment uses a deliberate 150 ms pause of voter 3 during the
 offer so both policies have a recovery event to service.
+
+The first version, which released the hold once the gap was
+smaller than four replication windows, was tested against
+selective-directed repair at 1.6M/s offered for 60 s and a
+650 Mb/s pacer:
+
+| Policy | All five applied | Max sampled voter 3 durable gap | Leader handoff |
+| --- | ---: | ---: | ---: |
+| Selective-directed | 164.77 s | 58.22M | 8.65 GB |
+| Recovery hold, release at threshold | 125.61 s | 78k | 5.77 GB |
+
+The hold limited follower divergence but did not keep up with
+the offer. The NVMe baseline was already slower before the
+pause: its 5–14 s mean sync was 39.2 ms and the leader committed
+438k/s, versus 5.4 ms and 1.56M/s for the hold run. The 39 s
+completion difference therefore cannot be attributed to the
+policy alone. The hold run still sent about 416–418 Mb/s at
+20–50 s while all voters advanced at 785k/s, roughly twice the
+traffic needed for one live copy at that rate. Releasing at the
+threshold let new live data run ahead again before the follower
+could use it; the fixed handoff point removes that early
+release. A separate batched fake-storage comparison isolates
+recovery from the changing NVMe state.
+
+[Selective-directed control](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078342-pause-directed-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078342584&to=1798078510350)
+and [first recovery hold](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078512-pause-hold-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078512824&to=1798078641433).
 
 #### Estimating the sustainable offer
 

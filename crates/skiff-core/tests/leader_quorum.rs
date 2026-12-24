@@ -717,6 +717,12 @@ fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
         assert_eq!(node.peer_match_index(3), Some(0));
 
         if recovered {
+            node.step(ack(3, 24));
+            assert_eq!(
+                live_indexes(&node.step(Event::HeartbeatKeepalive)).count(),
+                0,
+                "the follower is closer but has not reached the live handoff fence"
+            );
             node.step(ack(3, 32));
         } else {
             for _ in 0..3 {

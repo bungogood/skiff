@@ -32,6 +32,7 @@ pub(super) struct PeerProgress {
     repair: Option<RepairAttempt>,
     recovery_prefix: Option<LogIndex>,
     recovery_ticks: u8,
+    recovery_fence: Option<LogIndex>,
     // Before the common prefix is known, probe one position at a time.
     probe_previous: Option<LogIndex>,
 }
@@ -58,6 +59,30 @@ impl RepairAttempt {
 }
 
 impl PeerProgress {
+    fn hold_live(&mut self, live_tip: LogIndex, window: LogIndex) -> bool {
+        if self.recovery_ticks == 0 {
+            self.recovery_fence = None;
+            return false;
+        }
+        let received = self
+            .match_index
+            .max(self.received_through)
+            .max(self.recovery_prefix.unwrap_or(0));
+        if let Some(fence) = self.recovery_fence {
+            // Once a hold starts, catch up to the fixed handoff point.
+            // Releasing at the entry threshold would keep overshooting
+            // the receiver's much smaller reorder window on every turn.
+            if received < fence {
+                return true;
+            }
+            self.recovery_fence = None;
+        } else if live_tip.saturating_sub(received) >= 4 * window {
+            self.recovery_fence = Some(live_tip);
+            return true;
+        }
+        false
+    }
+
     fn eligible(
         &self,
         log: &LogState,
@@ -931,6 +956,7 @@ impl Node {
                         repair: None,
                         recovery_prefix: None,
                         recovery_ticks: 0,
+                        recovery_fence: None,
                         probe_previous: (durable != 0).then_some(durable),
                     },
                 )
@@ -1023,11 +1049,12 @@ impl Node {
                 self.log
                     .window_tip(base, available.min(base.saturating_add(window)), bytes);
             let after = live.sent.max(live.start);
-            let recovering = live.hold_for_recovery
-                && peers.values().any(|peer| {
-                    let prefix = peer.match_index.max(peer.recovery_prefix.unwrap_or(0));
-                    peer.recovery_ticks != 0 && after.saturating_sub(prefix) >= 4 * window
-                });
+            let mut recovering = false;
+            if live.hold_for_recovery {
+                for peer in peers.values_mut() {
+                    recovering |= peer.hold_live(after, window);
+                }
+            }
             if after < through && !recovering {
                 for index in (after + 1)..=through {
                     effects.push(Effect::MulticastAppend(Self::append_message(
