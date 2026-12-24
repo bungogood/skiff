@@ -1615,6 +1615,45 @@ the sync-latency difference.
 
 Raw probe log: `/var/tmp/skiff-venera-QKMdDu/opaque-probe-1798110991.log`.
 
+##### 1 KiB commands and payload sensitivity
+
+Five on-box runs used three real voters on Venera's private bridge,
+selective UDP repair, a 2 Gb/s sender pacer, and LZ4 enabled independently
+on wire and WAL. Each 60 s offer cycled a 16 MiB corpus. The structured
+corpus used repeated rotated counters; the random corpus used seeded
+pseudorandom bytes. Both are synthetic endpoints for compressibility.
+User MB/s counts each command once at the slowest voter's apply frontier.
+
+| Corpus | Offer (MB/s) | Admitted / committed / slowest applied at 60 s (M) | Slowest applied over offer (MB/s) | Finish (s) | Goodput including drain (MB/s) | Leader handoff (GB) | Whole-device writes (GB) | UDP receive-buffer drops |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Structured | 102.4 | 4.109 / 4.107 / 4.102 | 70.0 | 93.11 | 66.0 | 1.58 | 4.03 | 533 |
+| Random | 102.4 | 2.037 / 2.034 / 2.027 | 34.6 | 171.88 | 35.7 | 18.29 | 19.78 | 39,588 |
+| Random | 153.6 | 1.615 / 1.612 / 1.581 | 27.0 | Incomplete | — | 14.78 | 17.53 | 41,173 |
+| Structured | 153.6 | 4.250 / 4.248 / 4.190 | 71.5 | 144.98 | 63.6 | 3.26 | 6.03 | 1,210 |
+| Structured | 204.8 | 4.306 / 4.303 / 4.191 | 71.5 | 168.48 | 72.9 | 4.63 | 8.04 | 2,212 |
+
+The structured offers all applied 4.10–4.19M commands by 60 s.
+Higher offers mostly accumulated backlog before admission: the gap
+between leader admission and slowest apply accounted for at most 115k
+commands at 60 s. None of these runs matched the earlier 108.4 MB/s
+one-minute result with 256-byte commands.
+
+At the matched 102.4 MB/s offer, random commands used 6.25 GB of WAL per
+voter versus 1.19 GB for structured commands, and 97.4 versus 43.1 total
+voter CPU-s through apply. Leader handoff grew 11.6×, more than the 5.3×
+increase in WAL size, while receive drops rose. The handoff includes
+retransmissions and control frames. Mean sync latency across individual
+voters was 4.1–4.3 ms in the random run and 7.2–8.7 ms in the structured
+run, so worse mean sync latency alone cannot explain the random result.
+The random run at 153.6 MB/s stopped with only 5.34M of 9M commands
+applied at the slowest voter; its byte and drop counters cover a partial
+run. These results motivate measuring random payloads, repair bytes, and
+per-voter storage service separately on the rented private network.
+
+Raw campaign: `venera:/var/tmp/skiff-venera-QKMdDu/campaign-1798111687.jsonl`.
+Grafana: [matched structured](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798111687-paper-payload-1024-structured-6m-udp-r1-100000ps-60s-drain%2Fskiff-node&from=1798111687000&to=1798111781500),
+[matched random](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798111787-paper-payload-1024-random-6m-udp-r1-100000ps-60s-drain%2Fskiff-node&from=1798111787000&to=1798111959900).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
