@@ -799,6 +799,27 @@ history-related work. This sample identifies replay-path CPU costs,
 not their causal contribution or kernel hot spots.
 [1.8M stress run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077616-udp-perf650-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077616175&to=1798077738834).
 
+The profile is a flat, combined **userspace cycle** sample of the
+leader and voter 2, not a wall-time breakdown. `queue_effects`
+dispatches ordinary Raft effects as well as repair: it handles
+persistence submissions, apply, and batching/queueing outbound
+frames. Its 15.5% share is therefore not a measurement of the
+repair scheduler alone. `accept_next_append` is receiver-side
+work; `propose` is leader-side. The old report did not preserve
+separate per-process sample counts.
+
+The history telemetry independently shows what changed after
+the loss. At 20 s the leader had loaded no cold WAL pages and
+already handed off about 217 MB beyond live data. By 40 s it
+had loaded 32.5k cold pages, and by the end it had loaded 383k,
+spending 7.3 s inside page loads. This is time on the history
+read path, not necessarily device wait: the file reads can hit
+the kernel page cache and also parse records and clone buffers.
+It accounts for part of the long drain. The profile suggests
+reducing repair work before materializing append effects and
+reading cold history, rather than treating the top symbol as a
+standalone optimization target.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
