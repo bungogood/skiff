@@ -1366,6 +1366,44 @@ commands, compare 500k/s for the same 64 MB/s of user data
 and 800k/s for the same 384 MB/s of WAL records. User
 goodput counts each command once and includes the drain.
 
+All nine three-voter trials finished. The WAL was
+uncompressed and the transport used LZ4. The UDP pacer
+was 650 Mb/s. Actual user goodput varied with the storage
+service state even at the same nominal WAL load.
+
+| Command bytes | Offered entries/s | Transport | WAL preparation | All applied (s) | User MB/s | Leader GB |
+| ---: | ---: | --- | --- | ---: | ---: | ---: |
+| 32 | 2.0M | Selective UDP | Inline | 60.22 | 63.77 | 2.07 |
+| 128 | 500k | Selective UDP | Inline | 87.47 | 43.90 | 1.74 |
+| 128 | 500k | TCP | Inline | 60.20 | 63.79 | 3.49 |
+| 128 | 800k | Selective UDP | Inline | 87.62 / 100.21 | 70.12 / 61.31 | 2.75 / 2.75 |
+| 128 | 800k | Selective UDP | Ahead | 69.86 / 139.37 | 87.95 / 44.08 | 2.76 / 2.75 |
+| 128 | 800k | TCP | Inline | 126.62 | 48.52 | 7.98 |
+| 128 | 1.0M | Selective UDP | Inline | 128.97 | 59.55 | 3.46 |
+
+The best 128-byte run applied **6.144 GB in 69.86 s**
+(87.95 MB/s), with 40.66M of 48M entries applied by all
+voters at offer end. That is higher completion goodput
+than the 32-byte run, but did not sustain the 102.4 MB/s
+offer. Preparing the next group ahead of sync improved
+one repeat and regressed the other. Mean WAL sync during
+the offer ranged from 7.19 to 32.70 ms with preparation
+ahead (7.47–10.03 ms inline), and no UDP buffers dropped
+datagrams in any of the four paired runs. These samples
+do not establish a consistent win for preparation ahead.
+
+The wire LZ4 encoder represented 56% and 49% of sampled
+userspace cycles at the 800k/s and 1M/s inline UDP steps
+respectively (leader and one follower sampled). That
+identifies a CPU cost worth isolating separately from
+WAL sync. The 128-byte results are for the counter-derived
+payload and do not guarantee comparable packet packing or
+goodput on arbitrary larger commands.
+
+Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798104709.jsonl`.
+Grafana: [fastest 128-byte run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798105021-paper-wide-prepare-48m-udp-r1-800000ps-60s-drain%2Fskiff-node&from=1798105021000&to=1798105095000),
+[slow repeat with the same configuration](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798105095-paper-wide-prepare-48m-udp-r2-800000ps-60s-drain%2Fskiff-node&from=1798105095000&to=1798105239000).
+
 The storage-only `wal_block_probe` takes a bounded corpus
 from the current WAL encoder (including record headers,
 checksums, and padding). Three independent writers cycle
