@@ -1931,6 +1931,27 @@ throughput. The sweep isolates the fixed tuning change; it
 does not establish the best delay at other offers or on
 other storage.
 
+A finer Chicago sweep kept the 2 MiB group cap and the
+same 750k/s offer:
+
+| Collection wait | Durable goodput (MB/s) | CPU-s across voters | Kernel share of profiled task cycles |
+| ---: | ---: | ---: | ---: |
+| 1 ms | 191.58 | 96.8 | 18.59% |
+| 0.5 ms | 191.24 | 107.5 | 20.87% |
+| 2 ms | 189.75 | 99.7 | 18.65% |
+| 1 ms, repeat | 191.36 | 96.4 | 18.59% |
+
+`perf stat` counted user and kernel cycles in the leader
+and one follower, including their worker threads, for
+10 s during the offer. It does not account for kernel
+work on other threads. Separate full symbol samples
+in the 1 ms runs attributed 21–22% to leader wire
+encoding and 22–23% to WAL compression on the sampled
+workers. Kernel samples included socket buffer cloning
+and release, locking, and bridge or veth processing.
+The whole kernel share includes storage and scheduling
+work that a different network backend would not remove.
+
 The group metric uses pre-compression record charges. In the
 first 1 ms run, each voter committed about 5.30 GB of WAL
 body across 39,282–39,885 syncs. That is about 1,128–1,146
@@ -2037,6 +2058,14 @@ so this run did not sustain its offered rate. [Grafana](http://127.0.0.1:3000/d/
 Raw test logs are `dpdk-smoke-1798113990.log`
 and `dpdk-fixed-1798114053.log` alongside the scale data.
 See [the kernel-bypass integration plan](KERNEL_BYPASS.md).
+
+A subsequent isolated veth check passed all 100 test
+frames through DPDK's AF_XDP PMD in copy mode, with
+exactly 100 XDP redirects on queue zero. The test used
+one queue, disabled TX offloads on the virtual sender,
+and disabled AF_XDP busy polling. No physical ports
+were used. It verifies packet delivery, not zero-copy
+or a throughput improvement.
 
 #### Estimating the sustainable offer
 
