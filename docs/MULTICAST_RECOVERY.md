@@ -386,6 +386,39 @@ production; the follow-up is bounded per-peer tracking of actual
 repair attempts and receive credit rather than a workload-specific
 progress threshold.
 
+## Five-voter, 60-second durable comparison
+
+One ARM64 Docker Desktop VM, five voters, a 2 MiB WAL group profile,
+20 ms heartbeats, and 500,000 32-byte entries/s offered for 60 seconds
+by the in-process generator. Voter 5 was stopped for about 205 ms
+at 24 seconds in each run. TCP carried live and repair data over TCP;
+UDP used multicast for both, with point-to-point control and a 450 Mbps
+configured pacer. All voters stayed up through final apply. One run
+per mode; the selective-repair demo was not integrated into either.
+
+| Metric | TCP | UDP multicast |
+| --- | ---: | ---: |
+| Leader committed by end of offer (sampled) | 29.91M | 25.74M |
+| Leader applied all 30M | 60.07 s | 70.14 s |
+| All five applied all 30M | 60.25 s | 79.36 s |
+| End-to-end all-voter goodput | 498k entries/s | 378k entries/s |
+| Leader encoded transport handoff | 3.98 GB | 2.57 GB |
+
+Multicast saved 36% of leader handoff bytes overall. Of its 2.57 GB,
+0.99 GB was live traffic, 8.8 MB was targeted gap repair, and 1.57 GB
+was periodic replay. Voters 2 and 3 were already behind before the
+pause and finished last, with peak sampled durable gaps of about
+5.9M entries. Their accepted and durable frontiers stayed close
+even while trailing the leader. Voter 5, which was paused, finished
+with the leader. This run demonstrates sustained replay amplification;
+it does not isolate the effect of the pause.
+
+Grafana: [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-16279-01-tcp-2m-0-hb20-minute-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798072545962&to=1798072609212)
+and [UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-16404-01-udp-multicast-2m-450-hb20-minute-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798072611715&to=1798072694077).
+The times are relative to the generator's offer start. Handoff
+counters do not measure NIC wire bytes. The benchmark does not
+measure client socket-to-durable-ACK latency or a physical link ceiling.
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
@@ -492,6 +525,31 @@ connection security, or WAN congestion controller. Loopback results
 isolate the recovery policy and socket I/O. The receive bitmap and
 credit are volatile; moving these ideas into Skiff still requires
 term-scoped range metadata and a separate durable ACK path.
+
+#### TCP transport control
+
+```sh
+cargo run --release -p skiff-transport --example multicast_recovery -- clean compare 131072 fixed
+cargo run --release -p skiff-transport --example multicast_recovery -- pause compare 16384 fixed
+```
+
+`compare` runs Skiff's framed TCP transport and selective UDP multicast
+with the same publisher and four receivers. The sender charges each TCP
+copy separately under the 24-frame turn budget. At the fixed offer of
+eight new records per turn, TCP needs 32 copies to match the offer;
+multicast needs eight. TCP schedules writable peers round-robin and
+uses the same per-receiver credit bound as the UDP demo. Its CSV
+`live_packets` counts copies handed to the transport; TCP can buffer
+them before socket writes. Completion requires all four receive reports.
+
+In ARM64 Docker loopback, the clean 131,072-record run finished in
+24.24 s for TCP and 17.91 s for selective multicast, with 536.87 MB
+and 134.22 MB of sender data respectively. In the shorter
+16,384-record run with a 200 ms receiver pause, TCP finished in
+3.04 s with 67.11 MB, and selective multicast in 2.25 s with
+19.40 MB. This tests equal sender budget in the demo; the five-voter
+Raft comparison above measures a different workload with durability
+and the current production replay policy.
 
 #### Docker loopback results
 

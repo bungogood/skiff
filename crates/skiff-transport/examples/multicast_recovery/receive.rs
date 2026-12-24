@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use skiff_transport::{Datagram, DatagramTransport, Error, UdpTransport};
 
 use super::wire::{DATA_BYTES, Packet, Report, WINDOW, decode};
-use super::{Scenario, WAIT_LIMIT};
+use super::{Scenario, wait_limit};
 
 const REPORT_INTERVAL: Duration = Duration::from_millis(2);
 const PAUSE: Duration = Duration::from_millis(200);
@@ -21,9 +21,9 @@ pub struct Counts {
     pub resumed: Option<Instant>,
 }
 
-pub struct Receiver {
-    pub live: UdpTransport,
-    pub direct: UdpTransport,
+pub struct Receiver<T> {
+    pub live: Option<UdpTransport>,
+    pub direct: T,
     pub address: SocketAddr,
 }
 
@@ -57,7 +57,7 @@ impl Window {
     }
 }
 
-impl Receiver {
+impl<T: DatagramTransport> Receiver<T> {
     pub fn run(
         mut self,
         id: usize,
@@ -75,9 +75,16 @@ impl Receiver {
         let mut lost_repair = false;
         let mut mute_until = None;
 
-        while !stop.load(Ordering::Relaxed) && started.elapsed() < WAIT_LIMIT {
+        while !stop.load(Ordering::Relaxed) && started.elapsed() < wait_limit(total) {
             let mut activity = false;
-            for socket in [&mut self.live, &mut self.direct] {
+            let sockets = self
+                .live
+                .iter_mut()
+                .map(|socket| socket as &mut dyn DatagramTransport)
+                .chain(std::iter::once(
+                    &mut self.direct as &mut dyn DatagramTransport,
+                ));
+            for socket in sockets {
                 match socket.try_receive_into(64, DATA_BYTES, &mut inbound) {
                     Ok(()) => activity = true,
                     Err(Error::WouldBlock) => continue,

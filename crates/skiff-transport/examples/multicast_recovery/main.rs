@@ -1,16 +1,16 @@
-//! Compare multicast repair policies over real UDP sockets on loopback.
+//! Compare multicast UDP repair and framed TCP on loopback.
 
 mod receive;
 mod send;
 mod wire;
 
 use std::error::Error;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use skiff_transport::UdpTransport;
+use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use receive::Receiver;
@@ -20,16 +20,20 @@ use wire::DATA_BYTES;
 const PEERS: usize = 4;
 const INTERFACE: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 192, 0, 29);
-const WAIT_LIMIT: Duration = Duration::from_secs(15);
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+fn wait_limit(total: u32) -> Duration {
+    Duration::from_secs(15 + u64::from(total) / 3_000)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Policy {
     Window,
     Selective,
+    Tcp,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Profile {
     Fixed,
     Saturated,
@@ -45,7 +49,7 @@ enum Scenario {
     Pause,
 }
 
-fn sockets() -> Result<(UdpTransport, SocketAddr, Vec<Receiver>)> {
+fn udp_sockets() -> Result<(UdpTransport, SocketAddr, Vec<Receiver<UdpTransport>>)> {
     let socket = UdpSocket::bind((INTERFACE, 0))?;
     SockRef::from(&socket).set_multicast_if_v4(&INTERFACE)?;
     socket.set_multicast_ttl_v4(1)?;
@@ -67,7 +71,7 @@ fn sockets() -> Result<(UdpTransport, SocketAddr, Vec<Receiver>)> {
         let direct = UdpTransport::bind((INTERFACE, 0).into())?;
         let address = direct.socket().local_addr()?;
         receivers.push(Receiver {
-            live,
+            live: Some(live),
             direct,
             address,
         });
@@ -75,9 +79,75 @@ fn sockets() -> Result<(UdpTransport, SocketAddr, Vec<Receiver>)> {
     Ok((publisher, (GROUP, port).into(), receivers))
 }
 
-fn trial(scenario: Scenario, policy: Policy, profile: Profile, total: u32) -> Result<()> {
-    let (publisher, group, receivers) = sockets()?;
-    let publisher_address = publisher.socket().local_addr()?;
+fn tcp_sockets() -> Result<(TcpTransport, Vec<Receiver<TcpTransport>>)> {
+    // Reserve the loopback ports together so they are distinct. TcpTransport
+    // opens its own listeners, so drop the temporary sockets before binding.
+    let reserved: Vec<_> = (0..=PEERS)
+        .map(|_| TcpListener::bind((INTERFACE, 0)))
+        .collect::<std::io::Result<_>>()?;
+    let mut addresses = reserved
+        .iter()
+        .map(TcpListener::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    drop(reserved);
+    let publisher_address = addresses.pop().expect("publisher reserved a port");
+    let publisher = TcpTransport::bind(publisher_address, addresses.iter().copied())?;
+    let receivers = addresses
+        .into_iter()
+        .map(|address| {
+            Ok(Receiver {
+                live: None,
+                direct: TcpTransport::bind(address, [publisher_address])?,
+                address,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((publisher, receivers))
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    scenario: Scenario,
+    policy: Policy,
+    profile: Profile,
+    total: u32,
+}
+
+fn trial(config: Trial) -> Result<()> {
+    let Trial {
+        policy,
+        profile,
+        total,
+        ..
+    } = config;
+    if policy == Policy::Tcp {
+        let (publisher, receivers) = tcp_sockets()?;
+        run_trial(config, publisher.local_addr(), receivers, |addresses| {
+            send::run_tcp(publisher, addresses, profile, total)
+        })
+    } else {
+        let (publisher, group, receivers) = udp_sockets()?;
+        run_trial(
+            config,
+            publisher.socket().local_addr()?,
+            receivers,
+            |addresses| send::run(publisher, group, addresses, policy, profile, total),
+        )
+    }
+}
+
+fn run_trial<T: DatagramTransport + Send>(
+    config: Trial,
+    publisher_address: SocketAddr,
+    receivers: Vec<Receiver<T>>,
+    send: impl FnOnce([SocketAddr; PEERS]) -> std::result::Result<Run, skiff_transport::Error>,
+) -> Result<()> {
+    let Trial {
+        scenario,
+        policy,
+        profile,
+        total,
+    } = config;
     let addresses = std::array::from_fn(|id| receivers[id].address);
     let stop = AtomicBool::new(false);
     let (outcome, counts) = thread::scope(|scope| {
@@ -89,7 +159,7 @@ fn trial(scenario: Scenario, policy: Policy, profile: Profile, total: u32) -> Re
                 scope.spawn(move || receiver.run(id, publisher_address, scenario, total, stop))
             })
             .collect();
-        let outcome = send::run(publisher, group, addresses, policy, profile, total);
+        let outcome = send(addresses);
         stop.store(true, Ordering::Relaxed);
         let counts = workers
             .into_iter()
@@ -146,7 +216,7 @@ fn main() -> Result<()> {
     {
         println!(
             "multicast_recovery [all|clean|shared|tail|feedback|pause] \
-             [both|window|selective] [packets: 1024..=40000] [fixed|saturated|recovery]"
+             [both|window|selective|tcp|compare] [records: 1024..=300000] [fixed|saturated|recovery]"
         );
         return Ok(());
     }
@@ -169,6 +239,8 @@ fn main() -> Result<()> {
         "both" => &[Policy::Window, Policy::Selective][..],
         "window" => &[Policy::Window],
         "selective" => &[Policy::Selective],
+        "tcp" => &[Policy::Tcp],
+        "compare" => &[Policy::Tcp, Policy::Selective],
         _ => return Err("unknown repair policy; see --help".into()),
     };
     let total = args
@@ -180,8 +252,16 @@ fn main() -> Result<()> {
         "recovery" => Profile::Recovery,
         _ => return Err("unknown load profile; see --help".into()),
     };
-    if !(1_024..=40_000).contains(&total) || args.len() > 4 {
+    if !(1_024..=300_000).contains(&total) || args.len() > 4 {
         return Err("invalid arguments; see --help".into());
+    }
+    if policies.contains(&Policy::Tcp)
+        && (profile == Profile::Recovery
+            || scenarios
+                .iter()
+                .any(|scenario| ![Scenario::Clean, Scenario::Pause].contains(scenario)))
+    {
+        return Err("the TCP control supports clean and pause with fixed or saturated load".into());
     }
     println!(
         "scenario,policy,profile,live_end_ms,all_received_ms,live_packets,shared_repairs,directed_repairs,\
@@ -190,7 +270,12 @@ fn main() -> Result<()> {
     );
     for &scenario in scenarios {
         for &policy in policies {
-            trial(scenario, policy, profile, total)?;
+            trial(Trial {
+                scenario,
+                policy,
+                profile,
+                total,
+            })?;
         }
     }
     Ok(())

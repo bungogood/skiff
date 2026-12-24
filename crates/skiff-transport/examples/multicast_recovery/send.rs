@@ -3,10 +3,10 @@ use std::net::SocketAddr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_transport::{Datagram, DatagramTransport, Error, UdpTransport};
+use skiff_transport::{Datagram, DatagramTransport, Error, TcpTransport, UdpTransport};
 
 use super::wire::{DATA_BYTES, Packet, Report, WINDOW, data_frames, decode, probe};
-use super::{PEERS, Policy, Profile, WAIT_LIMIT};
+use super::{PEERS, Policy, Profile, wait_limit};
 
 pub const LIVE_PER_TICK: u32 = 8;
 pub const DATA_PER_TICK: usize = 24;
@@ -102,6 +102,7 @@ fn repairs(
         let through = match policy {
             Policy::Selective => tip.min(report.observed),
             Policy::Window => tip,
+            Policy::Tcp => unreachable!("TCP does its own transport repair"),
         };
         for index in report.prefix..through.min(report.limit) {
             if (policy == Policy::Window || !report.contains(index)) && peer.may_retry(index, now) {
@@ -132,7 +133,7 @@ fn repairs(
 }
 
 fn receive_reports(
-    transport: &mut UdpTransport,
+    transport: &mut impl DatagramTransport,
     peers: &mut [Peer; PEERS],
     received: &mut VecDeque<skiff_transport::ReceivedDatagram>,
     tip: u32,
@@ -154,7 +155,7 @@ fn receive_reports(
 }
 
 fn send_data(
-    transport: &mut UdpTransport,
+    transport: &mut impl DatagramTransport,
     peers: &[Peer; PEERS],
     group: SocketAddr,
     batch: &[Data],
@@ -213,7 +214,7 @@ pub fn run(
     let mut received = VecDeque::new();
     let mut result = Run::default();
     let mut pending = BTreeMap::new();
-    while started.elapsed() < WAIT_LIMIT {
+    while started.elapsed() < wait_limit(total) {
         receive_reports(&mut transport, &mut peers, &mut received, result.live)?;
         let tick = Instant::now();
         result
@@ -301,14 +302,79 @@ pub fn run(
         }
         thread::sleep(TICK.saturating_sub(tick.elapsed()));
     }
-    Err(std::io::Error::new(
+    Err(timed_out(total, &peers))
+}
+
+pub fn run_tcp(
+    mut transport: TcpTransport,
+    addresses: [SocketAddr; PEERS],
+    profile: Profile,
+    total: u32,
+) -> Result<Run, Error> {
+    let started = Instant::now();
+    let mut peers = addresses.map(|address| Peer::new(address, started));
+    let mut next = [0; PEERS];
+    let mut offered: u32 = 0;
+    let mut cursor = 0;
+    let mut received = VecDeque::new();
+    let mut result = Run::default();
+    while started.elapsed() < wait_limit(total) {
+        let tip = next.into_iter().max().unwrap_or(0);
+        receive_reports(&mut transport, &mut peers, &mut received, tip)?;
+        let tick = Instant::now();
+        result.sample.push((tick, tip, peers[0].report.prefix));
+        if peers.iter().all(|peer| peer.report.prefix == total) {
+            result.end = started.elapsed();
+            return Ok(result);
+        }
+        offered = match profile {
+            Profile::Fixed => offered.saturating_add(LIVE_PER_TICK).min(total),
+            Profile::Saturated => total,
+            Profile::Recovery => unreachable!("only multicast has a shared credit policy"),
+        };
+        let mut planned = next;
+        let mut next_peer = cursor;
+        let mut batch = Vec::with_capacity(DATA_PER_TICK);
+        for _ in 0..DATA_PER_TICK {
+            // Charge each TCP copy separately. A paused receiver's credit
+            // cannot block a writable peer or overfill its TCP userspace FIFO.
+            let Some(id) = (0..PEERS)
+                .map(|offset| (next_peer + offset) % PEERS)
+                .find(|&id| planned[id] < offered.min(peers[id].report.limit))
+            else {
+                break;
+            };
+            batch.push(Data {
+                index: planned[id],
+                recipients: 1 << id,
+            });
+            planned[id] += 1;
+            next_peer = (id + 1) % PEERS;
+        }
+        let sent = send_data(&mut transport, &peers, addresses[0], &batch, false)?;
+        for item in batch.into_iter().take(sent) {
+            let id = item.recipients.trailing_zeros() as usize;
+            next[id] += 1;
+            cursor = (id + 1) % PEERS;
+        }
+        result.live += u32::try_from(sent).expect("bounded data batch");
+        if result.live_end.is_zero() && next.iter().all(|&tip| tip == total) {
+            result.live_end = started.elapsed();
+        }
+        thread::sleep(TICK.saturating_sub(tick.elapsed()));
+    }
+    Err(timed_out(total, &peers))
+}
+
+fn timed_out(total: u32, peers: &[Peer; PEERS]) -> Error {
+    std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         format!(
             "only reached {:?} of {total}",
-            peers.map(|peer| peer.report.prefix)
+            peers.each_ref().map(|peer| peer.report.prefix)
         ),
     )
-    .into())
+    .into()
 }
 
 #[cfg(test)]
