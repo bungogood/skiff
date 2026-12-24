@@ -1687,6 +1687,19 @@ the data locate the backlog but do not identify the limiting
 stage. In the two 600k/s runs, total voter CPU was 79 CPU-s
 and whole-device writes were 17.4 GB.
 
+The configured 2,752,512-byte uncommitted budget allows
+10,347 of these 266-byte replication charges (256-byte
+command plus 10 bytes). In the final 30 s, the leader had
+at least 10,000 uncommitted entries in 63 of 120 samples
+at 670k/s and 61 of 120 at 750k/s. The two 600k/s runs
+hit that threshold in 11 and 4 samples. Median leader
+outbound queue size rose from 17–20 KB to 312–314 KB.
+The admission gate limits new proposals when quorum commit
+lags; hitting it does not identify the stage delaying
+commit. A credit-only comparison can separate a window
+too small for this pipeline from a processing limit that
+would simply accumulate more queued work.
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
@@ -1710,6 +1723,7 @@ It applied 92.68% of the final 20 s offer in that window,
 so this run did not sustain its offered rate. [Grafana](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798114937-local-post-power-cycle-640000ps-60s-drain%2Fskiff-node&from=1798114937000&to=1798115001000).
 Raw test logs are `dpdk-smoke-1798113990.log`
 and `dpdk-fixed-1798114053.log` alongside the scale data.
+See [the kernel-bypass integration plan](KERNEL_BYPASS.md).
 
 #### Estimating the sustainable offer
 
