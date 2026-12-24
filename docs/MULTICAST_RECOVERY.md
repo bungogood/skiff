@@ -1900,6 +1900,30 @@ not show whether the bigger groups raise sustainable
 throughput. Raw artifacts:
 `/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-*-750000ps-60s-drain`.
 
+At 950k commands/s (243.2 MB/s offered), the same
+loss-free setup separated the group settings. All three
+voters applied all 57M commands in every run.
+
+| Collection wait and writer | WAL body KiB/sync (voter range) | Goodput incl. drain (MB/s) | Final 20 s apply / offer | Raft admission deferrals |
+| --- | ---: | ---: | ---: | ---: |
+| 1 ms serial | 179–181 | 242.34 | 100.17% | 0 |
+| 2.5 ms serial | 328–348 | 206.36 | 81.28% | 145,037 |
+| 2.5 ms prepare-ahead | 279–294 | 215.30 | 82.65% | 111,832 |
+| 4 ms prepare-ahead | 385–485 | 192.60 | 77.40% | 155,160 |
+| 1 ms serial repeat | 176–177 | 238.96 | 96.27% | 14,457 |
+
+The 1 ms setting reached 242 MB/s once, but the repeat
+built backlog. Waiting 2.5 ms nearly doubled bytes per
+sync while lowering goodput about 15% against the first
+1 ms run. At 2.5 ms serial, the leader had a median
+5,863 durable but uncommitted entries versus 973 at
+1 ms. It had at least 10,000 uncommitted entries in 44
+of 200 snapshots, versus none in the first 1 ms run.
+No UDP buffer drops or repair handoff were observed.
+The longer waits put pressure on quorum feedback even
+without packet loss. Raw artifacts:
+`/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-high-*`.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
