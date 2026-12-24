@@ -68,8 +68,10 @@ but cannot predict the combined pipeline's rate.
    bounds the backlog. Pass an existing directory as the
    optional second argument to add real LZ4 WAL to the one-
    and two-follower paths. Both use the same prebuilt frames
-   and sweep 256, 1,024, and 4,096 entries per sync without
-   changing packet boundaries. They report the median of
+   and sweep 64 KiB, 256 KiB, and 1 MiB of logical WAL
+   records per sync without changing packet boundaries.
+   The group closes at the target or the end of input.
+   They report the median of
    five short trials and time append and sync separately.
    They exclude WAL creation and reopen each WAL to check
    the durable frontier. The two writers can sync concurrently,
@@ -81,6 +83,29 @@ but cannot predict the combined pipeline's rate.
    loss or a paused receiver, holding the sender budget fixed.
    Track live and repair bytes separately. A saturated transport
    control and durable capacity search answer different questions.
+
+## Pressure-aware WAL grouping
+
+WAL grouping and client admission are two separate controls. The
+live WAL writer already uses a logical byte cap, an entry cap, and
+a collection timeout. Its timeout starts when the writer begins a
+group, not when the oldest append was queued.
+
+For a pressure-aware comparison, start with a short timeout and
+drain records already available up to the byte cap. At light load,
+flush the partial group at the age deadline. At high load, build the
+next group while the current sync is in flight where prepare-ahead
+is enabled. Keep barriers and revisions ordered. Measure the age of
+the oldest queued append as well as service time: growing age with
+an idle disk can justify reducing the collection wait, while growing
+age with a busy disk is a reason to backpressure admission. Raising
+credits or the timeout alone cannot resolve the latter.
+
+Test the fixed byte and timeout profiles at equal offers before
+adding feedback. Then use a controlled ramp up and down and compare
+sync rate, achieved group bytes, slowest apply, drain, and p95/p99
+request age. An adaptive profile should improve durable goodput
+or latency versus the best fixed profile without unbounded queues.
 
 ## Client backpressure
 
