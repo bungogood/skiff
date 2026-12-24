@@ -1938,6 +1938,20 @@ the 1 ms runs. All four runs reached full apply with
 zero UDP socket drops. Raw artifacts:
 `/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-credit-*`.
 
+The extra commands waited in the leader's log. During
+offer seconds 10–60 the median distance between admission
+and local durability stayed at roughly 3,000–3,100
+entries. The median distance between local durability
+and commit rose from 5,842 to 15,966–16,092 entries.
+The unchanged live multicast window holds at most 5,173
+of these 266-byte replication records beyond commit.
+Subtracting that window from the leader's durable lead
+gives a median lower bound of 10,793–10,919 locally
+durable entries still beyond live send eligibility in
+the doubled-credit trials, versus 669 at the original
+credit. An entry can be durable locally and still be
+waiting for the multicast window to open.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
