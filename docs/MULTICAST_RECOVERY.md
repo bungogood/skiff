@@ -2298,6 +2298,24 @@ sampled symbol (34–39% of sampled cycles). Results
 from fixed-width commands do not establish the best
 ingress byte budget for other command sizes.
 
+The byte-based feeder used a 500 µs age target and
+offered 460.8 MB/s for one minute in all six trials.
+The 128-byte case supplied twice as many commands as
+the 256-byte and mixed-size cases. All trials reached
+their target at all three voters with zero receive-
+buffer drops.
+
+| User command sizes | 64 KiB ingress (MB/s) | 256 KiB ingress (MB/s) | 256 KiB drain (s) |
+| --- | ---: | ---: | ---: |
+| 128 B | 460.77 | 386.69 | 11.50 |
+| 256 B | 460.77 | 399.74 | 9.17 |
+| Mixed 128/256/384 B | 460.77 | 389.57 | 10.97 |
+
+The smaller byte budget kept up for all three shapes;
+the larger budget built backlog in each. Each shape
+and budget had one trial. This was the relative pacer,
+before the bounded catch-up experiment.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
