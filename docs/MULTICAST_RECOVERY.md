@@ -1589,6 +1589,32 @@ before advancing apply. Compare the real implementation with
 identical input, including both representative compressible
 bytes and a low-compressibility control.
 
+Venera's three-writer control used 256-byte commands and
+60 s offers. The baseline and opaque modes wrote identical
+byte counts within each pair. CPU includes the producer,
+writers, and consumers.
+
+| Nominal WAL MB/s per writer | User offer MB/s | Verified finish (s), re-encode → opaque | Total CPU-s, re-encode → opaque | p99 sync (ms), re-encode → opaque |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 113.8 | 94.77 → 60.00 | 35.26 → 18.68 | 44.79 → 7.61 |
+| 180 | 160.0 | 63.20 → 116.75 | 46.53 → 27.17 | 6.03 → 41.42 |
+| 230 | 204.4 | 80.81 → 132.27 | 62.22 → 34.21 | 6.00 → 40.85 |
+| 180, repeat | 160.0 | 63.35 → 73.17 | 47.30 → 25.93 | 6.03 → 46.25 |
+
+Opaque handoff used **42–47% less CPU**. The slowest
+consumer's verified progress at offer end equaled the
+slowest writer's synced progress in each trial; final
+verification finished within 1 ms of the last sync.
+However, three opaque trials took longer in wall time,
+coinciding with much higher sync latency. This establishes
+CPU headroom and shows that the separate consumer can keep
+up for this synthetic workload. It does not demonstrate
+higher durable throughput in Raft or explain whether drive
+state alone, or the changed timing of writes, accounts for
+the sync-latency difference.
+
+Raw probe log: `/var/tmp/skiff-venera-QKMdDu/opaque-probe-1798110991.log`.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
