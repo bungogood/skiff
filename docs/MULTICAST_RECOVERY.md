@@ -1085,8 +1085,15 @@ only 13.38M of 72M by 40 s; mean leader WAL sync was
 goodput were strongly associated (Pearson −0.95). This
 localizes the long drains to the admission/durability path in
 this campaign; it does not identify the underlying NVMe or
-filesystem behavior. The TCP userspace `perf` samples again
-found append-effect sorting (27% of cycles at the 2M/s step
+filesystem behavior. Whole-device counters corroborate the
+stall: the zero-drop 72M hybrid trial wrote 162 MB/s at
+9.17 ms average block-write latency, while the 72M UDP trial
+wrote 277 MB/s at 3.85 ms. Their kernel flush requests averaged
+4.35 and 2.22 ms, respectively, and neither recorded material
+device reads. These are whole-device counters for separate
+runs, so the difference cannot be attributed to the transport
+or to a specific flash behavior. The TCP userspace `perf`
+samples again found append-effect sorting (27% of cycles at the 2M/s step
 when combining quicksort and small-sort moves). That is an
 optimization target for CPU-limited runs, not an explanation
 for the synchronized durable slowdown.
@@ -1096,6 +1103,19 @@ indexes all the run directories, per-voter metrics, and selected
 `perf` reports. Grafana: [volume cliff, TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798080886-paper-volume-60m-tcp-r1-1600000ps-38s-drain%2Fskiff-node&from=1798080886000&to=1798080999000),
 [clean hybrid, zero drops](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798081982-paper-rate-72m-hybrid-r1-1800000ps-40s-drain%2Fskiff-node&from=1798081982000&to=1798082131000),
 and [recent runs](http://127.0.0.1:3000/d/skiff-recent-runs).
+
+The first matched **non-durable** batched fake-storage repeat
+at 1.8M/s took 32.30 → 38.76 s for TCP, 33.20 → 39.70 s
+for UDP, and 33.60 → 39.95 s for the hybrid. The additional
+10M entries added only 0.80–0.95 s beyond the 5.56 s extra
+offer time. All modes still drained past the offer (about
+4.5–6.6 s), so the control does not establish sustainable
+1.8M/s goodput. The multicast modes still had the 450 Mb/s
+pacer, and target rate differs from the durable volume sweep.
+The result shows that the much larger durable cliffs are not
+required by the wire protocol at these volumes. It does not
+give a numerical estimate of the effect of substituting the
+backend at the same load.
 
 #### Estimating the sustainable offer
 
