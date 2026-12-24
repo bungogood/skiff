@@ -316,6 +316,7 @@ impl Telemetry {
         live: usize,
         gap_repair: usize,
         replay: usize,
+        udp_repair: usize,
         tcp_repair: usize,
     ) {
         if let Some(inner) = &self.inner {
@@ -323,6 +324,7 @@ impl Telemetry {
                 ("live", live),
                 ("gap_repair", gap_repair),
                 ("replay", replay),
+                ("udp_repair", udp_repair),
                 ("tcp_repair", tcp_repair),
             ] {
                 if bytes != 0 {

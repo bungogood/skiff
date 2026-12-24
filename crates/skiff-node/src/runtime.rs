@@ -1038,6 +1038,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
+        let multicast = match self.profile {
+            TransportProfile::UdpMulticast { .. } => true,
+            TransportProfile::Tcp | TransportProfile::UdpUnicast => false,
+        };
         while !self.outbound.is_empty() {
             let now = Instant::now();
             let sending_urgent = self.urgent_outbound != 0;
@@ -1057,8 +1061,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             let observe = self.telemetry.enabled();
             let (mut sent_bytes, mut logical_deliveries) = (0, 0);
-            let (mut live_bytes, mut gap_bytes, mut replay_bytes, mut tcp_repair_bytes) =
-                (0, 0, 0, 0);
+            let (mut live_bytes, mut gap_bytes, mut replay_bytes) = (0, 0, 0);
+            let (mut udp_repair_bytes, mut tcp_repair_bytes) = (0, 0);
             for outbound in self.outbound.range(start..start + sent) {
                 let bytes = outbound.frame.len();
                 sent_bytes += bytes;
@@ -1068,6 +1072,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         OutboundKind::MulticastLive => live_bytes += bytes,
                         _ if self.tcp_repair.is_some() && outbound.directed_repair() => {
                             tcp_repair_bytes += bytes;
+                        }
+                        _ if multicast && outbound.directed_repair() => {
+                            udp_repair_bytes += bytes;
                         }
                         OutboundKind::GapRepair if outbound.destination.ip().is_multicast() => {
                             gap_bytes += bytes;
@@ -1081,6 +1088,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 live_bytes,
                 gap_bytes,
                 replay_bytes,
+                udp_repair_bytes,
                 tcp_repair_bytes,
             );
             if self.telemetry.enabled()

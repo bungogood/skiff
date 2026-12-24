@@ -709,6 +709,29 @@ fn tcp_recovery_keeps_live_multicast_and_targets_each_gap_peer() {
             .eq([(2, 2), (3, 2), (2, 3), (3, 3)])
     );
     assert_eq!(node.commit_index(), 0);
+
+    // The repair stream can disconnect after queue handoff. Neither peer's
+    // attempted send contributes to commit; the missing suffix is retried.
+    let gap = || Event::Received {
+        from: 2,
+        message: Message::AppendGap {
+            term: 1,
+            first: 3,
+            through: 3,
+        },
+    };
+    node.step(gap());
+    assert!(node.step(Event::FlushRepairs).is_empty());
+    for _ in 0..8 {
+        node.step(Event::HeartbeatTimeout);
+    }
+    node.step(gap());
+    assert!(
+        appends(&node.step(Event::FlushRepairs))
+            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .eq([(2, 3)])
+    );
+    assert_eq!(node.commit_index(), 0);
 }
 
 #[test]
