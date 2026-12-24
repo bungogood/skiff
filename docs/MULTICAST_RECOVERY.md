@@ -599,6 +599,19 @@ The native run retained early replication and a 2 MiB WAL-group
 limit, as in the Docker controls.
 [Venera NVMe run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075478-tcp-disk-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798075478657&to=1798075545854).
 
+Keeping the same writer, queue limits and group delay but swapping
+out the disk backend, the batched fake applied all 30M entries
+on all five voters in **60.21 s**. It committed 29.90M simulated
+entries by offer end and handed off 3.98 GB. Host-wide Linux I/O
+pressure (`io full`, fraction of elapsed time) fell from 29.1% to
+0.01%; CPU pressure (`cpu some`) was below 0.2% in both runs.
+The two runs show that the on-box TCP path kept up with this offer
+without disk I/O, and that persistence affected completion time
+and retransmission/handoff volume under the tested profile.
+This pair does not establish the loopback saturation rate or a
+between-host network result.
+[Venera batched fake run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075559-tcp-fake-batched-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798075559604&to=1798075622814).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
