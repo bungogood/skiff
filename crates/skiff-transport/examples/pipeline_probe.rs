@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use skiff_core::{Effect, Entry, Event, HardState, Message, Node, NodeId};
-use skiff_storage::{Config, FileStorage, Storage, WalCompression};
+use skiff_storage::{Config, FileStorage, Storage, WalCompression, wal_record_bytes};
 use skiff_transport::protocol::{AppendBatch, MAX_DATAGRAM_BYTES, decode_packet};
 use skiff_transport::{Datagram, DatagramTransport, Error, Frame, UdpTransport};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -330,18 +330,21 @@ fn receive_batch(
 struct WalTiming {
     append: Duration,
     sync: Duration,
+    groups: u32,
 }
 
 fn wal_sync<'a>(
     storage: &'a mut FileStorage,
     timing: &'a mut WalTiming,
-    group: u64,
+    target_bytes: u64,
 ) -> impl FnMut(Entry) -> Option<u64> + 'a {
-    let mut batch = Vec::with_capacity(usize::try_from(group).expect("bounded batch"));
+    let mut batch = Vec::new();
+    let mut bytes = 0;
     move |entry: Entry| {
         let through = entry.index;
+        bytes += u64::from(wal_record_bytes(entry.command.len()).expect("valid WAL record"));
         batch.push(entry);
-        if through % group != 0 {
+        if bytes < target_bytes && through != ENTRIES {
             return None;
         }
         let start = Instant::now();
@@ -351,7 +354,9 @@ fn wal_sync<'a>(
         let durable = storage.sync_log().expect("sync WAL group");
         timing.sync += start.elapsed();
         assert_eq!(durable, through);
+        timing.groups += 1;
         batch.clear();
+        bytes = 0;
         Some(durable)
     }
 }
@@ -360,7 +365,7 @@ fn measure_wal(
     directory: &Path,
     sockets: &mut SocketTrial,
     datagrams: &[Datagram<'_>],
-    group: u64,
+    target_bytes: u64,
 ) {
     let mut samples = Vec::new();
     let replicas = sockets.receivers.len();
@@ -391,12 +396,15 @@ fn measure_wal(
             .collect::<Vec<_>>();
         let start = Instant::now();
         if replicas == 1 {
-            sockets.run(datagrams, wal_sync(&mut storages[0], &mut times[0], group));
+            sockets.run(
+                datagrams,
+                wal_sync(&mut storages[0], &mut times[0], target_bytes),
+            );
         } else {
             let syncs = storages
                 .iter_mut()
                 .zip(&mut times)
-                .map(|(storage, timing)| wal_sync(storage, timing, group))
+                .map(|(storage, timing)| wal_sync(storage, timing, target_bytes))
                 .collect();
             sockets.run_parallel(datagrams, syncs);
         }
@@ -415,17 +423,17 @@ fn measure_wal(
         * u32::try_from(COMMAND_BYTES).expect("bounded command");
     println!(
         "LZ4 UDP + {replicas} follower(s) (prebuilt frames, real LZ4 WAL): {:.1} user MB/s \
-         (group={group}, median of {} short trials, {seconds:.3} s)",
+         (group target={target_bytes} logical WAL bytes, median of {} short trials, {seconds:.3} s)",
         f64::from(bytes) / seconds / 1e6,
         samples.len(),
     );
-    let count = u32::try_from(ENTRIES / group).expect("bounded corpus");
     for (voter, timing) in times.iter().enumerate() {
         println!(
-            "  follower {}: {count} groups, append mean {:.3} ms, sync mean {:.3} ms",
+            "  follower {}: {} groups, append mean {:.3} ms, sync mean {:.3} ms",
             voter + 2,
-            timing.append.as_secs_f64() * 1e3 / f64::from(count),
-            timing.sync.as_secs_f64() * 1e3 / f64::from(count),
+            timing.groups,
+            timing.append.as_secs_f64() * 1e3 / f64::from(timing.groups),
+            timing.sync.as_secs_f64() * 1e3 / f64::from(timing.groups),
         );
     }
 }
@@ -523,8 +531,8 @@ fn main() {
                 );
             }
             if compress && let Some(directory) = &wal_directory {
-                for group in [GROUP, 1024, 4096] {
-                    measure_wal(Path::new(directory), sockets, &datagrams, group);
+                for target_bytes in [64 * 1024, 256 * 1024, 1024 * 1024] {
+                    measure_wal(Path::new(directory), sockets, &datagrams, target_bytes);
                 }
             }
         }
