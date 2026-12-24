@@ -1427,6 +1427,33 @@ MB/s **per writer**, and offer duration in seconds. The
 sample commands are counter-derived and compressible; repeat
 with representative payloads before choosing a default.
 
+At 128 MB/s per writer, each run offered 23.04 GB of
+original WAL records over 60 s. The probe used growing
+files; the live WAL uses 1 GiB preallocated segments
+and starts preparing the next one at 75% capacity.
+
+| Command | Mode | Bytes written (GB) | Last sync (s) | Write CPU (s) | p99 sync (ms) | Warm replay (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 32 B | Off | 23.04 | 108.19 | 13.96 | 83.73 | 1.92 |
+| 32 B | LZ4 | 10.88 | 60.01 | 25.53 | 8.89 | 6.76 |
+| 128 B | Off | 23.04 | 78.61 / 67.16 | 13.63 / 13.73 | 83.87 / 71.79 | 1.80 / 1.79 |
+| 128 B | LZ4 | 9.39 | 60.01 / 60.01 | 24.20 / 23.94 | 7.93 / 8.29 | 6.62 / 6.57 |
+
+For 128-byte commands, LZ4 reduced submitted write bytes
+by 59%; whole-device counters likewise fell from 23.55 GB
+to 9.99 GB. Both compressed runs kept up with the offer,
+while the plain writers drained for 7–19 s. Compression
+cost roughly 10 additional CPU-seconds across the writers
+and made verified warm replay about 3.7× slower. Replay in
+this probe checks the recovered bytes against a known corpus;
+it does not measure full node restart or cold history reads.
+The results support testing a bounded, indexed block format
+in the live WAL with crash recovery and suffix replacement
+coverage. They do not establish a new durable throughput
+ceiling or recovery-time budget for Raft.
+
+Raw probe log: `/var/tmp/skiff-venera-QKMdDu/wal-block-1798105607.log`.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
