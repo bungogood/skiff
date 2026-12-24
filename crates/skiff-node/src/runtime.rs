@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Timer,
+    Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer,
 };
 use skiff_transport::protocol::{self, AppendBatch, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
@@ -159,6 +159,14 @@ struct Outbound {
     kind: OutboundKind,
     logical_deliveries: usize,
     queued_at: Option<Instant>,
+    repair: Option<RepairRange>,
+}
+
+#[derive(Clone, Copy)]
+struct RepairRange {
+    term: Term,
+    first: LogIndex,
+    through: LogIndex,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -847,7 +855,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             recipients.push(recipient);
         }
         if entry.is_none() {
-            self.route_unicast(recipients, encode(&message)?, OutboundKind::Heartbeat, 1)?;
+            self.route_unicast(
+                recipients,
+                encode(&message)?,
+                OutboundKind::Heartbeat,
+                1,
+                None,
+            )?;
             recipients.clear();
             return Ok(());
         }
@@ -876,15 +890,38 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Some((route, batch)) = pending else {
             return Ok(());
         };
+        let (term, mut first) = batch.start_position();
+        let track_repairs = self.node.multicast_selective_repair();
         for (frame, entries) in batch.finish() {
+            let through = first + (entries as u64 - 1);
             match &route {
                 AppendRoute::Peers(peers) => {
-                    self.route_unicast(peers, frame, kind, entries)?;
+                    let repair =
+                        (track_repairs && kind == OutboundKind::GapRepair).then_some(RepairRange {
+                            term,
+                            first,
+                            through,
+                        });
+                    self.route_unicast(peers, frame, kind, entries, repair)?;
                 }
                 AppendRoute::Group(group, kind) => {
-                    self.enqueue_packet(*group, frame, *kind, entries * self.peers.len())?;
+                    let repair = (track_repairs && *kind == OutboundKind::GapRepair).then_some(
+                        RepairRange {
+                            term,
+                            first,
+                            through,
+                        },
+                    );
+                    self.enqueue_packet_with_repair(
+                        *group,
+                        frame,
+                        *kind,
+                        entries * self.peers.len(),
+                        repair,
+                    )?;
                 }
             }
+            first = through.saturating_add(1);
         }
         Ok(())
     }
@@ -895,15 +932,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         frame: Frame,
         kind: OutboundKind,
         entries: usize,
+        repair: Option<RepairRange>,
     ) -> Result<(), RuntimeError> {
         let Some((&last, others)) = recipients.split_last() else {
             return Ok(());
         };
         for &recipient in others {
             let destination = self.peer_address(recipient)?;
-            self.enqueue_packet(destination, frame.clone(), kind, entries)?;
+            self.enqueue_packet_with_repair(destination, frame.clone(), kind, entries, repair)?;
         }
-        self.enqueue_packet(self.peer_address(last)?, frame, kind, entries)
+        self.enqueue_packet_with_repair(self.peer_address(last)?, frame, kind, entries, repair)
     }
 
     fn queue_multicast(
@@ -1029,7 +1067,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     pacing.priority_repairs_sent += repairs;
                 }
             }
-            self.outbound.drain(..sent);
+            self.retire_sent(sent);
             if sending_urgent {
                 self.urgent_outbound -= sent;
             } else if let Some(pacing) = &mut self.udp_pacing {
@@ -1053,12 +1091,33 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(())
     }
 
+    fn retire_sent(&mut self, sent: usize) {
+        for outbound in self.outbound.drain(..sent) {
+            if let Some(repair) = outbound.repair {
+                let peer = self.sources.get(&outbound.destination).copied();
+                self.node
+                    .repair_handed_off(repair.term, peer, repair.first, repair.through);
+            }
+        }
+    }
+
     fn enqueue_packet(
         &mut self,
         destination: SocketAddr,
         frame: Frame,
         kind: OutboundKind,
         logical_deliveries: usize,
+    ) -> Result<(), RuntimeError> {
+        self.enqueue_packet_with_repair(destination, frame, kind, logical_deliveries, None)
+    }
+
+    fn enqueue_packet_with_repair(
+        &mut self,
+        destination: SocketAddr,
+        frame: Frame,
+        kind: OutboundKind,
+        logical_deliveries: usize,
+        repair: Option<RepairRange>,
     ) -> Result<(), RuntimeError> {
         let heartbeat = kind.is_heartbeat();
         let urgent = self.udp_pacing.is_some()
@@ -1136,6 +1195,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             kind,
             logical_deliveries,
             queued_at,
+            repair,
         };
         self.push_outbound(outbound, urgent, priority_repair);
         self.outbound_bytes = next_bytes;

@@ -120,6 +120,11 @@ pub enum Message {
         term: Term,
         through: LogIndex,
     },
+    /// Solicits the oldest missing range below the leader's live frontier.
+    AppendProbe {
+        term: Term,
+        through: LogIndex,
+    },
     /// Requests a missing range before an out-of-order append.
     AppendGap {
         term: Term,

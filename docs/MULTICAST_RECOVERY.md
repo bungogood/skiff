@@ -419,6 +419,63 @@ The times are relative to the generator's offer start. Handoff
 counters do not measure NIC wire bytes. The benchmark does not
 measure client socket-to-durable-ACK latency or a physical link ceiling.
 
+## Selective repair in Skiff
+
+The UDP multicast transport can A/B receiver-driven recovery with
+the existing heartbeat-driven replay policy:
+
+```toml
+[performance]
+multicast_repair = "selective-directed"
+```
+
+`periodic` is the default. `selective` keeps both live data and
+repair on multicast. `selective-directed` multicasts live traffic
+and the overlapping parts of repair requests, and sends a single
+receiver's ranges over UDP unicast on the primary socket. Set the
+same mode on every voter in a test cluster.
+
+On the selective path the leader uses a point-to-point probe to
+advertise its live frontier. A follower returns the oldest gap up
+to the first retained entry, or the observed frontier if no later
+body was retained. The leader intersects these requests with the
+existing durable flight window and caps each service batch at
+4,096 entries or 192 KiB of replication accounting. The existing
+Raft predecessor checks and WAL ACK path still apply. A probe can
+refresh a lost durable ACK only through the follower's own matched,
+durable prefix. The common-prefix search on leadership changes uses
+the existing Raft path.
+
+The watermark is the logical live frontier, rather than a socket
+receipt. For repairs, each encoded datagram carries its term and
+range in the sender queue. Backpressure does not mark a repair as
+sent: only the accepted prefix of the UDP batch updates the peer's
+attempt. An attempt expires after two retry heartbeat ticks once its
+whole range hits the socket, or after eight ticks without further
+handoff, so a discarded queue entry cannot suppress repair forever.
+The receiver reports its oldest gap and does not advertise a full
+bitmap. Production defaults remain at `periodic`.
+
+In the 60-second, 500k/s, five-voter pause workload above, the first
+all-multicast selective build committed about 502k/s from five seconds
+to one second before the pause, while handing off 134 Mbps of encoded
+traffic. After the pause it fell to about 273k/s through offer end.
+All five applied 30M entries by 100.94 s. It emitted no periodic
+replay, but requested repair took 2.37 GB out of 3.36 GB of leader
+handoff. Merely making replay receiver-driven did not improve this
+workload: repair for individual lagging receivers still consumed
+receive capacity on the healthy ones.
+[Grafana run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-18389-01-udp-multicast-2m-450-hb20-selective-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798073885026&to=1798073988967).
+
+Directing single-receiver repairs, before tracking socket handoffs,
+cut that completion time to 92.09 s and leader handoff to 2.76 GB.
+Only 52.7 MB of the handoff was shared repair; the other repair
+traffic was primarily directed. Followers saw a combined 4,204
+UDP receive-buffer errors versus 12,184 with all-multicast selective
+repair. This improved the selective prototype; it still trailed the
+79.36 s periodic multicast baseline.
+[Grafana run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-18924-01-udp-multicast-2m-450-hb20-directed-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074067757&to=1798074162850).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
@@ -587,14 +644,10 @@ completion time. These results motivate the policy for Skiff.
 They do not measure durable throughput or establish a physical
 network ceiling.
 
-For Skiff, first add sequence-range metadata to the datagrams that
-actually reach the UDP socket, and feed those accepted ranges to a
-bounded per-peer repair scheduler. Keep receipt and available
-buffer space separate from durable Raft match. Add the selective
-reports and credit-based scheduling experiment to UDP unicast first,
-then coalesce shared holes in multicast. Compare equal offered
-rate, actual sender bytes, and time to durable rejoin; the loopback
-demo only establishes transport behavior.
+The [Skiff integration](#selective-repair-in-skiff) uses the same
+socket-accepted range feedback and coalesces shared hole requests.
+The Raft trials compare equal offered load and time to durable rejoin;
+the loopback demo only establishes transport behavior.
 
 #### Which parts earn their place?
 
@@ -647,20 +700,15 @@ data repairs; the change-only variant recovered via a status probe.
 Keep the baseline cadence for the first integration. This experiment
 does not compare longer report intervals or adaptive ACK frequency.
 
-The first Skiff integration should replace periodic UDP replay for
-peers with usable selective reports. Track missing **log ranges**,
-not demo packet numbers, and start a retry deadline only for ranges
-in the kernel-accepted batch prefix. Plan with bounded metadata and
-materialize bodies from the hot log or existing WAL reader only for
-selected ranges. Scope the receiver report and attempts to the leader
-term and receiver incarnation so old traffic cannot retire new work.
-Use the existing append-receipt and status path to carry volatile
-feedback; durable ACKs remain the only follower votes for commitment.
-Start with one repair budget, with coalescing before multicast reads
-or encoding. Carry over adaptive pacing or a separate repair lane only
-if matched-rate runs demonstrate a need. The first acceptance run is
-five-voter Docker at equal offered load, with a clean run and a paused
-follower per mode, reporting useful repair, bytes and all-voter apply.
+In Skiff, use the hot log or existing WAL reader to materialize only
+the selected ranges. Keep the existing append-receipt and status path
+for volatile feedback; durable ACKs remain the only follower votes for
+commitment. The attempt tracking is term-scoped; a fuller selective
+receipt and credit report would also need to distinguish receiver
+incarnations. Carry over adaptive pacing or a separate repair lane
+only if matched-rate runs demonstrate a need. The acceptance matrix
+is five-voter Docker at equal offered load, with a clean run and a
+paused follower per mode, reporting useful repair, bytes and all-voter apply.
 Start at the existing 500k/s for 60 seconds comparison: every voter
 must apply all 30M entries, and multicast must narrow the gap against
 the same-run TCP control while preserving a leader-byte advantage.

@@ -642,6 +642,91 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
 }
 
 #[test]
+fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request() {
+    let mut node = elect(
+        Node::new(1, 2..=5)
+            .unwrap()
+            .with_multicast_selective_repair(true),
+    );
+    for _ in 0..8 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 8,
+    });
+    let gap = |from, first, through| Event::Received {
+        from,
+        message: Message::AppendGap {
+            term: 1,
+            first,
+            through,
+        },
+    };
+    node.step(gap(2, 2, 4));
+    node.step(gap(3, 4, 6));
+    let repair = node.step(Event::FlushRepairs);
+    assert!(repair_indexes(&repair).eq([4]));
+    assert!(
+        appends(&repair)
+            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .eq([(2, 2), (2, 3), (3, 5), (3, 6)])
+    );
+    node.step(gap(2, 2, 4));
+    assert!(node.step(Event::FlushRepairs).is_empty());
+    node.step(gap(2, 5, 6));
+    assert_eq!(appends(&node.step(Event::FlushRepairs)).count(), 2);
+    assert_eq!(node.commit_index(), 0);
+}
+
+#[test]
+fn selective_retry_waits_for_the_socket_batch_and_has_a_queue_deadline() {
+    let mut node = elect(
+        Node::new(1, [2, 3])
+            .unwrap()
+            .with_multicast_selective_repair(true),
+    );
+    for _ in 0..8 {
+        node.propose(Bytes::new()).unwrap();
+    }
+    node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through: 8,
+    });
+    let request = |node: &mut Node| {
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendGap {
+                term: 1,
+                first: 1,
+                through: 8,
+            },
+        });
+        appends(&node.step(Event::FlushRepairs)).count()
+    };
+    assert_eq!(request(&mut node), 8);
+    node.repair_handed_off(1, Some(2), 1, 4);
+    node.repair_handed_off(1, Some(3), 5, 8);
+    node.repair_handed_off(2, Some(2), 5, 8);
+    for _ in 0..2 {
+        node.step(Event::HeartbeatTimeout);
+        assert_eq!(request(&mut node), 0);
+    }
+    node.repair_handed_off(1, None, 5, 8);
+    node.step(Event::HeartbeatTimeout);
+    assert_eq!(request(&mut node), 0);
+    node.step(Event::HeartbeatTimeout);
+    assert_eq!(request(&mut node), 8);
+
+    for _ in 0..7 {
+        node.step(Event::HeartbeatTimeout);
+        assert_eq!(request(&mut node), 0);
+    }
+    node.step(Event::HeartbeatTimeout);
+    assert_eq!(request(&mut node), 8, "even an unqueued repair is retried");
+}
+
+#[test]
 fn multicast_gap_repair_merges_overlaps_without_filling_unrequested_ranges() {
     let mut node = elect(
         Node::new(1, 2..=5)

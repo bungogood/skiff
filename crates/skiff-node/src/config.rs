@@ -92,6 +92,7 @@ impl Default for Timing {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
+    pub(crate) multicast_repair: MulticastRepair,
     pub(crate) append_compression: AppendCompression,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
@@ -114,10 +115,19 @@ pub(crate) enum AppendCompression {
     Lz4,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum MulticastRepair {
+    Periodic,
+    Selective,
+    SelectiveDirected,
+}
+
 impl Default for Performance {
     fn default() -> Self {
         Self {
             replicate_before_sync: false,
+            multicast_repair: MulticastRepair::Periodic,
             append_compression: AppendCompression::Off,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
@@ -209,6 +219,11 @@ impl NodeConfig {
             && self.performance.udp_pace_mbps.is_some()
         {
             return Err("performance.udp_pace_mbps is only valid for UDP".into());
+        }
+        if self.performance.multicast_repair != MulticastRepair::Periodic {
+            let Transport::UdpMulticast { .. } = self.transport else {
+                return Err("selective performance.multicast_repair requires UDP multicast".into());
+            };
         }
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());

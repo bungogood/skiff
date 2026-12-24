@@ -46,6 +46,7 @@ const DATA_BATCH_CURRENT_FIXED: u8 = 10;
 const DATA_BATCH_CURRENT_VARIABLE: u8 = 11;
 const DATA_BATCH_INHERITED_FIXED: u8 = 12;
 const DATA_BATCH_INHERITED_VARIABLE: u8 = 13;
+const APPEND_PROBE: u8 = 14;
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 /// A protocol encoding or validation error.
@@ -67,7 +68,7 @@ pub enum Error {
 fn fixed_body_bytes(kind: u8) -> Result<usize, Error> {
     let fields = match kind {
         VOTE_GRANTED | VOTE_DENIED => 0,
-        APPEND_RECEIPT => 1,
+        APPEND_RECEIPT | APPEND_PROBE => 1,
         REQUEST_VOTE | APPEND_ACCEPTED | APPEND_REJECTED | APPEND_GAP => 2,
         HEARTBEAT => 3,
         DATA_APPEND => 4,
@@ -115,6 +116,7 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
             0,
         ),
         Message::AppendReceipt { term, .. } => (APPEND_RECEIPT, *term, 0),
+        Message::AppendProbe { term, .. } => (APPEND_PROBE, *term, 0),
         Message::AppendGap {
             term,
             first,
@@ -178,7 +180,9 @@ fn encode_body(message: &Message, bytes: &mut Vec<u8>) {
             bytes.put_u64(*match_index);
             bytes.put_u64(*retry_index);
         }
-        Message::AppendReceipt { through, .. } => bytes.put_u64(*through),
+        Message::AppendReceipt { through, .. } | Message::AppendProbe { through, .. } => {
+            bytes.put_u64(*through);
+        }
         Message::AppendGap { first, through, .. } => {
             bytes.put_u64(*first);
             bytes.put_u64(*through);
@@ -197,6 +201,20 @@ pub struct AppendBatch {
 }
 
 impl AppendBatch {
+    /// Returns the leader term and first log index covered by the batch.
+    #[must_use]
+    pub fn start_position(&self) -> (u64, u64) {
+        let Message::AppendEntries {
+            term,
+            prev_log_index,
+            ..
+        } = &self.first
+        else {
+            unreachable!("a batch starts with a data append");
+        };
+        (*term, *prev_log_index + 1)
+    }
+
     /// Starts a packet with one data append.
     ///
     /// # Errors
@@ -502,6 +520,10 @@ fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, 
             retry_index: payload.get_u64(),
         }),
         APPEND_RECEIPT => Ok(Message::AppendReceipt {
+            term,
+            through: payload.get_u64(),
+        }),
+        APPEND_PROBE => Ok(Message::AppendProbe {
             term,
             through: payload.get_u64(),
         }),

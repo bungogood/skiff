@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{AppendCompression, NodeConfig, Transport};
+use config::{AppendCompression, MulticastRepair, NodeConfig, Transport};
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
 use skiff_storage::{Config, FileStorage};
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
@@ -34,11 +34,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
     let storage = FileStorage::open(&config.data_dir, Config::default())?;
-    let node = storage
+    let mut node = storage
         .recover_node(config.node_id, peers.keys().copied())?
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
+    if config.performance.multicast_repair != MulticastRepair::Periodic {
+        node = node.with_multicast_selective_repair(
+            config.performance.multicast_repair == MulticastRepair::SelectiveDirected,
+        );
+    }
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::new(

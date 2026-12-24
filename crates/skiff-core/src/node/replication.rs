@@ -16,6 +16,8 @@ const MAX_REORDER_ENTRIES: u16 = 256;
 const MAX_REORDER_BYTES: usize = 256 * 1024;
 const MAX_GAP_REPAIR_ENTRIES: LogIndex = 256;
 const MAX_GAP_REPAIR_BYTES: u64 = 2 * 1024;
+const MAX_SELECTIVE_REPAIR_ENTRIES: LogIndex = 4_096;
+const MAX_SELECTIVE_REPAIR_BYTES: u64 = 192 * 1024;
 const MAX_UNCOMMITTED_ENTRIES: LogIndex = 1_048_576;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,8 +28,30 @@ pub(super) struct PeerProgress {
     receipt_fresh: bool,
     repaired_gap_this_tick: bool,
     pending_gap: Option<(LogIndex, LogIndex)>,
+    repair: Option<RepairAttempt>,
     // Before the common prefix is known, probe one position at a time.
     probe_previous: Option<LogIndex>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RepairAttempt {
+    through: LogIndex,
+    handed_through: LogIndex,
+    ticks: u8,
+}
+
+impl RepairAttempt {
+    fn tick(&mut self) -> bool {
+        self.ticks += 1;
+        // A stuck or discarded queue entry must eventually be requested
+        // again. Start the shorter retry budget once the socket has it.
+        self.ticks
+            >= if self.handed_through == self.through {
+                2
+            } else {
+                8
+            }
+    }
 }
 
 impl PeerProgress {
@@ -85,6 +109,8 @@ impl PeerProgress {
 
 #[derive(Debug, Default)]
 pub(super) struct LiveStream {
+    pub(super) selective: bool,
+    pub(super) directed: bool,
     // Inherited entries are repaired by unicast. A leader must be able to send
     // a current-term entry even if its inherited suffix exceeds a window.
     start: LogIndex,
@@ -235,6 +261,9 @@ impl Node {
         };
         for progress in peers.values_mut() {
             progress.repaired_gap_this_tick = false;
+            if retry && progress.repair.as_mut().is_some_and(RepairAttempt::tick) {
+                progress.repair = None;
+            }
         }
         let mut effects = Vec::new();
         if retry {
@@ -358,6 +387,7 @@ impl Node {
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
         if entry.is_none()
             && let RoleState::Follower(Some(progress)) = &mut self.role
+            && !self.multicast.as_ref().is_some_and(|live| live.selective)
         {
             // A keepalive gives a new chance to ask for a gap if the
             // previous request or repair was lost.
@@ -516,6 +546,7 @@ impl Node {
             return Vec::new();
         }
         let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
+        let selective = self.multicast.as_ref().is_some_and(|live| live.selective);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -523,7 +554,7 @@ impl Node {
             return Vec::new();
         };
         if progress.probe_previous.is_some()
-            || progress.repaired_gap_this_tick
+            || (!selective && progress.repaired_gap_this_tick)
             || through <= progress.match_index
             || through > progress.sent_through.max(multicast_sent)
         {
@@ -532,6 +563,39 @@ impl Node {
         // A durable ACK can overtake a gap request. Keep its missing suffix
         // and spend the repair budget only above the confirmed prefix.
         let first = first.max(progress.match_index + 1);
+        if selective {
+            if progress
+                .repair
+                .is_some_and(|attempt| first <= attempt.through)
+            {
+                return Vec::new();
+            }
+            // A later starting point reports that this follower has moved
+            // past the old hole. A reordered report cannot move it back.
+            if progress
+                .pending_gap
+                .is_some_and(|(pending, _)| pending >= first)
+            {
+                return Vec::new();
+            }
+            let eligible = progress.eligible(
+                &self.log,
+                multicast_sent,
+                self.replication_window.get().into(),
+                self.replication_window_bytes,
+            );
+            if first <= eligible {
+                let capped = self.log.window_tip(
+                    first - 1,
+                    through
+                        .min(eligible)
+                        .min(first.saturating_add(MAX_SELECTIVE_REPAIR_ENTRIES - 1)),
+                    MAX_SELECTIVE_REPAIR_BYTES,
+                );
+                progress.pending_gap = Some((first, capped));
+            }
+            return Vec::new();
+        }
         progress.repaired_gap_this_tick = true;
         let capped = self.log.window_tip(
             first - 1,
@@ -555,22 +619,118 @@ impl Node {
             return Vec::new();
         };
         let mut ranges = Vec::new();
-        for progress in peers.values_mut() {
+        for (&peer, progress) in peers {
             if let Some((first, through)) = progress.pending_gap.take()
                 && through > progress.match_index
             {
-                ranges.push((first.saturating_sub(1).max(progress.match_index), through));
+                if live.selective {
+                    progress.repair = Some(RepairAttempt {
+                        through,
+                        handed_through: first - 1,
+                        ticks: 0,
+                    });
+                }
+                ranges.push((
+                    first.saturating_sub(1).max(progress.match_index),
+                    through,
+                    peer,
+                ));
             }
         }
         let mut effects = Vec::new();
-        Self::emit_multicast_ranges(
-            &self.log,
-            self.hard_state.current_term,
-            live,
-            &mut ranges,
-            &mut effects,
-        );
+        let term = self.hard_state.current_term;
+        if live.directed {
+            Self::emit_selective_ranges(&self.log, term, live, &ranges, &mut effects);
+        } else {
+            let mut shared: Vec<_> = ranges
+                .into_iter()
+                .map(|(after, through, _)| (after, through))
+                .collect();
+            Self::emit_multicast_ranges(&self.log, term, live, &mut shared, &mut effects);
+        }
         effects
+    }
+
+    /// Records the part of a planned repair accepted by the UDP socket.
+    /// A group send can cover an outstanding range for several receivers.
+    pub fn repair_handed_off(
+        &mut self,
+        term: Term,
+        peer: Option<NodeId>,
+        first: LogIndex,
+        through: LogIndex,
+    ) {
+        if term != self.hard_state.current_term {
+            return;
+        }
+        let RoleState::Leader(peers) = &mut self.role else {
+            return;
+        };
+        for (&id, progress) in peers {
+            if peer.is_none_or(|peer| peer == id)
+                && let Some(attempt) = &mut progress.repair
+                && first <= attempt.handed_through.saturating_add(1)
+                && through > attempt.handed_through
+            {
+                attempt.handed_through = through.min(attempt.through);
+                attempt.ticks = 0;
+            }
+        }
+    }
+
+    fn emit_selective_ranges(
+        log: &LogState,
+        term: Term,
+        live: &mut LiveStream,
+        ranges: &[(LogIndex, LogIndex, NodeId)],
+        effects: &mut Vec<Effect>,
+    ) {
+        let mut boundaries: Vec<_> = ranges
+            .iter()
+            .flat_map(|&(after, through, _)| [after, through])
+            .collect();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        for pair in boundaries.windows(2) {
+            let (after, through) = (pair[0], pair[1]);
+            let mut demand = ranges
+                .iter()
+                .filter(|&&(start, end, _)| start <= after && through <= end);
+            let Some(&(_, _, peer)) = demand.next() else {
+                continue;
+            };
+            if demand.next().is_some() {
+                Self::emit_multicast_ranges(log, term, live, &mut [(after, through)], effects);
+            } else {
+                Self::emit_appends(log, term, peer, after, through, effects);
+            }
+        }
+    }
+
+    pub(super) fn append_probe(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        through: LogIndex,
+    ) -> Vec<Effect> {
+        if term != self.hard_state.current_term {
+            return Vec::new();
+        }
+        if let RoleState::Follower(Some(progress)) = &mut self.role
+            && progress.leader == from
+        {
+            progress.observed_ahead = progress.observed_ahead.max(through);
+            progress.reported_gap = 0;
+            // The previous data or ACK may have been lost. Only the
+            // locally matched prefix can be acknowledged, and the normal
+            // append path still waits for its WAL completion.
+            let matched = progress.matched_index;
+            let requested = progress.requested_commit;
+            let mut effects = self.finish_append(matched, requested, None);
+            effects.extend(self.report_append_progress());
+            return effects;
+        }
+        Vec::new()
     }
 
     pub(super) fn append_receipt(
@@ -714,6 +874,8 @@ impl Node {
         self.log.inherited_index = self.last_log_index();
         if let Some(live) = &mut self.multicast {
             *live = LiveStream {
+                selective: live.selective,
+                directed: live.directed,
                 start: durable,
                 ..LiveStream::default()
             };
@@ -730,6 +892,7 @@ impl Node {
                         receipt_fresh: false,
                         repaired_gap_this_tick: false,
                         pending_gap: None,
+                        repair: None,
                         probe_previous: (durable != 0).then_some(durable),
                     },
                 )
@@ -784,6 +947,27 @@ impl Node {
                 available = available.min(live.start.max(live.sent));
                 let mut ranges = Vec::new();
                 for (&peer, progress) in peers {
+                    if live.selective && progress.probe_previous.is_none() {
+                        effects.push(Effect::SendKeepalive {
+                            recipient: peer,
+                            message: Self::append_message(
+                                &self.log,
+                                term,
+                                progress.match_index,
+                                None,
+                            ),
+                        });
+                        if available > progress.match_index {
+                            effects.push(Effect::Send {
+                                recipient: peer,
+                                message: Message::AppendProbe {
+                                    term,
+                                    through: available,
+                                },
+                            });
+                        }
+                        continue;
+                    }
                     let through = progress.eligible(&self.log, available, window, bytes);
                     if let Some((after, through)) = progress.plan_appends(through, mode) {
                         if after == through {

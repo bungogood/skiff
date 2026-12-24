@@ -223,8 +223,22 @@ impl Node {
     /// messages and repair data.
     #[must_use]
     pub fn with_multicast_stream(mut self) -> Self {
-        self.multicast = Some(LiveStream::default());
+        self.multicast.get_or_insert_with(LiveStream::default);
         self
+    }
+
+    /// Enables receiver-driven repair for multicast replication.
+    #[must_use]
+    pub fn with_multicast_selective_repair(mut self, directed: bool) -> Self {
+        let live = self.multicast.get_or_insert_with(LiveStream::default);
+        live.selective = true;
+        live.directed = directed;
+        self
+    }
+
+    #[must_use]
+    pub fn multicast_selective_repair(&self) -> bool {
+        self.multicast.as_ref().is_some_and(|live| live.selective)
     }
 
     #[must_use]
@@ -367,6 +381,7 @@ impl Node {
                 retry_index,
             } => self.append_response(from, term, accepted, match_index, retry_index),
             Message::AppendReceipt { term, through } => self.append_receipt(from, term, through),
+            Message::AppendProbe { term, through } => self.append_probe(from, term, through),
             Message::AppendGap {
                 term,
                 first,
