@@ -44,6 +44,7 @@ impl FrontierSample {
 
 pub(super) struct PipelineTrace {
     pub(super) eligible: FrontierSample,
+    pub(super) queued: FrontierSample,
     pub(super) handed_off: FrontierSample,
     pub(super) received: FrontierSample,
     pub(super) synced: FrontierSample,
@@ -54,6 +55,7 @@ impl Default for PipelineTrace {
     fn default() -> Self {
         Self {
             eligible: FrontierSample::new("live_eligible", None),
+            queued: FrontierSample::new("live_queued", None),
             handed_off: FrontierSample::new("live_handed_off", None),
             received: FrontierSample::new("follower_admitted", None),
             synced: FrontierSample::new("wal_completed", None),

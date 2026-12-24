@@ -1996,7 +1996,7 @@ For an on-box, single-term diagnostic, set
 `SKIFF_TRACE_PIPELINE=1` and join `pipeline_trace` lines
 from the three voter logs on the sampled `index` (one
 per million entries, up to 128 per stage and peer).
-The leader records live selection, socket handoff,
+The leader records live selection, outbound queue entry, socket handoff,
 and processed durable ACKs by follower. Each follower
 records admission to its contiguous in-memory log and
 completion of the WAL group. This measures frontier

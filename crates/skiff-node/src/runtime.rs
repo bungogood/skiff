@@ -1433,6 +1433,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             append_range,
         };
         self.push_outbound(outbound, urgent, priority_repair);
+        if kind == OutboundKind::MulticastLive
+            && let Some(range) = append_range
+            && let Some(trace) = &mut self.pipeline_trace
+        {
+            trace.queued.record(range.through, Duration::ZERO);
+        }
         self.outbound_bytes = next_bytes;
         self.outbound_logical_deliveries = next_logical_deliveries;
         Ok(())
