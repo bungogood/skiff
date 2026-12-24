@@ -496,6 +496,21 @@ materializes large repair runs from a first-gap report, without the
 demo's selective receive bitmap or independent receiver credit.
 [Grafana run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-19778-01-udp-multicast-2m-450-hb20-accepted-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074356996&to=1798074475182).
 
+### No injected pause, same-build control
+
+Both runs offered 500k/s for 60 seconds and all five voters applied
+30M entries. TCP finished in 104.48 s (287k/s all-voter goodput)
+with 4.48 GB of leader handoff. Selective-directed multicast finished
+in 116.63 s (257k/s) with 4.14 GB of leader handoff, of which 0.99 GB
+was live traffic. The pause is therefore not necessary to reproduce
+high repair overhead. The TCP control was itself 44 s slower than
+the earlier paused TCP run; mean leader WAL sync during the offer
+was about 3.75 ms in both clean runs versus 1.39 ms in the earlier
+TCP baseline. Compare the transports within the clean pair;
+the shared-VM results do not isolate WAL contention from transport cost.
+[TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-20270-01-tcp-2m-0-hb20-clean-control-pause0-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074647264&to=1798074754748)
+and [selective-directed multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-20300-01-udp-multicast-2m-450-hb20-clean-directed-pause0-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074521237&to=1798074640863).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
