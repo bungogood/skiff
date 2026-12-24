@@ -2181,6 +2181,12 @@ was 23–24 ms, and `io.full` pressure accumulated for about
 48% of those windows. This locates a host storage slowdown
 without network loss. It does not distinguish SSD firmware
 or media behavior from filesystem and competing host I/O.
+The final small-buffer control completed at 57.77 MB/s
+with 12,162 follower drops. Both final trials applied
+only about 16% of the final-third offer. Their shared
+storage slowdown prevents ranking durable throughput
+by buffer size, even though the larger buffers clearly
+removed the observed socket loss.
 
 ### Chicago: scratch reuse comparison
 
