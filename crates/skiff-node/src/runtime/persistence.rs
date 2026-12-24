@@ -220,6 +220,12 @@ pub(crate) struct Completion {
 }
 
 impl Completion {
+    pub(super) fn trace_durable(&self, sample: &mut super::pipeline_trace::FrontierSample) {
+        if let Event::LogDurable { through, .. } = &self.event {
+            sample.record(*through, self.finished.elapsed());
+        }
+    }
+
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
         if let Some((collection, handoff)) = self.collection {
             telemetry.wal_group_timing(

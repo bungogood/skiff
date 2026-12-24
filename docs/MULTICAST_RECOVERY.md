@@ -1992,6 +1992,18 @@ The last two trials of the alternating sequence did not run.
 Grafana: [original window](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798125457-local-fill-live-1-1-1050000ps-60s-drain%2Fskiff-node&from=1798125457000&to=1798125530000),
 [doubled window](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798125556-local-fill-live-2-2-1050000ps-60s-drain%2Fskiff-node&from=1798125556000&to=1798125623000).
 
+For an on-box, single-term diagnostic, set
+`SKIFF_TRACE_PIPELINE=1` and join `pipeline_trace` lines
+from the three voter logs on the sampled `index` (one
+per million entries, up to 128 per stage and peer).
+The leader records live selection, socket handoff,
+and processed durable ACKs by follower. Each follower
+records admission to its contiguous in-memory log and
+completion of the WAL group. This measures frontier
+crossings, not exact packet timestamps. Use runs without
+gaps for one-to-one stage comparisons; use the first-gap
+trace for evidence about missing ranges.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
