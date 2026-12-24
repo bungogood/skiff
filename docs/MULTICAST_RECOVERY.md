@@ -1775,6 +1775,28 @@ sync time was 0.12–0.17 ms. Receive-buffer drop counters
 were small compared with the number of repair packets and
 cannot explain the amplification on their own.
 
+The automatic capacity search at a 1.2 Gb/s pacer confirmed
+575k/s in two 60 s trials (146.94 and 147.07 MB/s including
+drain). It classified 600k/s as overloaded in this campaign:
+the slowest voter applied 98.23% by 60 s, but applied only
+95.65% of the final 20 s offer during that window. This
+disagrees with the two earlier clean 600k/s trials. The
+controller reports the tested bracket and preserves the
+individual conditions rather than treating it as an
+architectural ceiling. Results:
+`skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/capacity-1798116377446789218.jsonl`.
+
+The immediately following storage-only control offered
+216 MB/s of original WAL per writer for 30 s (approximately
+192 MB/s of user bytes). Both three-writer modes persisted
+6.827 GB aggregate and verified 5.759 GB of user data in
+29.998 s. Re-encoding used 26.67 CPU-s; sharing the encoded
+payload and decoding after sync used 13.05 CPU-s (51% less).
+Raw sync p99 was 0.446 and 0.471 ms, respectively. This
+establishes a working storage stage at that offer, including
+payload verification; it does not include Raft, sockets,
+or an application state machine.
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
