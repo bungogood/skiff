@@ -1701,6 +1701,9 @@ traffic was forwarded. Linux `ice`, the private address,
 and MTU 1450 were restored, but carrier did not recover.
 SSH returned after reboot. The private interface was
 administratively up under `ice`, but still had no carrier.
+A Vultr API halt/start cycle confirmed the host stopped and
+booted again; SSH returned and the private port still had
+no carrier.
 Raw test logs are `dpdk-smoke-1798113990.log`
 and `dpdk-fixed-1798114053.log` alongside the scale data.
 
