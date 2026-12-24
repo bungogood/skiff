@@ -573,14 +573,31 @@ replication traffic stays on-box. The physical Ethernet link
 reported 100 Mb/s full duplex, but is not used for the data path;
 only SSH management and sparse OTLP export leave the box.
 
-The temporary fake-storage build substitutes immediate in-process
-completions for the WAL and writer queue. It still runs the usual
-Raft quorum, socket and apply paths. It regenerates only known
-benchmark commands for cold repair reads, using a bounded durable
-index as the visibility fence instead of retaining millions of
-payloads. The build refuses a term change or suffix replacement and
-offers no restart durability. The normal build still opens its
-disk WAL. OTLP for both builds uses the same Grafana instance.
+The fake storage regenerates only known benchmark commands for cold
+repair reads, using the simulated persisted index as the visibility
+fence instead of retaining millions of payloads. It refuses a term
+change or suffix replacement and offers no restart durability. The
+normal build still opens its disk WAL. Both use OTLP with the same
+Grafana instance.
+
+The first fake build completed writes inline. That was a poor disk
+control: it removed the asynchronous writer's batching as well as
+disk I/O. The 1.5M-entry smoke run handed off 6.03M TCP frames
+(roughly one per entry per follower) and 499 MB, and took 14.05 s
+for all voters to apply. The 30M-entry run timed out with about 15M
+applied. The data path was on loopback, so this run shows the cost of
+per-entry completion and framing rather than a router limit. Use a
+batched fake that keeps the production writer queue and group
+completions to isolate the storage backend.
+
+With the real NVMe WAL, five-voter TCP reached 30M applied on every
+voter in **64.20 s** at the 500k/s, 60-second offer. The leader
+committed 28.36M by offer end and handed off 6.12 GB over the run.
+Mean leader WAL sync was 12.0 ms during the offer, so the more
+expensive syncs did not reproduce Docker Desktop's 104.48 s result.
+The native run retained early replication and a 2 MiB WAL-group
+limit, as in the Docker controls.
+[Venera NVMe run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075478-tcp-disk-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798075478657&to=1798075545854).
 
 ## Related work and transport model
 
