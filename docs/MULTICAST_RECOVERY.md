@@ -2145,6 +2145,17 @@ Raw results:
 Grafana: [clean 256 MB/s run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798150875-opaque-live-1000000ps-60s%2Fskiff-node&from=1798150875000&to=1798150940000),
 [256 MB/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798150938-opaque-live-1000000ps-60s%2Fskiff-node&from=1798150938000&to=1798151007000).
 
+With those same 416 KiB sockets, a benchmark-only
+1 ms → 100 µs → 100 µs → 1 ms follower idle-wait
+sequence gave 174.57 → 255.94 → 255.92 → 255.95
+MB/s at the 256 MB/s offer. All four trials had zero
+UDP receive-buffer drops and reached full apply.
+Both 100 µs trials kept up, but so did one 1 ms
+control. The shorter wait raised total voter CPU to
+56.7–57.0 CPU-s versus 54.1 in the clean 1 ms control.
+The 174.57 MB/s result shows that overflow is not
+necessary for a sustained slowdown on Venera.
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
