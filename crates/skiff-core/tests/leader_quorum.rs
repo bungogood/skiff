@@ -680,6 +680,59 @@ fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request()
 }
 
 #[test]
+fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
+    for recovered in [false, true] {
+        let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());
+        for _ in 0..40 {
+            node.propose(Bytes::new()).unwrap();
+        }
+        let local = node.step(Event::LogDurable {
+            revision: LogRevision::INITIAL,
+            through: 40,
+        });
+        assert!(live_indexes(&local).eq(1..=8));
+        let ack = |from, match_index| Event::Received {
+            from,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index,
+                retry_index: match_index + 1,
+            },
+        };
+        for index in [8, 16, 24] {
+            assert!(live_indexes(&node.step(ack(2, index))).eq(index + 1..=index + 8));
+        }
+        let gap = || Event::Received {
+            from: 3,
+            message: Message::AppendGap {
+                term: 1,
+                first: 1,
+                through: 32,
+            },
+        };
+        node.step(gap());
+        assert_eq!(live_indexes(&node.step(ack(2, 32))).count(), 0);
+        assert_eq!(node.commit_index(), 32);
+        assert_eq!(node.peer_match_index(3), Some(0));
+
+        if recovered {
+            node.step(ack(3, 32));
+        } else {
+            for _ in 0..3 {
+                assert_eq!(
+                    live_indexes(&node.step(Event::HeartbeatKeepalive)).count(),
+                    0
+                );
+                node.step(gap());
+            }
+        }
+        assert!(live_indexes(&node.step(Event::HeartbeatTimeout)).eq(33..=40));
+        assert_eq!(node.commit_index(), 32);
+    }
+}
+
+#[test]
 fn selective_retry_waits_for_the_socket_batch_and_has_a_queue_deadline() {
     let mut node = elect(
         Node::new(1, [2, 3])

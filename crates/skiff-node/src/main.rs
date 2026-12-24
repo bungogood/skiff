@@ -39,11 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    if config.performance.multicast_repair != MulticastRepair::Periodic {
-        node = node.with_multicast_selective_repair(
-            config.performance.multicast_repair == MulticastRepair::SelectiveDirected,
-        );
-    }
+    node = match config.performance.multicast_repair {
+        MulticastRepair::Periodic => node,
+        MulticastRepair::Selective => node.with_multicast_selective_repair(false),
+        MulticastRepair::SelectiveDirected => node.with_multicast_selective_repair(true),
+        MulticastRepair::SelectiveRecovery => node.with_multicast_recovery_hold(),
+    };
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::new(

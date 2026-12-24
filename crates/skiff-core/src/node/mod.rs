@@ -236,6 +236,16 @@ impl Node {
         self
     }
 
+    /// Lets a progressing receiver briefly catch up before extending live multicast.
+    #[must_use]
+    pub fn with_multicast_recovery_hold(mut self) -> Self {
+        let live = self.multicast.get_or_insert_with(LiveStream::default);
+        live.selective = true;
+        live.directed = true;
+        live.hold_for_recovery = true;
+        self
+    }
+
     #[must_use]
     pub fn multicast_selective_repair(&self) -> bool {
         self.multicast.as_ref().is_some_and(|live| live.selective)

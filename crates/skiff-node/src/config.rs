@@ -121,6 +121,7 @@ pub(crate) enum MulticastRepair {
     Periodic,
     Selective,
     SelectiveDirected,
+    SelectiveRecovery,
 }
 
 impl Default for Performance {

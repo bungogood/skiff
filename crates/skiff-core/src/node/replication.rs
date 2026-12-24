@@ -18,6 +18,7 @@ const MAX_GAP_REPAIR_ENTRIES: LogIndex = 256;
 const MAX_GAP_REPAIR_BYTES: u64 = 2 * 1024;
 const MAX_SELECTIVE_REPAIR_ENTRIES: LogIndex = 4_096;
 const MAX_SELECTIVE_REPAIR_BYTES: u64 = 192 * 1024;
+const RECOVERY_LEASE_TICKS: u8 = 4;
 const MAX_UNCOMMITTED_ENTRIES: LogIndex = 1_048_576;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,6 +30,8 @@ pub(super) struct PeerProgress {
     repaired_gap_this_tick: bool,
     pending_gap: Option<(LogIndex, LogIndex)>,
     repair: Option<RepairAttempt>,
+    recovery_prefix: Option<LogIndex>,
+    recovery_ticks: u8,
     // Before the common prefix is known, probe one position at a time.
     probe_previous: Option<LogIndex>,
 }
@@ -111,6 +114,7 @@ impl PeerProgress {
 pub(super) struct LiveStream {
     pub(super) selective: bool,
     pub(super) directed: bool,
+    pub(super) hold_for_recovery: bool,
     // Inherited entries are repaired by unicast. A leader must be able to send
     // a current-term entry even if its inherited suffix exceeds a window.
     start: LogIndex,
@@ -261,6 +265,7 @@ impl Node {
         };
         for progress in peers.values_mut() {
             progress.repaired_gap_this_tick = false;
+            progress.recovery_ticks = progress.recovery_ticks.saturating_sub(1);
             if retry && progress.repair.as_mut().is_some_and(RepairAttempt::tick) {
                 progress.repair = None;
             }
@@ -277,6 +282,14 @@ impl Node {
                     message: Self::append_message(&self.log, term, previous, None),
                 }
             }));
+        }
+        if self
+            .multicast
+            .as_ref()
+            .is_some_and(|live| live.hold_for_recovery)
+        {
+            // A lease can expire while the leader has nothing new to persist.
+            self.replicate_all(Replicate::New, &mut effects);
         }
         effects.push(Effect::ResetTimer(Timer::Heartbeat));
         effects
@@ -554,6 +567,10 @@ impl Node {
             }
         });
         let selective = self.multicast.as_ref().is_some_and(|live| live.selective);
+        let hold_for_recovery = self
+            .multicast
+            .as_ref()
+            .is_some_and(|live| live.hold_for_recovery);
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -571,6 +588,16 @@ impl Node {
         // and spend the repair budget only above the confirmed prefix.
         let first = first.max(progress.match_index + 1);
         if selective {
+            let prefix = first - 1;
+            if hold_for_recovery
+                && progress
+                    .recovery_prefix
+                    .is_none_or(|previous| prefix > previous)
+            {
+                // Repeated requests for one hole must not renew the hold.
+                progress.recovery_prefix = Some(prefix);
+                progress.recovery_ticks = RECOVERY_LEASE_TICKS;
+            }
             if progress
                 .repair
                 .is_some_and(|attempt| first <= attempt.through)
@@ -884,6 +911,7 @@ impl Node {
             *live = LiveStream {
                 selective: live.selective,
                 directed: live.directed,
+                hold_for_recovery: live.hold_for_recovery,
                 start: durable,
                 ..LiveStream::default()
             };
@@ -901,6 +929,8 @@ impl Node {
                         repaired_gap_this_tick: false,
                         pending_gap: None,
                         repair: None,
+                        recovery_prefix: None,
+                        recovery_ticks: 0,
                         probe_previous: (durable != 0).then_some(durable),
                     },
                 )
@@ -993,7 +1023,12 @@ impl Node {
                 self.log
                     .window_tip(base, available.min(base.saturating_add(window)), bytes);
             let after = live.sent.max(live.start);
-            if after < through {
+            let recovering = live.hold_for_recovery
+                && peers.values().any(|peer| {
+                    let prefix = peer.match_index.max(peer.recovery_prefix.unwrap_or(0));
+                    peer.recovery_ticks != 0 && after.saturating_sub(prefix) >= 4 * window
+                });
+            if after < through && !recovering {
                 for index in (after + 1)..=through {
                     effects.push(Effect::MulticastAppend(Self::append_message(
                         &self.log,

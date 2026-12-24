@@ -852,6 +852,27 @@ that change would buy.
 
 [Matched TCP control in Grafana](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798078045-tcp-perf-1800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798078045791&to=1798078118436).
 
+### Recovery hold experiment
+
+`performance.multicast_repair = "selective-recovery"` adds a
+live-send hold to selective-directed repair. When the live tip
+is at least four replication windows beyond a follower that
+recently reported an advancing gap prefix, the leader stops
+extending the live stream so repair can use the existing pacer.
+The hold ends when the follower is close again or after four
+heartbeat ticks without a newer gap prefix. Repeated requests
+without progress do not renew it, so an unresponsive voter cannot
+hold the stream indefinitely. A heartbeat can resume the pending live tail even
+if the application offers no new commands.
+
+Live handoff already in the queue can still complete. This policy
+trades some healthy-voter throughput during catch-up for a chance
+to reduce all-voter drain; periodic repair is still the default.
+A deterministic test checks both resumption after catch-up and
+expiry when the same request is repeated. The matched Venera
+experiment uses a deliberate 150 ms pause of voter 3 during the
+offer so both policies have a recovery event to service.
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
