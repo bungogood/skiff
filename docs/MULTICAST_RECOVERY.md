@@ -632,6 +632,18 @@ or pause. This is a non-durable, on-box result.
 [selective-directed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075876-udp-selective-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075876295&to=1798075899545)
 and [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075898-tcp-control-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075898592&to=1798075921842).
 
+The same 20-second experiment with the real NVMe WAL also reached
+all-voter apply on all 20M entries in about 20.24 s across modes.
+TCP handed off 2.70 GB, periodic multicast 693.42 MB, and
+selective-directed multicast 664.91 MB. Mean leader WAL sync was
+about 5 ms in each run. These results use early replication and
+still require durable quorum acknowledgement for commit. They
+establish about 988k entries/s of durable all-voter throughput on
+Venera for this duration, not a sustained bandwidth ceiling.
+[Periodic](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075937-udp-disk-periodic-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075937337&to=1798075960577),
+[selective-directed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075960-udp-disk-selective-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075960515&to=1798075983761),
+and [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798075983-tcp-disk-control-1000000ps-20s-drain%2Fskiff-node&var-window=5s&from=1798075983507&to=1798076006752).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
