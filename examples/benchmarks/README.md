@@ -8,12 +8,20 @@ supplied runner. It does not change Raft behavior or the production
 admission policy.
 
 The runner command receives `{label}`, `{rate}`, and `{seconds}`. For
-each trial it must create `*-{label}-{rate}ps-*-drain` under `--artifacts`
-and write `run.json`, `metrics.json`, and the leader's `1.log`. The run
+each trial it must create `*-{label}-{rate}ps-*-drain` under `--artifacts`.
+For the original runner, write `run.json`, `metrics.json`, and the leader's `1.log`. The run
 record supplies `count`, `command_bytes`, `offer_seconds`, and `voters`.
 The metrics file must contain the Prometheus range series
 `skiff_log_apply_index`, keyed by voter `instance`, and `1.log` must
 include `bench_offer_start_unix_ns=<unix nanoseconds>`.
+
+Runners that measure user-command apply directly can instead write
+`summary.json` with `rate`, `seconds`, `target`, `command_bytes`,
+`voters`, `apply_targets` (completion timestamps keyed by voter),
+`finish_s` (elapsed to the last voter), `applied_at_end` (the slowest
+voter's command count), and `final_third_fraction`. Use this contract
+for payload blocks, where one Raft index can represent multiple user
+commands.
 
 For example, supply the existing fixed-offer runner with its binary
 and transport options, keeping the same storage and pacing for every

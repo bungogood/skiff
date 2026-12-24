@@ -10,6 +10,25 @@ import time
 
 
 def measure(directory, rate, seconds):
+    summary_path = directory / "summary.json"
+    if summary_path.is_file():
+        summary = json.loads(summary_path.read_text())
+        target = rate * seconds
+        if (summary["rate"] != rate or summary["seconds"] != seconds
+                or summary["target"] != target
+                or set(summary["apply_targets"]) != {str(voter) for voter in summary["voters"]}):
+            raise ValueError(f"missing or mismatched offer in {directory}")
+        finish = summary["finish_s"]
+        command_bytes = summary["command_bytes"]
+        return {
+            "artifact": str(directory),
+            "rate": rate,
+            "offered_user_mb_s": rate * command_bytes / 1e6,
+            "finish_s": finish,
+            "verified_user_mb_s": target * command_bytes / (finish * 1e6) if finish else None,
+            "applied_fraction": summary["applied_at_end"] / target,
+            "tail_apply_fraction": summary["final_third_fraction"],
+        }
     run = json.loads((directory / "run.json").read_text())
     metrics = json.loads((directory / "metrics.json").read_text())
     marker = re.search(r"bench_offer_start_unix_ns=(\d+)", (directory / "1.log").read_text())

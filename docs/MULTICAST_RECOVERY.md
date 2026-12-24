@@ -2212,6 +2212,23 @@ offer, but those runs used a different host and feeder.
 Treat the large CPU difference as an indication until
 the old codec is measured on the same replacement host.
 
+Interleaving the previous codec and shared blocks on
+that same host at the 332.8 MB/s offer confirmed the CPU
+gap. The old path used 158.26–158.29 CPU-s and delivered
+331.37–332.07 MB/s; the shared-block run used 54.07 CPU-s
+and delivered 332.79 MB/s. That is about 66% less voter
+CPU for comparable throughput, with WAL body volume
+falling from 9.27 to 9.10 GB per voter. Both feeders
+generated the same synthetic command pattern inside the
+timed run, using their respective entry formats.
+
+At 1.6M commands/s with a 2.0 Gb/s pacer, the shared
+path sustained 409.40–409.44 MB/s in two one-minute
+trials. All voters applied 96M commands in each run
+with zero UDP receive-buffer drops, 24–30 ms drain,
+and about 67.2 CPU-s total. This still served the full
+offer and does not locate the ceiling.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
