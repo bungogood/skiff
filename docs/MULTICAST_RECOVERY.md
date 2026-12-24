@@ -1924,6 +1924,20 @@ The longer waits put pressure on quorum feedback even
 without packet loss. Raw artifacts:
 `/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-high-*`.
 
+A follow-up at the same offer doubled only the leader's
+uncommitted byte limit at 2.5 ms. It left the replication
+window and WAL limits fixed. Both runs reached roughly
+20,695 outstanding entries, versus 10,347 with the
+original limit. Median outstanding entries rose from
+8,747 to about 19,240. The extra backlog did not feed
+larger groups or improve goodput: 204.90–205.59 MB/s,
+versus 205.93 MB/s at the original limit. At 1.5 ms with
+the original limit, WAL body groups grew to 241–243 KiB,
+but goodput still dropped to 229.95 MB/s relative to
+the 1 ms runs. All four runs reached full apply with
+zero UDP socket drops. Raw artifacts:
+`/var/tmp/skiff-chicago-DSSSYl/skiff-chicago-*-local-fill-credit-*`.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
