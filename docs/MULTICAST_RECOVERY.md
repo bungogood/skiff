@@ -1126,6 +1126,64 @@ Venera artifacts: `/var/tmp/skiff-venera-QKMdDu/campaign-1798082924.jsonl`.
 Grafana: [50M UDP repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798083314-paper-fake-density-50m-udp-r2-1800000ps-28s-drain%2Fskiff-node&from=1798083314000&to=1798083350000)
 and [60M UDP repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798083194-paper-fake-density-60m-udp-r2-1800000ps-34s-drain%2Fskiff-node&from=1798083194000&to=1798083236000).
 
+#### Bigger windows and a longer interruption
+
+The follow-up used an explicit **650 Mb/s** budget in both
+multicast modes. At 60M entries, 1.6M/s and a 150 ms pause,
+it tested the baseline (32,768-entry replication window and
+65,536-entry WAL queue), then 4× the replication and WAL
+queue/admission limits, then the same 4× limits with an
+8 MiB group ceiling and 12 ms collection delay instead of
+2 MiB and 4 ms. Every trial finished on all five voters.
+
+| Profile | Selective UDP finish (s), repeats 1 / 2 | Hybrid finish (s), repeats 1 / 2 | UDP leader GB, min–max | Hybrid leader GB, min–max |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline | 46.44 / 84.86 | 72.75 / 49.75 | 2.00–2.02 | 1.98–2.00 |
+| Larger credit | 131.08 / 127.31 | 88.70 / 137.02 | 5.63–7.32 | 3.60–4.12 |
+| Larger credit and groups | 117.21 / 112.41 | 119.86 / 143.66 | 5.23–5.49 | 5.58–6.06 |
+
+All profiles handed off about **1.98 GB of live data**. Hybrid
+TCP repair alone grew from 0.8–15.9 MB on baseline to
+1.62–2.14 GB with larger credit, then 3.60–4.08 GB with
+larger credit and groups. The excess UDP handoff includes
+directed repair and control, which were not split by the binary
+used for these trials. Actual mean leader WAL groups were
+1.11–1.19 MiB on baseline and just 0.82–1.51 MiB under the
+8 MiB ceiling. The changes increased repair amplification
+without reliably increasing batches. This A/B does not
+distinguish sender replication window from WAL queue or
+admission credit, which rose together. Keep the smaller
+profile as the control and vary those limits independently.
+
+For the longer interruption, one voter stopped for 3 s after
+10 s of a 30 s, 48M-entry offer (1.6M/s). With the
+**non-durable** batched fake backend, both UDP and hybrid
+reduced a 4.71–4.77M-entry simulated persistence gap
+to below 300k in about 3.5 s after resume, then
+finished all four runs in 30.20 s at 1.75 GB of leader
+handoff. The hybrid used 158–163 MB of that for TCP repair.
+The paused receiver saw about 119k–120k UDP buffer drops
+in each run.
+
+On real WAL the hybrid completed in 68.18 and 72.84 s;
+selective UDP completed in 93.69 and 68.15 s. Only
+7.12–10.85M of 48M were admitted by offer end for the hybrid
+and 19.72–24.28M for UDP. The pause also occurred under very
+different leader rates: the sampled peak paused-voter gap
+was about 0.67–0.70M in three runs and 4.85M in the second
+UDP run. These durable pairs do not isolate repair rate:
+each cluster finished within 0.21 s across voters and
+wall-clock completion mainly reflected WAL/admission rate.
+The controlled large-gap test found no meaningful recovery
+advantage for TCP at this rate and budget.
+
+Run indexes under `/var/tmp/skiff-venera-QKMdDu/`:
+`campaign-1798083385.jsonl` (credit and groups),
+`campaign-1798084665.jsonl` (non-durable long pause), and
+`campaign-1798084793.jsonl` (durable long pause).
+Grafana: [large-credit hybrid](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798083985-paper-wal-groups-60m-hybrid-r2-1600000ps-38s-drain%2Fskiff-node&from=1798083985000&to=1798084134000)
+and [controlled long pause](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798084697-paper-bulk-48m-hybrid-r1-1600000ps-30s-drain%2Fskiff-node&from=1798084697000&to=1798084729000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
