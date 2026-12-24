@@ -263,6 +263,7 @@ impl Outbound {
 struct UdpPacing {
     megabits_per_second: std::num::NonZeroU32,
     next_send: Instant,
+    catch_up: bool,
     deferred_retries: u8,
     priority_repairs_sent: usize,
 }
@@ -272,6 +273,20 @@ impl UdpPacing {
         let wire_bytes = bytes + datagrams * PACED_FRAME_OVERHEAD;
         let ns = (wire_bytes as u64 * 8_000).div_ceil(u64::from(self.megabits_per_second.get()));
         Duration::from_nanos(ns)
+    }
+
+    fn sent(&mut self, now: Instant, bytes: usize, datagrams: usize) {
+        let interval = self.send_time(bytes, datagrams);
+        let start = if self.catch_up {
+            // Preserve the existing schedule when a wake is slightly late.
+            // After a long idle or stall, recover at most half a batch's
+            // service time so the next batch still has to wait.
+            self.next_send
+                .max(now.checked_sub(interval / 2).unwrap_or(now))
+        } else {
+            now
+        };
+        self.next_send = start + interval;
     }
 
     fn heartbeat(&mut self, backlog: bool) -> Event {
@@ -442,10 +457,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(runtime)
     }
 
-    pub(crate) fn with_udp_pacing(mut self, megabits_per_second: std::num::NonZeroU32) -> Self {
+    pub(crate) fn with_udp_pacing(
+        mut self,
+        megabits_per_second: std::num::NonZeroU32,
+        catch_up: bool,
+    ) -> Self {
         self.udp_pacing = Some(UdpPacing {
             megabits_per_second,
             next_send: Instant::now(),
+            catch_up,
             deferred_retries: 0,
             priority_repairs_sent: 0,
         });
@@ -1231,6 +1251,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
             }
             if !sending_urgent && let Some(pacing) = &mut self.udp_pacing {
+                if self.outbound.len() > sent {
+                    self.telemetry
+                        .paced_send_lateness(now.saturating_duration_since(pacing.next_send));
+                }
                 let repairs = sent.min(self.priority_repair_outbound.saturating_sub(start));
                 self.priority_repair_outbound -= repairs;
                 if repairs != 0 {
@@ -1246,8 +1270,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if sending_urgent {
                 self.urgent_outbound -= sent;
             } else if let Some(pacing) = &mut self.udp_pacing {
-                // Approximate tagged Ethernet time, including IPv4 and UDP headers.
-                pacing.next_send = now + pacing.send_time(sent_bytes, sent);
+                pacing.sent(now, sent_bytes, sent);
             }
             self.outbound_bytes = self
                 .outbound_bytes
@@ -1772,7 +1795,7 @@ mod tests {
         let network = SimulatedNetwork::default();
         let sender = network.bind("127.0.0.1:9101".parse().unwrap()).unwrap();
         let _receiver = network.bind(destination).unwrap();
-        let mut runtime = runtime(sender).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(sender).with_udp_pacing(1000u32.try_into().unwrap(), false);
         for _ in 0..=PACED_SEND_BATCH {
             runtime
                 .enqueue_packet(destination, vec![1; 1024].into(), OutboundKind::Append, 1)
@@ -1798,8 +1821,33 @@ mod tests {
     }
 
     #[test]
+    fn pacing_recovers_small_wakeup_delays_without_banking_idle_credit() {
+        let mut runtime =
+            runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap(), true);
+        let pacing = runtime.udp_pacing.as_mut().unwrap();
+        let scheduled = pacing.next_send;
+        let interval = pacing.send_time(32 * 1024, 32);
+        let slightly_late = scheduled + interval / 4;
+
+        pacing.sent(slightly_late, 32 * 1024, 32);
+        assert_eq!(pacing.next_send, scheduled + interval);
+
+        let long_after_due = scheduled + Duration::from_secs(1);
+        pacing.sent(long_after_due, 32 * 1024, 32);
+        assert_eq!(
+            pacing.next_send.duration_since(long_after_due),
+            interval - interval / 2
+        );
+
+        pacing.catch_up = false;
+        pacing.sent(slightly_late, 32 * 1024, 32);
+        assert_eq!(pacing.next_send, slightly_late + interval);
+    }
+
+    #[test]
     fn paced_backlog_only_defers_retries_for_a_bounded_time() {
-        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime =
+            runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap(), false);
         let pacing = runtime.udp_pacing.as_mut().unwrap();
         for _ in 0..MAX_DEFERRED_RETRIES {
             assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
@@ -1814,7 +1862,7 @@ mod tests {
     fn targeted_repairs_get_a_bounded_head_start() {
         let destination = "127.0.0.1:9102".parse().unwrap();
         let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 1 })
-            .with_udp_pacing(1000u32.try_into().unwrap());
+            .with_udp_pacing(1000u32.try_into().unwrap(), false);
         runtime
             .enqueue_packet(destination, vec![1].into(), OutboundKind::Append, 1)
             .unwrap();
@@ -1841,7 +1889,8 @@ mod tests {
     #[test]
     fn paced_keepalives_coalesce_without_displacing_other_control() {
         let destination = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime =
+            runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap(), false);
         for (value, kind) in [
             (1, OutboundKind::Keepalive),
             (2, OutboundKind::Control),

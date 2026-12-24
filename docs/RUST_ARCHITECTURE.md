@@ -783,6 +783,15 @@ by default. The paced queue is bounded at 32 MiB and 32,768 frames;
 overflow is counted in `skiff.network.paced_queue.drops` and recovered
 through ordinary Raft retries.
 
+Opt-in `[performance] udp_pace_schedule = "catch-up"` keeps
+the scheduled byte rate when a busy sender wakes a little
+late. Each paced batch can recover at most half its own
+wire time; it cannot bank idle time for a large burst.
+Urgent control and the maximum frames per paced batch
+are unchanged. `skiff.network.paced.send_lateness.duration`
+measures missed deadlines for sends that leave additional
+frames in the queue, independently of the queued frame's age.
+
 For the same million-command Mac UDP unicast burst at a 16 MiB WAL group
 cap, two unpaced runs applied **1.03M commands/s**, with **2,569–4,135**
 kernel buffer drops and **433–456 ms** admission-to-apply p99. A

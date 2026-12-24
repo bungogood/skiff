@@ -126,6 +126,7 @@ pub(crate) struct Performance {
     pub(crate) wal_batch_submissions: bool,
     pub(crate) udp_socket_buffer_bytes: Option<NonZeroUsize>,
     pub(crate) udp_pace_mbps: Option<NonZeroU32>,
+    pub(crate) udp_pace_schedule: UdpPaceSchedule,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -135,6 +136,13 @@ pub(crate) enum MulticastRepair {
     Selective,
     SelectiveDirected,
     SelectiveRecovery,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UdpPaceSchedule {
+    Relative,
+    CatchUp,
 }
 
 impl Default for Performance {
@@ -155,6 +163,7 @@ impl Default for Performance {
             wal_batch_submissions: false,
             udp_socket_buffer_bytes: None,
             udp_pace_mbps: None,
+            udp_pace_schedule: UdpPaceSchedule::Relative,
         }
     }
 }
@@ -262,6 +271,13 @@ impl NodeConfig {
         }
         if self.run_duration_ms == Some(0) {
             return Err("run_duration_ms must be positive".into());
+        }
+        if self.performance.udp_pace_schedule == UdpPaceSchedule::CatchUp
+            && self.performance.udp_pace_mbps.is_none()
+        {
+            return Err(
+                "performance.udp_pace_schedule = \"catch-up\" requires udp_pace_mbps".into(),
+            );
         }
         self.validate_payload()?;
         self.validate_network()

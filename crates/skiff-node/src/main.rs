@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{MulticastRepair, NodeConfig, Transport};
+use config::{MulticastRepair, NodeConfig, Transport, UdpPaceSchedule};
 use payload::BlockApplication;
 use runtime::{Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits};
 use skiff_storage::{Config, FileStorage};
@@ -87,7 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime = runtime.with_tcp_repair(tcp_repair);
     }
     if let Some(rate) = config.performance.udp_pace_mbps {
-        runtime = runtime.with_udp_pacing(rate);
+        runtime = runtime.with_udp_pacing(
+            rate,
+            config.performance.udp_pace_schedule == UdpPaceSchedule::CatchUp,
+        );
     }
     if let Transport::UdpMulticast {
         repair: Some(repair),

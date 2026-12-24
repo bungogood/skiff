@@ -23,6 +23,7 @@ struct Instruments {
     paced_queue_drops: Counter<u64>,
     priority_repairs_sent: Counter<u64>,
     oldest_sent_frame_age_ns: Histogram<u64>,
+    paced_send_lateness_ns: Histogram<u64>,
     receive_storage_blocked_ns: Counter<u64>,
     frame_bytes_sent: Counter<u64>,
     multicast_bytes_sent: Counter<u64>,
@@ -87,6 +88,17 @@ impl Telemetry {
             .with_resource(resource)
             .with_view(|instrument| {
                 let boundaries = match instrument.name() {
+                    "skiff.network.paced.send_lateness.duration" => vec![
+                        5_000.0,
+                        10_000.0,
+                        25_000.0,
+                        50_000.0,
+                        100_000.0,
+                        250_000.0,
+                        500_000.0,
+                        1_000_000.0,
+                        5_000_000.0,
+                    ],
                     "skiff.hard_state.persistence.duration"
                     | "skiff.wal.group.duration"
                     | "skiff.wal.collection.duration"
@@ -149,6 +161,11 @@ impl Telemetry {
                 &meter,
                 "skiff.network.outbound.oldest_sent.duration",
                 "Age of the oldest frame accepted in an outbound send batch",
+            ),
+            paced_send_lateness_ns: duration_histogram(
+                &meter,
+                "skiff.network.paced.send_lateness.duration",
+                "Time past the scheduled send of a paced batch that left queued frames behind",
             ),
             receive_storage_blocked_ns: counter(
                 &meter,
@@ -421,6 +438,14 @@ impl Telemetry {
     pub(crate) fn oldest_sent_frame_age(&self, age: Duration) {
         if let Some(inner) = &self.inner {
             inner.oldest_sent_frame_age_ns.record(duration_ns(age), &[]);
+        }
+    }
+
+    pub(crate) fn paced_send_lateness(&self, lateness: Duration) {
+        if let Some(inner) = &self.inner {
+            inner
+                .paced_send_lateness_ns
+                .record(duration_ns(lateness), &[]);
         }
     }
 
