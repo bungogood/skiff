@@ -511,6 +511,59 @@ the shared-VM results do not isolate WAL contention from transport cost.
 [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-20270-01-tcp-2m-0-hb20-clean-control-pause0-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074647264&to=1798074754748)
 and [selective-directed multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-20300-01-udp-multicast-2m-450-hb20-clean-directed-pause0-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074521237&to=1798074640863).
 
+### Where the long drain occurred
+
+The generator schedules offers on a clock and keeps trying to admit
+any backlog after the offer window. At 60 s the clean TCP leader had
+admitted 18.805M entries, with 18.801M already durable, committed and
+applied. The four followers had applied about 18.77–18.81M as well.
+About 11.2M scheduled entries had not yet entered the log. The 44.48 s
+tail was dominated by feeding that backlog through the pipeline,
+not by applying an already-committed log.
+
+The earlier TCP run admitted 29.912M by 60 s. WAL group sizes were
+comparable: typical five-to-ten-second intervals averaged roughly
+0.16–0.25 MiB per leader sync in the slow run versus 0.17–0.19 MiB
+in the earlier run. During seconds 5–10 in the slow run, observed
+mean sync calls took about 15 ms on the leader and sampled followers,
+versus about 1.2 ms earlier. Total leader time in WAL sync calls was
+41.31 s versus 13.99 s. This locates a shared persistence slowdown;
+the sync timing alone cannot distinguish the disk backend, VM
+scheduling, or contention during the writeback.
+
+4.48 GB of TCP handoff over 104.48 s averages 42.9 MB/s across
+the leader's four destinations. The planned offer itself represents
+64 MB/s of command bodies across four copies before framing, so this
+run is not a TCP saturation test. A separate raw TCP control on the
+same Docker VM sent 512 MiB apiece to four bridge-network receivers
+in 0.391 s (about 5.5 GB/s aggregate). It had no framing, application
+work, or writes at the receivers. It tests virtual-network headroom,
+not durable throughput or the physical NIC.
+
+In a short disk–RAM–disk control at the same 500k/s offer, five
+million entries finished on all five voters in 10.12 s, 10.24 s,
+and 10.17 s, respectively. The same binary and 384 MiB initial WAL
+segment size were used in each test; the smaller segment fits the
+test-only tmpfs mount. The two disk runs averaged 1.80 and 1.98 ms
+per leader WAL sync; tmpfs was about 1 µs. This short control did
+not reproduce the 60-second slowdown. It establishes that the
+usual short-run disk cost fits the offer rate, not that long-run
+persistence or CPU contention is absent.
+[Disk](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21378-01-tcp-2m-0-hb20-overlay-wal-pause0-5v-500000ps-10s-drain%2Fskiff-node&var-window=5s&from=1798074972867&to=1798074985991),
+[RAM](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21378-02-tcp-2m-0-hb20-ram-wal-pause0-ram-wal-5v-500000ps-10s-drain%2Fskiff-node&var-window=5s&from=1798074989018&to=1798075002257),
+and [disk repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21378-03-tcp-2m-0-hb20-overlay-repeat-pause0-5v-500000ps-10s-drain%2Fskiff-node&var-window=5s&from=1798075004522&to=1798075017690).
+
+Compressing the same five million entries into a five-second,
+1M/s offer produced all-voter completion at 5.26 s on disk, 5.31 s
+on tmpfs, and 5.22 s back on disk. The disk runs delivered about
+950–958k entries/s and 130–131 MB/s of leader handoff through drain.
+Removing sync latency still did not speed up this burst. A longer
+disk-backed control must reproduce the slow interval before these
+measurements can identify what caused it.
+[Disk](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21550-01-tcp-2m-0-hb20-overlay-burst-pause0-5v-1000000ps-5s-drain%2Fskiff-node&var-window=5s&from=1798075033070&to=1798075041335),
+[RAM](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21550-02-tcp-2m-0-hb20-ram-burst-pause0-ram-wal-5v-1000000ps-5s-drain%2Fskiff-node&var-window=5s&from=1798075041936&to=1798075050244),
+and [disk repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-21550-03-tcp-2m-0-hb20-overlay-burst-repeat-pause0-5v-1000000ps-5s-drain%2Fskiff-node&var-window=5s&from=1798075050628&to=1798075058851).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
