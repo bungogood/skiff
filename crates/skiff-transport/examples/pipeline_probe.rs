@@ -326,23 +326,42 @@ fn receive_batch(
     }
 }
 
-fn wal_sync(storage: &mut FileStorage) -> impl FnMut(Entry) -> Option<u64> + '_ {
-    let mut batch = Vec::with_capacity(usize::try_from(GROUP).expect("bounded batch"));
+#[derive(Default)]
+struct WalTiming {
+    append: Duration,
+    sync: Duration,
+}
+
+fn wal_sync<'a>(
+    storage: &'a mut FileStorage,
+    timing: &'a mut WalTiming,
+    group: u64,
+) -> impl FnMut(Entry) -> Option<u64> + 'a {
+    let mut batch = Vec::with_capacity(usize::try_from(group).expect("bounded batch"));
     move |entry: Entry| {
         let through = entry.index;
         batch.push(entry);
-        if through % GROUP != 0 {
+        if through % group != 0 {
             return None;
         }
+        let start = Instant::now();
         storage.append_log(&batch).expect("append WAL group");
+        timing.append += start.elapsed();
+        let start = Instant::now();
         let durable = storage.sync_log().expect("sync WAL group");
+        timing.sync += start.elapsed();
         assert_eq!(durable, through);
         batch.clear();
         Some(durable)
     }
 }
 
-fn measure_wal(directory: &Path, sockets: &mut SocketTrial, datagrams: &[Datagram<'_>]) {
+fn measure_wal(
+    directory: &Path,
+    sockets: &mut SocketTrial,
+    datagrams: &[Datagram<'_>],
+    group: u64,
+) {
     let mut samples = Vec::new();
     let replicas = sockets.receivers.len();
     for _ in 0..5 {
@@ -367,13 +386,21 @@ fn measure_wal(directory: &Path, sockets: &mut SocketTrial, datagrams: &[Datagra
                 storage
             })
             .collect::<Vec<_>>();
+        let mut times = (0..replicas)
+            .map(|_| WalTiming::default())
+            .collect::<Vec<_>>();
         let start = Instant::now();
         if replicas == 1 {
-            sockets.run(datagrams, wal_sync(&mut storages[0]));
+            sockets.run(datagrams, wal_sync(&mut storages[0], &mut times[0], group));
         } else {
-            sockets.run_parallel(datagrams, storages.iter_mut().map(wal_sync).collect());
+            let syncs = storages
+                .iter_mut()
+                .zip(&mut times)
+                .map(|(storage, timing)| wal_sync(storage, timing, group))
+                .collect();
+            sockets.run_parallel(datagrams, syncs);
         }
-        samples.push(start.elapsed());
+        samples.push((start.elapsed(), times));
         drop(storages);
         for (id, path) in (2..).zip(directories) {
             let reopened = FileStorage::open(path.path(), Config::default()).expect("reopen WAL");
@@ -381,17 +408,26 @@ fn measure_wal(directory: &Path, sockets: &mut SocketTrial, datagrams: &[Datagra
             assert_eq!(follower.durable_index(), ENTRIES);
         }
     }
-    samples.sort_unstable();
-    let seconds = samples[samples.len() / 2].as_secs_f64();
+    samples.sort_unstable_by_key(|(elapsed, _)| *elapsed);
+    let (elapsed, times) = &samples[samples.len() / 2];
+    let seconds = elapsed.as_secs_f64();
     let bytes = u32::try_from(ENTRIES).expect("bounded corpus")
         * u32::try_from(COMMAND_BYTES).expect("bounded command");
     println!(
         "LZ4 UDP + {replicas} follower(s) (prebuilt frames, real LZ4 WAL): {:.1} user MB/s \
-         (median of {} short trials, {:.3} s for the median trial)",
+         (group={group}, median of {} short trials, {seconds:.3} s)",
         f64::from(bytes) / seconds / 1e6,
         samples.len(),
-        seconds,
     );
+    let count = u32::try_from(ENTRIES / group).expect("bounded corpus");
+    for (voter, timing) in times.iter().enumerate() {
+        println!(
+            "  follower {}: {count} groups, append mean {:.3} ms, sync mean {:.3} ms",
+            voter + 2,
+            timing.append.as_secs_f64() * 1e3 / f64::from(count),
+            timing.sync.as_secs_f64() * 1e3 / f64::from(count),
+        );
+    }
 }
 
 fn measure(label: &str, minimum: Duration, mut run: impl FnMut()) {
@@ -487,7 +523,9 @@ fn main() {
                 );
             }
             if compress && let Some(directory) = &wal_directory {
-                measure_wal(Path::new(directory), sockets, &datagrams);
+                for group in [GROUP, 1024, 4096] {
+                    measure_wal(Path::new(directory), sockets, &datagrams, group);
+                }
             }
         }
     }

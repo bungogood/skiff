@@ -68,9 +68,11 @@ but cannot predict the combined pipeline's rate.
    bounds the backlog. Pass an existing directory as the
    optional second argument to add real LZ4 WAL to the one-
    and two-follower paths. Both use the same prebuilt frames
-   and 256-entry groups, report the median of five short trials,
-   exclude WAL creation, and reopen each WAL to check the
-   durable frontier. The two writers can sync concurrently,
+   and sweep 256, 1,024, and 4,096 entries per sync without
+   changing packet boundaries. They report the median of
+   five short trials and time append and sync separately.
+   They exclude WAL creation and reopen each WAL to check
+   the durable frontier. The two writers can sync concurrently,
    but each blocks its own follower thread during sync. The
    live runtime instead has asynchronous WAL workers and
    adaptive grouping. Compare those separately from the
