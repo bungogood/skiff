@@ -1654,6 +1654,44 @@ Raw campaign: `venera:/var/tmp/skiff-venera-QKMdDu/campaign-1798111687.jsonl`.
 Grafana: [matched structured](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798111687-paper-payload-1024-structured-6m-udp-r1-100000ps-60s-drain%2Fskiff-node&from=1798111687000&to=1798111781500),
 [matched random](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798111787-paper-payload-1024-random-6m-udp-r1-100000ps-60s-drain%2Fskiff-node&from=1798111787000&to=1798111959900).
 
+##### Chicago single-host capacity check
+
+One Vultr Chicago bare-metal EPYC 4245P hosted three real
+voters on an isolated virtual bridge. All WALs were on one
+Samsung `MZQL2960HCJR-00A07` NVMe and ext4. These are on-box
+results; the physical 25 Gb/s NIC did not carry replication
+traffic. The 60 s offers used synthetic 256-byte commands,
+selective-recovery multicast, wire and WAL LZ4, and a
+1.2 Gb/s sender pacer, matching Venera's capacity bracket.
+
+| Offer (k commands/s) | Slowest applied at 60 s | Finish (s) | Durable goodput incl. drain (MB/s) | UDP receive-buffer drops | Mean sync across voters (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 425 | 99.75% | 60.16 | 108.51 | 0 | 0.34–0.41 |
+| 500 | 99.55% | 60.25 | 127.46 | 38 | 0.37–0.40 |
+| 600 | 99.47% | 60.28 | 152.88 | 110 | 0.40–0.45 |
+| 750 | 84.00% | 73.75 | 156.19 | 651 | 0.44–0.46 |
+| 670 | 94.50% | 63.69 | 161.58 | 52 | 0.44–0.47 |
+| 600, repeat | 99.63% | 60.22 | 153.04 | 46 | 0.39–0.46 |
+
+Both 600k/s runs kept up in the final 20 s and applied all
+36M commands within 0.3 s of the offer's end. At the two
+higher offers, the slowest voter applied about 38M commands
+in 60 s in each case. Most of the backlog was before
+admission: at 750k/s the leader had admitted 37.87M and
+committed 37.86M, and the slowest voter had applied 37.80M.
+That run averaged 558 Mb/s of leader handoff including drain,
+below the configured pacer rate, while mean sync remained
+under 0.5 ms. Neither average rules out transient stalls;
+the data locate the backlog but do not identify the limiting
+stage. In the two 600k/s runs, total voter CPU was 79 CPU-s
+and whole-device writes were 17.4 GB.
+
+Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
+Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
+[750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
+[670k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113719-local-scale-670000ps-60s-drain%2Fskiff-node&from=1798113719000&to=1798113784900),
+and [600k/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113802-local-scale-repeat-600000ps-60s-drain%2Fskiff-node&from=1798113802000&to=1798113863000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
