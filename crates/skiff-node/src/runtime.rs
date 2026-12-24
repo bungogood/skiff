@@ -687,6 +687,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn submit_proposal(&mut self, command: Bytes) -> Result<Option<Bytes>, RuntimeError> {
         if !self.storage.ready() {
+            self.telemetry
+                .proposal_deferred(self.storage.blocked_reason().unwrap_or("wal"));
             return Ok(Some(command));
         }
         match self.node.propose(command) {
@@ -701,7 +703,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 Ok(None)
             }
             Ok(_) => unreachable!("a proposal produces a log write"),
-            Err(ProposalError::Retry(command) | ProposalError::NotLeader { command, .. }) => {
+            Err(ProposalError::Retry(command)) => {
+                self.telemetry.proposal_deferred("raft_retry");
+                Ok(Some(command))
+            }
+            Err(ProposalError::NotLeader { command, .. }) => {
+                self.telemetry.proposal_deferred("not_leader");
                 Ok(Some(command))
             }
             Err(ProposalError::LogFull) => Err(RuntimeError::new("log index is exhausted")),
@@ -1373,6 +1380,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     pub(crate) fn observe_metrics(&self) {
         self.telemetry
             .node_state(&self.node, self.node.applied_index());
+        if self.telemetry.enabled() {
+            for peer in self.peers.keys().copied() {
+                if let Some(index) = self.node.peer_match_index(peer) {
+                    self.telemetry.peer_durable_match(peer, index);
+                }
+            }
+        }
         self.telemetry.outbound_queue(
             self.outbound.len(),
             self.outbound_logical_deliveries,

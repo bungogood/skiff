@@ -1943,6 +1943,27 @@ checks elapsed time when it runs out of ready work, so its
 achieved average can exceed that count. The limit is a wait
 budget, not a fixed group size or a disk requirement.
 
+To diagnose why a group underfills, use
+`skiff.wal.collection.duration` by close reason and
+`skiff.wal.input_wait.duration` for the wait before the
+first append. Compare `skiff.wal.handoff.duration` for
+collector-to-disk handoff, `skiff.wal.group.duration` for
+append plus sync, and `skiff.wal.completion_pickup.duration`
+for time until the runtime sees the completion. The input
+wait measures how long the collector was idle before
+starting a group; it is not the age of an already queued
+append.
+
+Correlate `skiff.proposals.deferred` by reason with the
+leader's recorded `skiff.log.peer.durable_match_index`
+for each peer and its actual local durable frontier. A
+runtime that sees no WAL credit pressure but repeatedly
+defers at the Raft gate is waiting elsewhere in the
+commit path. `skiff.log.receive.beyond_reorder_horizon`
+counts entries discarded after socket receipt, improving
+the distinction between a growing reorder gap and socket
+receive-buffer loss.
+
 Grafana: [1 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120302-local-group-short-750000ps-60s-drain%2Fskiff-node&from=1798120302000&to=1798120365000),
 [1 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120468-local-group-short-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120468000&to=1798120531000),
 and [4 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120552-local-group-baseline-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120552000&to=1798120618000).

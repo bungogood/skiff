@@ -7,7 +7,7 @@ use opentelemetry::metrics::{Counter, Gauge, Histogram, MeterProvider as _};
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{Aggregation, PeriodicReader, SdkMeterProvider, Stream};
-use skiff_core::{LogIndex, Node, Role};
+use skiff_core::{LogIndex, Node, NodeId, Role};
 
 const EXPORT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -29,11 +29,17 @@ struct Instruments {
     logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
     unauthenticated_datagrams: Counter<u64>,
+    beyond_reorder_horizon: Counter<u64>,
     proposals: Counter<u64>,
+    proposal_deferrals: Counter<u64>,
     hard_state_duration_ns: Histogram<u64>,
     wal_groups: Counter<u64>,
     wal_entries: Counter<u64>,
     wal_group_duration_ns: Histogram<u64>,
+    wal_collection_ns: Histogram<u64>,
+    wal_input_wait_ns: Histogram<u64>,
+    wal_handoff_ns: Histogram<u64>,
+    wal_pickup_ns: Histogram<u64>,
     wal_group_bytes: Histogram<u64>,
     wal_sync_duration_ns: Histogram<u64>,
     wal_history_page_loads: Counter<u64>,
@@ -41,6 +47,7 @@ struct Instruments {
     local_log_index: Gauge<u64>,
     hot_log_entries: Gauge<u64>,
     local_durable_index: Gauge<u64>,
+    peer_durable_match_index: Gauge<u64>,
     commit_index: Gauge<u64>,
     apply_index: Gauge<u64>,
     current_term: Gauge<u64>,
@@ -80,6 +87,10 @@ impl Telemetry {
                 let boundaries = match instrument.name() {
                     "skiff.hard_state.persistence.duration"
                     | "skiff.wal.group.duration"
+                    | "skiff.wal.collection.duration"
+                    | "skiff.wal.input_wait.duration"
+                    | "skiff.wal.handoff.duration"
+                    | "skiff.wal.completion_pickup.duration"
                     | "skiff.wal.sync.duration"
                     | "skiff.network.outbound.oldest_sent.duration" => vec![
                         100_000.0,
@@ -92,6 +103,8 @@ impl Telemetry {
                         20_000_000.0,
                         50_000_000.0,
                         100_000_000.0,
+                        250_000_000.0,
+                        1_000_000_000.0,
                     ],
                     _ => return None,
                 };
@@ -171,11 +184,23 @@ impl Telemetry {
                 "Datagrams rejected because their source is not a configured peer",
                 "{datagram}",
             ),
+            beyond_reorder_horizon: counter(
+                &meter,
+                "skiff.log.receive.beyond_reorder_horizon",
+                "Ahead append entries discarded beyond the reorder horizon after socket receipt",
+                "{entry}",
+            ),
             proposals: counter(
                 &meter,
                 "skiff.proposals",
                 "Proposals delivered to the consensus state machine",
                 "{proposal}",
+            ),
+            proposal_deferrals: counter(
+                &meter,
+                "skiff.proposals.deferred",
+                "Admission attempts deferred by local storage, Raft, or a leadership change",
+                "{attempt}",
             ),
             hard_state_duration_ns: duration_histogram(
                 &meter,
@@ -198,6 +223,26 @@ impl Telemetry {
                 &meter,
                 "skiff.wal.group.duration",
                 "Log append and synchronization duration per persistence group",
+            ),
+            wal_collection_ns: duration_histogram(
+                &meter,
+                "skiff.wal.collection.duration",
+                "Time collecting a WAL group after taking the first append, by close reason",
+            ),
+            wal_input_wait_ns: duration_histogram(
+                &meter,
+                "skiff.wal.input_wait.duration",
+                "Time the WAL collector spent obtaining the first append in a group",
+            ),
+            wal_handoff_ns: duration_histogram(
+                &meter,
+                "skiff.wal.handoff.duration",
+                "Time from completing a WAL group collection to starting disk work",
+            ),
+            wal_pickup_ns: duration_histogram(
+                &meter,
+                "skiff.wal.completion_pickup.duration",
+                "Time between disk work completing and the runtime observing its completion",
             ),
             wal_group_bytes: meter
                 .u64_histogram("skiff.wal.group.bytes")
@@ -245,6 +290,11 @@ impl Telemetry {
                 &meter,
                 "skiff.log.local.durable.index",
                 "Highest locally durable log index",
+            ),
+            peer_durable_match_index: index_gauge(
+                &meter,
+                "skiff.log.peer.durable_match_index",
+                "Highest peer durable index known to this leader",
             ),
             commit_index: index_gauge(
                 &meter,
@@ -386,6 +436,32 @@ impl Telemetry {
         }
     }
 
+    pub(crate) fn proposal_deferred(&self, reason: &'static str) {
+        if let Some(inner) = &self.inner {
+            inner
+                .proposal_deferrals
+                .add(1, &[KeyValue::new("reason", reason)]);
+        }
+    }
+
+    pub(crate) fn wal_group_timing(
+        &self,
+        reason: &'static str,
+        input_wait: Duration,
+        collection: Duration,
+        handoff: Duration,
+        pickup: Duration,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner
+                .wal_collection_ns
+                .record(duration_ns(collection), &[KeyValue::new("reason", reason)]);
+            inner.wal_input_wait_ns.record(duration_ns(input_wait), &[]);
+            inner.wal_handoff_ns.record(duration_ns(handoff), &[]);
+            inner.wal_pickup_ns.record(duration_ns(pickup), &[]);
+        }
+    }
+
     pub(crate) fn hard_state_persisted(&self, duration: Duration) {
         if let Some(inner) = &self.inner {
             inner
@@ -413,6 +489,10 @@ impl Telemetry {
 
     pub(crate) fn node_state(&self, node: &Node, applied_index: LogIndex) {
         if let Some(inner) = &self.inner {
+            let ahead = node.take_beyond_reorder_horizon();
+            if ahead != 0 {
+                inner.beyond_reorder_horizon.add(ahead, &[]);
+            }
             inner.local_log_index.record(node.last_log_index(), &[]);
             inner.hot_log_entries.record(node.log().len() as u64, &[]);
             inner.local_durable_index.record(node.durable_index(), &[]);
@@ -427,6 +507,14 @@ impl Telemetry {
                 inner.wal_history_page_loads.add(history.pages_loaded, &[]);
                 inner.wal_history_load_ns.add(history.load_nanoseconds, &[]);
             }
+        }
+    }
+
+    pub(crate) fn peer_durable_match(&self, peer: NodeId, index: LogIndex) {
+        if let Some(inner) = &self.inner {
+            inner
+                .peer_durable_match_index
+                .record(index, &[KeyValue::new("peer", i64::from(peer))]);
         }
     }
 

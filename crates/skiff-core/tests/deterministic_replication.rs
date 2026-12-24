@@ -95,6 +95,8 @@ fn a_discarded_out_of_order_append_still_reveals_a_gap() {
     assert!(node.log().is_empty());
     assert!(node.resume_append().is_none());
     assert_eq!(node.durable_index(), 0);
+    assert_eq!(node.take_beyond_reorder_horizon(), 1);
+    assert_eq!(node.take_beyond_reorder_horizon(), 0);
     assert_eq!(
         node.step(Event::ReportAppendProgress),
         [Effect::Send {

@@ -404,6 +404,9 @@ impl Node {
                         leader_commit,
                         entry,
                     });
+                } else {
+                    self.beyond_reorder_horizon
+                        .set(self.beyond_reorder_horizon.get().saturating_add(1));
                 }
             }
             return self.reject_append(leader, last + 1);

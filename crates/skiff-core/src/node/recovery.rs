@@ -1,5 +1,9 @@
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
-use core::{cell::RefCell, error::Error, fmt};
+use core::{
+    cell::{Cell, RefCell},
+    error::Error,
+    fmt,
+};
 
 use crate::{HardState, LogHistory, LogIndex, LogRevision, NodeId, RecoveredState, Term};
 
@@ -93,6 +97,7 @@ impl Node {
             uncommitted_bytes: u64::MAX,
             quorum_matches,
             multicast: None,
+            beyond_reorder_horizon: Cell::new(0),
         })
     }
 

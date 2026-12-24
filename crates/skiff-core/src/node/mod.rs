@@ -12,7 +12,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
@@ -193,9 +193,15 @@ pub struct Node {
     uncommitted_bytes: u64,
     quorum_matches: Vec<LogIndex>,
     multicast: Option<LiveStream>,
+    beyond_reorder_horizon: Cell<u64>,
 }
 
 impl Node {
+    /// Returns and clears the count of valid ahead appends too distant to retain.
+    pub fn take_beyond_reorder_horizon(&self) -> u64 {
+        self.beyond_reorder_horizon.replace(0)
+    }
+
     pub const DEFAULT_REPLICATION_WINDOW: NonZeroU32 = NonZeroU32::new(8).unwrap();
 
     /// Sets the per-peer window and, in multicast mode, the live send window.

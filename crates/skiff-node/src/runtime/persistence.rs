@@ -71,8 +71,19 @@ enum Request {
 }
 
 enum WriteGroup {
-    Appends { revision: LogRevision, bytes: usize },
+    Appends {
+        revision: LogRevision,
+        bytes: usize,
+        collection: CollectionTiming,
+    },
     Barrier(Write),
+}
+
+struct CollectionTiming {
+    reason: &'static str,
+    input_wait: Duration,
+    started: Instant,
+    finished: Instant,
 }
 
 struct GroupCollector {
@@ -107,6 +118,7 @@ impl GroupCollector {
         disk_ready: impl Fn() -> bool,
         mut append: impl FnMut(Entry) -> Result<(), RuntimeError>,
     ) -> Result<Option<WriteGroup>, RuntimeError> {
+        let waiting_since = Instant::now();
         let Some(QueuedWrite { write, mut bytes }) = self
             .next
             .take()
@@ -121,13 +133,19 @@ impl GroupCollector {
         append(entry)?;
         let mut entries = 1;
         let min_record_bytes = record_bytes(0);
-        while entries < self.entries && self.bytes.saturating_sub(bytes) >= min_record_bytes {
+        let reason = loop {
+            if entries >= self.entries {
+                break "entry_cap";
+            }
+            if self.bytes.saturating_sub(bytes) < min_record_bytes {
+                break "byte_cap";
+            }
             let request = match self.receive(Receiver::try_recv) {
                 Ok(write) => write,
                 Err(TryRecvError::Empty) => {
                     let remaining = self.delay.saturating_sub(started.elapsed());
                     if remaining.is_zero() && disk_ready() {
-                        break;
+                        break "input_timeout";
                     }
                     // With a previous sync still in flight, keep a partial
                     // group open for arriving records. Bound the handoff
@@ -140,10 +158,10 @@ impl GroupCollector {
                     match self.receive(|incoming| incoming.recv_timeout(wait)) {
                         Ok(write) => write,
                         Err(RecvTimeoutError::Timeout) => continue,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Disconnected) => break "disconnected",
                     }
                 }
-                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Disconnected) => break "disconnected",
             };
             match request {
                 QueuedWrite {
@@ -155,12 +173,26 @@ impl GroupCollector {
                     entries += 1;
                 }
                 write => {
+                    let reason = match &write.write {
+                        Write::Append(other, _) if *other != revision => "revision",
+                        Write::Append(..) => "byte_cap",
+                        _ => "barrier",
+                    };
                     self.next = Some(write);
-                    break;
+                    break reason;
                 }
             }
-        }
-        Ok(Some(WriteGroup::Appends { revision, bytes }))
+        };
+        Ok(Some(WriteGroup::Appends {
+            revision,
+            bytes,
+            collection: CollectionTiming {
+                reason,
+                input_wait: started.duration_since(waiting_since),
+                started,
+                finished: Instant::now(),
+            },
+        }))
     }
 }
 
@@ -169,6 +201,7 @@ enum DiskWrite {
         revision: LogRevision,
         bytes: usize,
         batch: PreparedLog,
+        collection: CollectionTiming,
     },
     Barrier(Write),
 }
@@ -182,10 +215,21 @@ pub(crate) struct Completion {
     writes: usize,
     bytes: usize,
     checkpoint_sync_ns: Option<u64>,
+    finished: Instant,
+    collection: Option<(CollectionTiming, Duration)>,
 }
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
+        if let Some((collection, handoff)) = self.collection {
+            telemetry.wal_group_timing(
+                collection.reason,
+                collection.input_wait,
+                collection.finished.duration_since(collection.started),
+                handoff,
+                self.finished.elapsed(),
+            );
+        }
         if self.durable.is_some() {
             telemetry.log_persisted(self.elapsed, self.writes as u64, self.bytes);
             if let Some(sync_ns) = self.checkpoint_sync_ns {
@@ -195,6 +239,11 @@ impl Completion {
             telemetry.hard_state_persisted(self.elapsed);
         }
         self.event
+    }
+
+    fn collected(mut self, collection: CollectionTiming, handoff: Duration) -> Self {
+        self.collection = Some((collection, handoff));
+        self
     }
 }
 
@@ -289,8 +338,14 @@ impl Writer {
                         .expect("infallible inline collection")
                     {
                         let result = match group {
-                            WriteGroup::Appends { revision, bytes } => {
-                                let result = persist_appends(&mut storage, revision, &batch, bytes);
+                            WriteGroup::Appends {
+                                revision,
+                                bytes,
+                                collection,
+                            } => {
+                                let handoff = collection.finished.elapsed();
+                                let result = persist_appends(&mut storage, revision, &batch, bytes)
+                                    .map(|completion| completion.collected(collection, handoff));
                                 batch.clear();
                                 result
                             }
@@ -351,14 +406,17 @@ fn spawn_prepared_writer<S: Storage + Send + 'static>(
                         revision,
                         bytes,
                         batch,
+                        collection,
                     }) => {
+                        let handoff = collection.finished.elapsed();
                         let result = persist_group(
                             &mut storage,
                             revision,
                             batch.entries().len(),
                             bytes,
                             |storage| storage.append_prepared_log(&batch),
-                        );
+                        )
+                        .map(|completion| completion.collected(collection, handoff));
                         if result.is_ok() {
                             // The preparer may already have closed the request stream.
                             let _ = recycle.send(batch);
@@ -399,12 +457,17 @@ fn spawn_prepared_writer<S: Storage + Send + 'static>(
                     }
                 };
                 match group {
-                    WriteGroup::Appends { revision, bytes } => {
+                    WriteGroup::Appends {
+                        revision,
+                        bytes,
+                        collection,
+                    } => {
                         if prepared
                             .send(Ok(DiskWrite::Appends {
                                 revision,
                                 bytes,
                                 batch,
+                                collection,
                             }))
                             .is_err()
                         {
@@ -536,6 +599,8 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
         writes: 1,
         bytes,
         checkpoint_sync_ns: None,
+        finished: Instant::now(),
+        collection: None,
     })
 }
 
@@ -569,6 +634,8 @@ fn persist_group<S: Storage>(
         writes,
         bytes,
         checkpoint_sync_ns: storage.last_checkpoint_sync_ns(),
+        finished: Instant::now(),
+        collection: None,
     })
 }
 
@@ -624,11 +691,15 @@ mod tests {
                 },
             )
             .unwrap();
-        let Some(WriteGroup::Appends { bytes, .. }) = group else {
+        let Some(WriteGroup::Appends {
+            bytes, collection, ..
+        }) = group
+        else {
             panic!("expected one group of appends");
         };
         assert_eq!(entries, [1, 2]);
         assert_eq!(bytes, 2 * record_bytes(0));
+        assert_eq!(collection.reason, "input_timeout");
     }
 
     #[test]
@@ -662,6 +733,7 @@ mod tests {
         assert!(!writer.ready());
         let completion = writer.poll(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(completion.bytes, 72);
+        assert_eq!(completion.collection.as_ref().unwrap().0.reason, "byte_cap");
         assert_eq!(
             completion.event,
             Event::LogDurable {
