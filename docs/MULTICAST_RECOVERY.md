@@ -1729,6 +1729,26 @@ Profiles and raw telemetry are in the remote run
 directories. Grafana: [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798115192-local-profile-tcp-640000ps-60s-drain%2Fskiff-node&from=1798115192000&to=1798115260000)
 and [UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798115279-local-profile-udp-multicast-640000ps-60s-drain%2Fskiff-node&from=1798115279000&to=1798115342000).
 
+At 670k/s (171.52 MB/s offered), doubling the leader's
+uncommitted-byte budget let its measured maximum outstanding
+entries rise from 10,347 to 20,695. It did not improve
+goodput in this sequence:
+
+| Uncommitted budget | Replication window | Slowest applied at 60 s | Finish (s) | Goodput incl. drain (MB/s) |
+| --- | --- | ---: | ---: | ---: |
+| Baseline | Baseline | 99.84% | 60.21 | 170.93 |
+| Doubled | Baseline | 97.57% | 61.56 | 167.17 |
+| Doubled | Doubled | 96.41% | 62.38 | 164.98 |
+
+The standard settings kept up in one run, versus 161.58 MB/s
+in the earlier run at the same offer. The three credit
+variants ran once each in the listed order. They do not
+establish that doubling credit reduces throughput, but show
+that raising the admission cap does not reliably remove the
+slowdown. Mean WAL sync remained 0.24–0.25 ms. Wire and WAL
+encoding accounted for about 40–44% of sampled cycles across
+the leader and one follower in these profiles.
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
