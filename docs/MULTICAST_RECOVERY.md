@@ -472,8 +472,12 @@ cut that completion time to 92.09 s and leader handoff to 2.76 GB.
 Only 52.7 MB of the handoff was shared repair; the other repair
 traffic was primarily directed. Followers saw a combined 4,204
 UDP receive-buffer errors versus 12,184 with all-multicast selective
-repair. This improved the selective prototype; it still trailed the
-79.36 s periodic multicast baseline.
+repair. Voter 5 was within 13,200 entries of the leader's durable
+commit after the pause, and voters 2 and 3 finished last. Leader
+non-live handoff rose from 35 MB at 30 s to 729 MB at 60 s. The
+long drain was therefore not just the paused follower remaining
+behind. This improved the selective prototype; it still trailed
+the 79.36 s periodic multicast baseline.
 [Grafana run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-speed-18924-01-udp-multicast-2m-450-hb20-directed-pause5-5v-500000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798074067757&to=1798074162850).
 
 With socket-handoff tracking, the directed prototype finished in
