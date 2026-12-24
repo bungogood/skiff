@@ -912,6 +912,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "lz4_flex",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

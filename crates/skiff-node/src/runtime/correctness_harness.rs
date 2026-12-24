@@ -316,7 +316,6 @@ fn runtime_config() -> RuntimeConfig {
         heartbeat_interval: Duration::from_millis(25),
         transport_profile: TransportProfile::UdpUnicast,
         replicate_before_sync: false,
-        append_compression: false,
         append_frame_bytes: protocol::MAX_DATAGRAM_BYTES,
     }
 }
@@ -1122,13 +1121,11 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
         network.drop_datagram(packet.id).unwrap();
     }
 
-    let mut batch = protocol::AppendBatch::new(append(1))
-        .unwrap()
-        .with_compression();
+    let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
     assert!(batch.try_push(&append(2)));
     assert!(batch.try_push(&append(3)));
-    let (frame, _) = batch.finish().next().unwrap();
-    assert!(frame.len() < 96);
+    let (frame, count) = batch.finish().next().unwrap();
+    assert_eq!(count, 3);
     send_to_simulated_follower(&network, &mut leader, follower, &frame);
 
     runtime.receive().unwrap();

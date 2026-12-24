@@ -1,4 +1,5 @@
 mod config;
+mod payload;
 mod runtime;
 mod telemetry;
 
@@ -9,9 +10,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{Compression, MulticastRepair, NodeConfig, Transport};
-use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
-use skiff_storage::{Config, FileStorage, WalCompression};
+use config::{MulticastRepair, NodeConfig, Transport};
+use payload::BlockApplication;
+use runtime::{Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits};
+use skiff_storage::{Config, FileStorage};
+use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
 
@@ -33,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
-    let storage = open_storage(&config)?;
+    let storage = FileStorage::open(config.data_dir.join("payload-v1"), Config::default())?;
     let mut node = storage
         .recover_node(config.node_id, peers.keys().copied())?
         .with_replication_window(config.performance.replication_window)
@@ -54,7 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or(profile.as_str(), |_| "udp-multicast-tcp");
     let telemetry = Telemetry::from_env(config.node_id, profile_name)?;
     let (election_min, election_max) = config.election_timeout_range();
-    let mut runtime = Runtime::new(
+    let mut runtime = Runtime::with_application(
         node,
         transport,
         Writer::spawn(
@@ -75,10 +78,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             heartbeat_interval: config.heartbeat_interval(),
             transport_profile: profile,
             replicate_before_sync: config.performance.replicate_before_sync,
-            append_compression: config.performance.append_compression == Compression::Lz4,
             append_frame_bytes: config.performance.append_frame_bytes,
         },
         telemetry.clone(),
+        BlockApplication::default(),
     )?;
     if let Some(tcp_repair) = tcp_repair {
         runtime = runtime.with_tcp_repair(tcp_repair);
@@ -99,24 +102,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime = runtime.with_repair_group(repair.group.into(), sources);
     }
     let duration = config.run_duration();
-    let proposals = config.proposals.into_iter().map(Bytes::from).collect();
+    let proposals = payload::pack(
+        config.proposals.into_iter().map(Bytes::from),
+        config.performance.append_frame_bytes - APPEND_OVERHEAD_BYTES,
+    )?;
     let run_result = runtime.run(duration, proposals);
     runtime.observe_metrics();
-    let telemetry_result = telemetry.finish(run_result.is_ok());
-    match (run_result, telemetry_result) {
-        (Err(run), Err(telemetry)) => {
-            return Err(std::io::Error::other(format!(
-                "{run}; telemetry shutdown also failed: {telemetry}"
-            ))
-            .into());
-        }
-        (Err(run), Ok(())) => return Err(run.into()),
-        (Ok(()), Err(telemetry)) => return Err(std::io::Error::other(telemetry).into()),
-        (Ok(()), Ok(())) => {}
-    }
+    finish_run(run_result, &telemetry)?;
 
+    let (applied_commands, applied_command_bytes) = runtime.application().applied_totals();
     println!(
-        "node_id={} role={:?} term={} commit_index={} applied_index={}",
+        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes}",
         runtime.node().id(),
         runtime.node().role(),
         runtime.node().hard_state().current_term,
@@ -126,12 +122,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn open_storage(config: &NodeConfig) -> Result<FileStorage, skiff_storage::Error> {
-    let compression = match config.performance.wal_compression {
-        Compression::Off => WalCompression::Off,
-        Compression::Lz4 => WalCompression::Lz4,
-    };
-    FileStorage::open_with_compression(&config.data_dir, Config::default(), compression)
+fn finish_run(
+    run_result: Result<(), RuntimeError>,
+    telemetry: &Telemetry,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let telemetry_result = telemetry.finish(run_result.is_ok());
+    match (run_result, telemetry_result) {
+        (Err(run), Err(telemetry)) => Err(std::io::Error::other(format!(
+            "{run}; telemetry shutdown also failed: {telemetry}"
+        ))
+        .into()),
+        (Err(run), Ok(())) => Err(run.into()),
+        (Ok(()), Err(telemetry)) => Err(std::io::Error::other(telemetry).into()),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 fn open_tcp_repair(

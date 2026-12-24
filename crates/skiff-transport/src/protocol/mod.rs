@@ -467,15 +467,39 @@ pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
 ///
 /// Returns an error for malformed frames, leaving `rest` empty.
 pub fn decode_packet_into(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
+    decode_packet_with(frame, rest, true)
+}
+
+/// Decodes a packet carrying opaque append bytes without wire decompression.
+///
+/// # Errors
+///
+/// Returns an error for malformed or wire-compressed frames, leaving `rest` empty.
+pub fn decode_plain_packet_into(
+    frame: Frame,
+    rest: &mut VecDeque<Message>,
+) -> Result<Message, Error> {
+    decode_packet_with(frame, rest, false)
+}
+
+fn decode_packet_with(
+    frame: Frame,
+    rest: &mut VecDeque<Message>,
+    allow_compression: bool,
+) -> Result<Message, Error> {
     rest.clear();
-    let result = decode_packet_inner(frame, rest);
+    let result = decode_packet_inner(frame, rest, allow_compression);
     if result.is_err() {
         rest.clear();
     }
     result
 }
 
-fn decode_packet_inner(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
+fn decode_packet_inner(
+    frame: Frame,
+    rest: &mut VecDeque<Message>,
+    allow_compression: bool,
+) -> Result<Message, Error> {
     let bytes = frame.as_ref();
     if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
@@ -497,9 +521,11 @@ fn decode_packet_inner(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Mes
     };
     if kind & compressed::FLAG == 0 {
         decode_batch(&frame, payload_end, inherited, variable, rest)
-    } else {
+    } else if allow_compression {
         let expanded = compressed::unpack(&bytes[..payload_end], inherited)?;
         decode_batch(&expanded, expanded.len(), inherited, variable, rest)
+    } else {
+        Err(Error::InvalidFields)
     }
 }
 

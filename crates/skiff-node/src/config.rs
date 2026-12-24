@@ -113,9 +113,7 @@ impl Default for Timing {
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
     pub(crate) multicast_repair: MulticastRepair,
-    pub(crate) append_compression: Compression,
     pub(crate) append_frame_bytes: usize,
-    pub(crate) wal_compression: Compression,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
     pub(crate) uncommitted_bytes: NonZeroU64,
@@ -132,13 +130,6 @@ pub(crate) struct Performance {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum Compression {
-    Off,
-    Lz4,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
 pub(crate) enum MulticastRepair {
     Periodic,
     Selective,
@@ -151,9 +142,7 @@ impl Default for Performance {
         Self {
             replicate_before_sync: false,
             multicast_repair: MulticastRepair::Periodic,
-            append_compression: Compression::Off,
             append_frame_bytes: MAX_DATAGRAM_BYTES,
-            wal_compression: Compression::Off,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
             uncommitted_bytes: NonZeroU64::new(256 * 1024).unwrap(),
@@ -274,7 +263,34 @@ impl NodeConfig {
         if self.run_duration_ms == Some(0) {
             return Err("run_duration_ms must be positive".into());
         }
+        self.validate_payload()?;
         self.validate_network()
+    }
+
+    fn validate_payload(&self) -> Result<(), String> {
+        let frame_bytes = self.performance.append_frame_bytes;
+        let min_frame_bytes =
+            MIN_APPEND_FRAME_BYTES.max(APPEND_OVERHEAD_BYTES + crate::payload::MIN_PAYLOAD_BYTES);
+        if !(min_frame_bytes..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
+            return Err(format!(
+                "performance.append_frame_bytes must be between {min_frame_bytes} and {MAX_DATAGRAM_BYTES}"
+            ));
+        }
+        let max_command_bytes =
+            crate::payload::max_command_bytes(frame_bytes - APPEND_OVERHEAD_BYTES);
+        if let Some((index, proposal)) = self
+            .proposals
+            .iter()
+            .enumerate()
+            .find(|(_, proposal)| proposal.len() > max_command_bytes)
+        {
+            return Err(format!(
+                "proposal {} is {} bytes; maximum is {max_command_bytes}",
+                index + 1,
+                proposal.len()
+            ));
+        }
+        Ok(())
     }
 
     fn validate_network(&self) -> Result<(), String> {
@@ -311,26 +327,6 @@ impl NodeConfig {
                 )
             }
         };
-        let frame_bytes = self.performance.append_frame_bytes;
-        if !(MIN_APPEND_FRAME_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
-            return Err(format!(
-                "performance.append_frame_bytes must be between {MIN_APPEND_FRAME_BYTES} and {MAX_DATAGRAM_BYTES}"
-            ));
-        }
-        let max_command_bytes = frame_bytes - APPEND_OVERHEAD_BYTES;
-        if let Some((index, proposal)) = self
-            .proposals
-            .iter()
-            .enumerate()
-            .find(|(_, proposal)| proposal.len() > max_command_bytes)
-        {
-            return Err(format!(
-                "proposal {} is {} bytes; maximum is {max_command_bytes}",
-                index + 1,
-                proposal.len()
-            ));
-        }
-
         let mut ids = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         let mut repair_addresses = BTreeSet::new();
@@ -507,17 +503,13 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_entries = 524288\nwal_queue_bytes = 33556480\nwal_group_entries = 262144\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000\nwal_prepare_ahead = true\nwal_batch_submissions = true\nappend_compression = \"lz4\""
+            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_entries = 524288\nwal_queue_bytes = 33556480\nwal_group_entries = 262144\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000\nwal_prepare_ahead = true\nwal_batch_submissions = true"
         ))
         .unwrap();
         config.validate().unwrap();
         assert!(config.performance.replicate_before_sync);
         assert!(config.performance.wal_prepare_ahead);
         assert!(config.performance.wal_batch_submissions);
-        assert_eq!(
-            config.performance.append_compression,
-            super::Compression::Lz4
-        );
         assert_eq!(config.performance.replication_window.get(), 524_288);
         assert_eq!(config.performance.wal_queue_entries.get(), 524_288);
         assert_eq!(config.performance.wal_group_entries.get(), 262_144);

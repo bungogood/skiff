@@ -119,22 +119,30 @@ until a term change, metadata change, or the MTU closes the frame. It adds no
 batching timer. A receiver validates the whole frame before feeding its
 entries through the usual Raft and persistence path.
 
-`[performance] append_compression = "lz4"` enables block compression for
-outbound append batches. The sender can gather up to six MTUs of logical
-data (at most 256 entries), pick prefixes that fit in a single compressed
-frame, and fall back to ordinary MTU-sized frames when compression saves
-less than 32 bytes. The batch header remains readable and carries a
-two-byte expanded payload size for compressed frames. The receiver checks
-the frame CRC before decoding and bounds each expanded block and record.
-Compression adds no batching timer and does not change the WAL format.
-All v8 nodes can receive compressed frames, whether or not they send them.
+The node packs commands already available at ingress into an `SP1` payload
+block. One block is one Raft entry. Its header holds the codec, user-command
+count, and expanded length; the body has length-prefixed commands. The leader
+uses LZ4 if a compressed prefix fits the frame and is smaller, otherwise it
+stores a raw prefix under the same header. One block fits one MTU-sized append;
+one WAL sync can cover many blocks.
+
+The same body bytes go into the leader's WAL, the multicast frame, and each
+follower's WAL. The node does not use an outer wire or WAL compression layer.
+A follower checks the frame CRC, the Raft metadata, and the block header before
+accepting it, without inflating the body. This assumes a trusted leader and
+crash faults: a successful durable ACK validates storage of the bytes, not
+LZ4 decodability. The built-in no-op application reads the headers to count
+commands and original bytes; it does not execute handlers or inflate payloads.
+The storage and transport crates still support their previous codec paths for
+standalone probes.
 
 [MoldUDP64]: https://www.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/moldudp64.pdf
 
 Frames are capped at 1,452 bytes across transports for the shared IPv6 MTU
-budget; the command limit is 1,402 bytes. Voters must use the same wire
-version. Sender identity is established by the runtime's exact configured
-source address mapping; cryptographic peer authentication is not implemented.
+budget; the node's raw user-command limit is 1,392 bytes. All voters in a
+cluster must use the same payload format. Sender identity is established by
+the runtime's exact configured source address mapping; cryptographic peer
+authentication is not implemented.
 
 Command payloads use immutable, reference-counted `Bytes`, and transport payloads
 use `Frame`. Core log/message clones and frame clones share their allocations.
@@ -427,11 +435,11 @@ wait
 
 The nodes use UDP unicast on loopback. Node 1 has the shortest election timeout
 and submits three commands after becoming leader. After six seconds, each
-process prints its role, term, commit index, and applied index. On a fresh run,
-all three should report `commit_index=3 applied_index=3`. The commands are
-opaque demo payloads. Each node keeps its log under `examples/three-nodes/data/`;
-rerunning against that directory recovers the previous log and submits the
-three proposals again.
+process prints its role, term, block indexes, and applied user-command totals.
+On a fresh run, all three should report `commit_index=1 applied_index=1`
+and `applied_commands=3`. Each node keeps its new log under `payload-v1`
+inside its configured `data_dir`; older logs in the parent are not opened.
+Rerunning recovers the block log and submits the three proposals again.
 
 ### Configure an individual node
 
@@ -483,7 +491,7 @@ heartbeat_ms = 100
 
 `[performance]` sets separate byte budgets for the network, leader
 admission, and disk. The replication window charges a fixed 10 bytes
-plus the command size ahead of each peer's durable match
+plus the stored payload block size ahead of each peer's durable match
 (ahead of quorum commit for multicast live data). It does not charge packet
 headers or retries, and is independent of wire packing.
 `uncommitted_bytes` uses the same charge ahead of quorum
@@ -500,7 +508,6 @@ earlier. Entry ceilings bound work even for empty records. Defaults:
 ```toml
 [performance]
 replicate_before_sync = false
-append_compression = "off"
 append_frame_bytes = 1452
 replication_window_bytes = 16384
 uncommitted_bytes = 262144
@@ -516,9 +523,14 @@ wal_batch_submissions = false
 
 For IPv4 UDP on a 1450-byte IP MTU, set `append_frame_bytes = 1422` on
 every voter (20 bytes for IPv4 plus 8 bytes for UDP, with no IP options).
-The cap includes Skiff framing and applies to compressed and plain appends.
-Use a fresh cluster or verify that existing commands fit the reduced limit
-before lowering it; a 1422-byte frame fits a command of up to 1372 bytes.
+The cap includes Skiff framing and the payload block. Use a fresh cluster
+or verify that existing encoded blocks fit before lowering the limit.
+A 1422-byte frame fits a raw user command of up to 1362 bytes.
+
+Raft indexes now count blocks. Compare application throughput using
+`skiff.application.applied.commands` or
+`skiff.application.applied.command_bytes` at the slowest voter, not the
+block index multiplied by a presumed command size.
 
 A bulk-throughput starting point for 32-byte commands can use:
 

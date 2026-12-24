@@ -7,9 +7,7 @@ use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer,
 };
-use skiff_transport::protocol::{
-    self, APPEND_OVERHEAD_BYTES, AppendBatch, AppendScratch, MAX_DATAGRAM_BYTES,
-};
+use skiff_transport::protocol::{self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, TcpTransport,
 };
@@ -51,7 +49,6 @@ pub(crate) struct RuntimeConfig {
     pub(crate) heartbeat_interval: Duration,
     pub(crate) transport_profile: TransportProfile,
     pub(crate) replicate_before_sync: bool,
-    pub(crate) append_compression: bool,
     pub(crate) append_frame_bytes: usize,
 }
 
@@ -76,7 +73,7 @@ pub(crate) enum RuntimeError {
 }
 
 impl RuntimeError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self::Runtime(message.into())
     }
 
@@ -118,6 +115,14 @@ impl std::error::Error for RuntimeError {
 
 pub(crate) trait Application {
     type Error: fmt::Display;
+
+    fn accepts(&self, _command: &[u8]) -> bool {
+        true
+    }
+
+    fn command_progress(&self) -> Option<(u64, u64)> {
+        None
+    }
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error>;
 }
@@ -315,9 +320,7 @@ pub(crate) struct Runtime<
     inbound_append_source: NodeId,
     submitted_log: Option<Event>,
     replicate_before_sync: bool,
-    append_compression: bool,
     append_frame_bytes: usize,
-    append_scratch: AppendScratch,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     outbound_logical_deliveries: usize,
@@ -336,6 +339,7 @@ pub(crate) struct Runtime<
     pipeline_trace: Option<PipelineTrace>,
 }
 
+#[cfg(test)]
 impl<T: DatagramTransport, S: Persistence> Runtime<T, S> {
     pub(crate) fn new(
         node: Node,
@@ -414,9 +418,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             inbound_append_source: 0,
             submitted_log: None,
             replicate_before_sync: config.replicate_before_sync,
-            append_compression: config.append_compression,
             append_frame_bytes: config.append_frame_bytes,
-            append_scratch: AppendScratch::default(),
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_logical_deliveries: 0,
@@ -640,7 +642,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 continue;
             };
             let Ok(message) =
-                protocol::decode_packet_into(datagram.bytes, &mut self.inbound_appends)
+                protocol::decode_plain_packet_into(datagram.bytes, &mut self.inbound_appends)
             else {
                 self.telemetry.malformed_datagram();
                 continue;
@@ -720,6 +722,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         reply: &mut Option<AppendReply>,
         reset_election: &mut bool,
     ) -> Result<(), RuntimeError> {
+        if let Message::AppendEntries {
+            entry: Some(entry), ..
+        } = &message
+            && (entry.command.len() > self.append_frame_bytes - APPEND_OVERHEAD_BYTES
+                || !self.application.accepts(&entry.command))
+        {
+            self.telemetry.malformed_datagram();
+            return Ok(());
+        }
         match self.node.accept_next_append(from, message) {
             Ok((revision, entry)) => {
                 *reset_election = true;
@@ -1034,7 +1045,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take(), append_kind)?;
         *pending = Some((
             AppendRoute::Peers(std::mem::take(recipients)),
-            start_append_packet(message, self.append_compression, self.append_frame_bytes)?,
+            start_append_packet(message, self.append_frame_bytes)?,
         ));
         Ok(())
     }
@@ -1049,7 +1060,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         let (term, mut first) = batch.start_position();
         let track_repairs = self.node.multicast_selective_repair();
-        for (frame, entries) in batch.finish_with_scratch(&mut self.append_scratch) {
+        for (frame, entries) in batch.finish() {
             let through = first + (entries as u64 - 1);
             match &route {
                 AppendRoute::Peers(peers) => {
@@ -1144,7 +1155,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take(), append_kind)?;
         *pending = Some((
             route,
-            start_append_packet(message, self.append_compression, self.append_frame_bytes)?,
+            start_append_packet(message, self.append_frame_bytes)?,
         ));
         Ok(())
     }
@@ -1500,6 +1511,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     pub(crate) fn observe_metrics(&self) {
         self.telemetry
             .node_state(&self.node, self.node.applied_index());
+        if let Some((commands, bytes)) = self.application.command_progress() {
+            self.telemetry.command_progress(commands, bytes);
+        }
         if self.telemetry.enabled() {
             for peer in self.peers.keys().copied() {
                 if let Some(index) = self.node.peer_match_index(peer) {
@@ -1530,18 +1544,9 @@ fn encode(message: &Message) -> Result<Frame, RuntimeError> {
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
-fn start_append_packet(
-    message: Message,
-    compress: bool,
-    frame_limit: usize,
-) -> Result<AppendBatch, RuntimeError> {
-    let batch = AppendBatch::with_frame_limit(message, frame_limit)
-        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))?;
-    Ok(if compress {
-        batch.with_compression()
-    } else {
-        batch
-    })
+fn start_append_packet(message: Message, frame_limit: usize) -> Result<AppendBatch, RuntimeError> {
+    AppendBatch::with_frame_limit(message, frame_limit)
+        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
 #[cfg(test)]
@@ -1618,7 +1623,6 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
-                append_compression: false,
                 append_frame_bytes: MAX_DATAGRAM_BYTES,
             },
             Telemetry::default(),
@@ -1645,7 +1649,6 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: TransportProfile::UdpUnicast,
                 replicate_before_sync: false,
-                append_compression: false,
                 append_frame_bytes: MAX_DATAGRAM_BYTES,
             },
             Telemetry::default(),
@@ -1920,7 +1923,6 @@ mod tests {
                 heartbeat_interval: Duration::from_millis(25),
                 transport_profile: profile,
                 replicate_before_sync: false,
-                append_compression: false,
                 append_frame_bytes: MAX_DATAGRAM_BYTES,
             },
             Telemetry::default(),
@@ -2012,32 +2014,6 @@ mod tests {
                 count - 1
             );
         }
-    }
-
-    #[test]
-    fn multicast_compression_packs_more_than_one_mtu_of_appends() {
-        let group = "239.192.0.1:9100".parse().unwrap();
-        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
-        runtime.append_compression = true;
-        runtime
-            .execute_effects(
-                (1..=220)
-                    .map(|index| Effect::MulticastAppend(append(index)))
-                    .collect(),
-            )
-            .unwrap();
-        assert_eq!(runtime.outbound.len(), 1);
-        let frame = runtime.outbound.front().unwrap();
-        assert_eq!(frame.destination, group);
-        assert_eq!(frame.logical_deliveries, 660);
-        assert!(frame.frame.len() < MAX_DATAGRAM_BYTES);
-        assert_eq!(
-            protocol::decode_packet(frame.frame.clone())
-                .unwrap()
-                .1
-                .len(),
-            219
-        );
     }
 
     #[test]

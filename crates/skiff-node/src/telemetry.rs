@@ -50,6 +50,8 @@ struct Instruments {
     peer_durable_match_index: Gauge<u64>,
     commit_index: Gauge<u64>,
     apply_index: Gauge<u64>,
+    applied_commands: Gauge<u64>,
+    applied_command_bytes: Gauge<u64>,
     current_term: Gauge<u64>,
     role: Gauge<u64>,
     outbound_datagrams: Gauge<u64>,
@@ -306,6 +308,20 @@ impl Telemetry {
                 "skiff.log.apply.index",
                 "Highest application-completed log index",
             ),
+            applied_commands: meter
+                .u64_gauge("skiff.application.applied.commands")
+                .with_description(
+                    "Number of user commands applied through the contiguous log prefix",
+                )
+                .with_unit("{command}")
+                .build(),
+            applied_command_bytes: meter
+                .u64_gauge("skiff.application.applied.command_bytes")
+                .with_description(
+                    "Original user command bytes applied through the contiguous log prefix",
+                )
+                .with_unit("By")
+                .build(),
             current_term: meter
                 .u64_gauge("skiff.current.term")
                 .with_description("Current consensus term")
@@ -515,6 +531,13 @@ impl Telemetry {
             inner
                 .peer_durable_match_index
                 .record(index, &[KeyValue::new("peer", i64::from(peer))]);
+        }
+    }
+
+    pub(crate) fn command_progress(&self, commands: u64, bytes: u64) {
+        if let Some(inner) = &self.inner {
+            inner.applied_commands.record(commands, &[]);
+            inner.applied_command_bytes.record(bytes, &[]);
         }
     }
 
