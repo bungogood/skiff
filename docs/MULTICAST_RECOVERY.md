@@ -659,6 +659,10 @@ The TCP run was first at that rate.
 | 800k | selective UDP multicast | 47.82M | 60.24 s | 797k/s | 1.59 GB |
 | 1M | TCP | 56.36M | 72.59 s | 827k/s | 9.50 GB |
 | 1M | selective UDP multicast | 49.81M | 69.06 s | 869k/s | 2.42 GB |
+| 1.2M | TCP | 71.73M | 60.24 s | 1.195M/s | 9.76 GB |
+| 1.2M | selective UDP multicast | 71.73M | 60.24 s | 1.195M/s | 2.40 GB |
+| 1.4M | TCP | 72.96M | 82.95 s | 1.013M/s | 13.22 GB |
+| 1.4M | selective UDP multicast | 68.91M | 72.85 s | 1.153M/s | 3.52 GB |
 
 The 1M/s runs hit different I/O regimes. TCP committed about 1M/s
 from 10–50 s, then fell to 658k/s at 50–60 s and about 289k/s while
@@ -678,6 +682,22 @@ Grafana: [800k TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-ve
 [800k UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076044-udp-ramp-800000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076044301&to=1798076107546),
 [1M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076172-tcp-ramp-1000000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076172235&to=1798076247823),
 and [1M UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076248-udp-ramp-1000000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076249033&to=1798076321097).
+
+At **1.2M/s** both transports kept up while writing roughly
+384 MB/s of WAL records across the five voters. Multicast sent
+75% fewer leader bytes. At **1.4M/s** both had substantial
+generator backlog at offer end and needed a drain. TCP had more
+committed at 60 s, but leader mean WAL sync rose to about 30 ms
+during its drain, versus about 5 ms for multicast. Multicast
+handoff stayed around 386–390 Mb/s under the 450 Mb/s configured
+pacer and spent 349 MB on shared gap repair alone. This makes
+the pace cap and repair overhead candidates for the multicast
+limit; the comparison does not separate them.
+
+Grafana: [1.2M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076393-tcp-ramp-1200000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076393374&to=1798076456618),
+[1.2M UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076329-udp-ramp-1200000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076329050&to=1798076392295),
+[1.4M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076458-tcp-ramp-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076457996&to=1798076543946),
+and [1.4M UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076545-udp-ramp-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076545693&to=1798076621538).
 
 ## Related work and transport model
 
