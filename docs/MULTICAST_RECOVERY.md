@@ -1814,6 +1814,29 @@ sender handoff, near the example's fixed allowance of 24
 packets per 1 ms tick. This is a fanout control at a
 bounded sender budget, not a raw local network limit.
 
+At the 750k/s offer, real-voter TCP delivered 123.53 MB/s
+and finished in 93.25 s. The last voter had applied 29.66M
+of 45M commands at 60 s. Leader handoff was 12.40 GB; mean
+WAL sync was 0.26–0.27 ms. The leader's wire encoder was
+33.3% of sampled cycles and its main thread used 6.86 CPU-s
+over the thread-counter window. This TCP trial had no
+application pacer. The earlier 1.2 Gb/s paced multicast
+run at the same offer reached 156.19 MB/s, whereas the
+2 Gb/s multicast runs spent substantially more on repair
+and finished slower than TCP.
+
+An independent `iperf3` socket control between two
+namespaces on the same virtual bridge received 141 Gb/s
+with one TCP stream and 515 Gb/s with four. These are
+in-memory Linux paths with socket offloads, not NIC rates.
+UDP unicast received approximately 2, 5, and 10 Gb/s
+at the corresponding offers with 1422-byte payloads and
+0.014–0.026% loss. This rules out raw local socket
+bandwidth as an explanation on its own; it does not
+benchmark Skiff's frame distribution, multicast repair,
+or the private physical network. Raw socket artifacts:
+`skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/raw-sockets-1798117137/`.
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
