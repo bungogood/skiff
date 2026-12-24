@@ -2029,6 +2029,22 @@ the sender queue the next boundary to inspect.
 Grafana: [1×](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798143773-local-live-repeat-1-1-1050000ps-60s-drain%2Fskiff-node&from=1798143773000&to=1798143858000),
 [2×](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798143878-local-live-repeat-2-2-1050000ps-60s-drain%2Fskiff-node&from=1798143878000&to=1798143946000).
 
+The traced follow-up reproduced 205.3 vs 254.0 MB/s.
+All 63 sampled indexes joined across both followers in
+both runs. Median stage times (range across followers):
+
+| Stage | 1× window (ms) | 2× window (ms) |
+| --- | ---: | ---: |
+| Live selection to socket handoff | 3.51 | 7.00 |
+| Handoff to follower log admission | 0.32–0.40 | 0.38–0.44 |
+| Follower admission to WAL completion | 1.82–1.88 | 2.02–2.08 |
+| Follower WAL completion to leader processing durable ACK | 0.23–0.30 | 0.14–0.16 |
+
+The wider window delivered more work, but the largest
+remaining delay was before socket handoff. That stage
+includes encoding and time in the paced outbound queue;
+the trace alone does not separate those costs.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
