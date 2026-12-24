@@ -2023,6 +2023,19 @@ The per-voter exported snapshots are not synchronized
 packet traces, so they do not establish what initiated
 each gap or the exact time from follower sync to ACK.
 
+At the same 1 ms wait with a 2 Gb/s pacer, goodput was
+173.44 MB/s and 95.28% had applied at offer end. The
+leader averaged 0.095 ms waiting for the first record,
+versus 0.008 ms at 1.2 Gb/s, and recorded 9,178 Raft
+deferrals and no WAL admission deferrals. Mean checkpoint
+sync stayed about 0.127 ms. Followers discarded 2.54M
+entries beyond their reorder horizon during offer seconds
+20–60, and the leader handed off 798 MB of repair over
+the full run. A shorter WAL wait mitigated the earlier
+2 Gb/s collapse, but did not eliminate the receive-side
+reorder and feedback bottleneck. Socket receive-buffer
+drops were 91 across both followers in the complete run.
+
 Grafana: [1 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120302-local-group-short-750000ps-60s-drain%2Fskiff-node&from=1798120302000&to=1798120365000),
 [1 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120468-local-group-short-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120468000&to=1798120531000),
 and [4 ms repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798120552-local-group-baseline-repeat-750000ps-60s-drain%2Fskiff-node&from=1798120552000&to=1798120618000).
