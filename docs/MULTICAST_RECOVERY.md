@@ -744,6 +744,43 @@ zero counters in the successful repeat cannot identify the
 cause of the earlier stall.
 [1.4M repeat with UDP counters](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076950-udp-pacer650-counters-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076950119&to=1798077013361).
 
+At 1.6M/s, a separate run with UDP counters applied all 96M on
+all five voters in **60.79 s** (1.579M/s through drain). The
+leader committed 94.73M by offer end and handed off 3.78 GB.
+Mean WAL sync was about 5.6 ms on all five. All five namespaces
+reported zero UDP input, receive-buffer, and send-buffer errors,
+including in the one-second samples. This run kept up within
+the benchmark tolerance, unlike the earlier 146-second result.
+It raises the best observed rate, but the cause of the earlier
+receive/repair stall remains unproven.
+[1.6M repeat with UDP counters](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798077445-udp-pacer650-counters-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798077445280&to=1798077509072).
+
+#### Estimating the sustainable offer
+
+Use the slowest voter's apply rate as the capacity signal. For a
+fixed rate, start with empty backlog and compare three consecutive
+10-second windows after startup. Track the scheduled-offer gap
+(`offered − leader admitted`), the gap to each voter's accepted
+prefix (`leader commit − voter accepted`), and the voter's accepted
+to durable and durable to applied gaps. An offer step passes only
+if all five apply at the offered rate within sampling tolerance
+and none of those gaps grows across the windows. Then validate it
+with a 60-second run and full apply, and repeat around the highest
+passing step. A fast post-offer drain does not make a failed step
+sustainable. Report the highest repeatable rate separately from
+the best single run.
+
+For a live capacity probe, increase offered load in small steps
+while these checks hold; back off and wait for the existing backlog
+to drain when any gap grows persistently. This estimates capacity
+under the current workload and storage conditions, not a fixed
+network speed. Sample per-voter UDP drops and WAL sync in the
+same time windows: receive-buffer errors indicate kernel queue
+loss; a growing accepted-to-durable gap and slower sync indicate
+persistence pressure. Closely tracking accepted and durable
+prefixes with a growing leader-to-accepted gap localizes the
+problem before WAL admission but does not by itself prove drops.
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
