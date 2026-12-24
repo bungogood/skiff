@@ -1805,6 +1805,17 @@ alone reached 4.29 GB/s. These rates describe each stage
 in isolation. They do not include the leader's Raft work,
 application computation, or contention between stages.
 
+The first combined probe used the same corpus and synthetic
+WAL completions. LZ4 decode plus follower processing reached
+1,973 MB/s in-process and 1,419 MB/s with loopback UDP and
+prebuilt frames. Running encode, decode, and follower
+processing together on one thread reached 554 MB/s.
+The corresponding plain rates were 2,637, 1,030, and
+1,654 MB/s. The socket rows do not charge the sender for
+encoding; the in-process encode/decode rows do not use a
+socket. They are separate branches of the component
+ladder, not interchangeable ceilings.
+
 The transport-only loopback example delivered 300,000
 1 KiB packets to all four receivers. Selective multicast
 took 13.13 s and handed off 307 MB of data; TCP took

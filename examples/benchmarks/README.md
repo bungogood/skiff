@@ -55,13 +55,14 @@ but cannot predict the combined pipeline's rate.
    pass real encoded frames through the real follower in-process.
    They use the same corpus, 256-entry synthetic sync notifications,
    and final applied-index check as the follower-only case.
-2. The `loopback UDP + decode + follower` rows in `pipeline_probe`
-   feed the same prebuilt frames through real UDP unicast sockets
-   and into that follower with mock storage. These are bounded
-   batches to one receiver on one thread. The next comparison
-   adds a second concurrent receiver with multicast, holding
-   the pacing and frame shape fixed. Keep the isolated transport
-   test as a control.
+2. The socket rows feed the same prebuilt frames through real
+   loopback UDP sockets, with either one unicast receiver or
+   two multicast receivers. The same thread services each
+   receiver before sending the next bounded batch. Count commands
+   once after all receivers have applied them. This compares
+   fanout work without allowing either receiver to build backlog;
+   it does not model concurrent receivers or their repair
+   behavior. Keep the isolated transport test as a control.
 3. Replace mock storage with the real WAL at the same offered load.
    Compare the leader's generated, admitted, locally durable and
    committed progress, both voters' apply progress, and where queue

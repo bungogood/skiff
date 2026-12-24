@@ -6,9 +6,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use skiff_core::{Effect, Entry, Event, HardState, Message, Node};
+use skiff_core::{Effect, Entry, Event, HardState, Message, Node, NodeId};
 use skiff_transport::protocol::{AppendBatch, MAX_DATAGRAM_BYTES, decode_packet};
 use skiff_transport::{Datagram, DatagramTransport, Error, Frame, UdpTransport};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 const COMMAND_BYTES: usize = 256;
 const ENTRIES: u64 = 16_384;
@@ -93,8 +94,8 @@ fn complete_apply(node: &mut Node, effects: Vec<Effect>) {
     }
 }
 
-fn follower(messages: impl IntoIterator<Item = Message>) {
-    let mut node = Node::new(2, [1, 3]).expect("valid peers");
+fn start_follower(id: NodeId) -> Node {
+    let mut node = Node::new(id, [1, 5 - id]).expect("valid peers");
     let _ = node.step(Event::Received {
         from: 1,
         message: Message::AppendEntries {
@@ -109,17 +110,22 @@ fn follower(messages: impl IntoIterator<Item = Message>) {
         current_term: 1,
         voted_for: None,
     }));
-    for message in messages {
-        let (revision, entry) = node
-            .accept_next_append(1, message)
-            .expect("in-order append");
-        let through = entry.index;
-        black_box(entry);
-        if through % GROUP == 0 {
-            let effects = node.step(Event::LogDurable { revision, through });
-            complete_apply(&mut node, effects);
-        }
+    node
+}
+
+fn accept(node: &mut Node, message: Message) {
+    let (revision, entry) = node
+        .accept_next_append(1, message)
+        .expect("in-order append");
+    let through = entry.index;
+    black_box(entry);
+    if through % GROUP == 0 {
+        let effects = node.step(Event::LogDurable { revision, through });
+        complete_apply(node, effects);
     }
+}
+
+fn finish_follower(mut node: Node) {
     let effects = node.step(Event::Received {
         from: 1,
         message: Message::AppendEntries {
@@ -134,6 +140,14 @@ fn follower(messages: impl IntoIterator<Item = Message>) {
     assert_eq!(node.applied_index(), ENTRIES);
 }
 
+fn follower(messages: impl IntoIterator<Item = Message>) {
+    let mut node = start_follower(2);
+    for message in messages {
+        accept(&mut node, message);
+    }
+    finish_follower(node);
+}
+
 fn decode_messages(packets: &[(Frame, usize)]) -> impl Iterator<Item = Message> + '_ {
     packets
         .iter()
@@ -145,44 +159,115 @@ fn frame_messages(frame: Frame) -> impl Iterator<Item = Message> {
     std::iter::once(first).chain(rest)
 }
 
-fn udp_follower(
-    sender: &mut UdpTransport,
-    receiver: &mut UdpTransport,
-    datagrams: &[Datagram<'_>],
-) {
-    const BATCH: usize = 16;
-    let mut outbound = datagrams.chunks(BATCH);
-    let mut inbound = VecDeque::with_capacity(BATCH);
-    let mut in_flight = 0;
-    let mut deadline = Instant::now();
-    let frames = std::iter::from_fn(|| {
-        if inbound.is_empty() {
-            if in_flight == 0 {
-                let ready = outbound.next()?;
-                assert_eq!(
-                    sender.try_send(ready).expect("send loopback batch"),
-                    ready.len()
-                );
-                in_flight = ready.len();
-                deadline = Instant::now() + Duration::from_secs(1);
-            }
-            loop {
-                match receiver.try_receive_into(in_flight, MAX_DATAGRAM_BYTES, &mut inbound) {
-                    Ok(()) if !inbound.is_empty() => break,
-                    Ok(()) | Err(Error::WouldBlock) => {
-                        assert!(Instant::now() < deadline, "loopback batch did not arrive");
-                        std::thread::yield_now();
+struct SocketTrial {
+    sender: UdpTransport,
+    receivers: Vec<UdpTransport>,
+    destination: SocketAddr,
+}
+
+impl SocketTrial {
+    fn unicast() -> Self {
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let sender = UdpTransport::bind(bind).expect("bind loopback sender");
+        let receiver = UdpTransport::bind(bind).expect("bind loopback receiver");
+        let destination = receiver
+            .socket()
+            .local_addr()
+            .expect("get loopback address");
+        Self {
+            sender,
+            receivers: vec![receiver],
+            destination,
+        }
+    }
+
+    fn multicast() -> Self {
+        let interface = Ipv4Addr::LOCALHOST;
+        let group = Ipv4Addr::new(239, 192, 0, 30);
+        let sender = UdpTransport::bind(SocketAddr::from((interface, 0))).expect("bind sender");
+        SockRef::from(sender.socket())
+            .set_multicast_if_v4(&interface)
+            .expect("use loopback only");
+        sender
+            .socket()
+            .set_multicast_loop_v4(true)
+            .expect("enable loopback");
+        sender
+            .socket()
+            .set_multicast_ttl_v4(1)
+            .expect("set multicast TTL");
+        let mut port = 0;
+        let receivers = (0..2)
+            .map(|_| {
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+                    .expect("open receiver socket");
+                socket
+                    .set_reuse_address(true)
+                    .expect("reuse multicast port");
+                #[cfg(target_os = "macos")]
+                socket
+                    .set_reuse_port(true)
+                    .expect("reuse multicast port on macOS");
+                socket
+                    .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())
+                    .expect("bind group listener");
+                let transport =
+                    UdpTransport::from_socket(socket.into()).expect("configure receiver");
+                port = transport
+                    .socket()
+                    .local_addr()
+                    .expect("get loopback port")
+                    .port();
+                transport
+                    .join_multicast_v4(group, interface)
+                    .expect("join loopback group");
+                transport
+            })
+            .collect();
+        Self {
+            sender,
+            receivers,
+            destination: SocketAddr::from((group, port)),
+        }
+    }
+
+    fn run(&mut self, datagrams: &[Datagram<'_>]) {
+        const BATCH: usize = 16;
+        let mut nodes = (2..)
+            .take(self.receivers.len())
+            .map(start_follower)
+            .collect::<Vec<_>>();
+        let mut inbound = VecDeque::with_capacity(BATCH);
+        for batch in datagrams.chunks(BATCH) {
+            assert_eq!(
+                self.sender.try_send(batch).expect("send loopback batch"),
+                batch.len()
+            );
+            let deadline = Instant::now() + Duration::from_secs(1);
+            for (socket, node) in self.receivers.iter_mut().zip(&mut nodes) {
+                let mut remaining = batch.len();
+                while remaining != 0 {
+                    match socket.try_receive_into(remaining, MAX_DATAGRAM_BYTES, &mut inbound) {
+                        Ok(()) if !inbound.is_empty() => {
+                            remaining -= inbound.len();
+                            for packet in inbound.drain(..) {
+                                assert!(!packet.truncated);
+                                for message in frame_messages(packet.bytes) {
+                                    accept(node, message);
+                                }
+                            }
+                        }
+                        Ok(()) | Err(Error::WouldBlock) => {
+                            assert!(Instant::now() < deadline, "loopback batch did not arrive");
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("receive loopback batch: {error}"),
                     }
-                    Err(error) => panic!("receive loopback batch: {error}"),
                 }
             }
-            in_flight -= inbound.len();
         }
-        let packet = inbound.pop_front()?;
-        assert!(!packet.truncated);
-        Some(packet.bytes)
-    });
-    follower(frames.flat_map(frame_messages));
+        nodes.into_iter().for_each(finish_follower);
+    }
 }
 
 fn measure(label: &str, minimum: Duration, mut run: impl FnMut()) {
@@ -215,13 +300,8 @@ fn main() {
     measure("follower core + no-op apply (mock WAL)", minimum, || {
         follower((1..=ENTRIES).map(|index| append(&corpus, index)));
     });
-    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let mut sender = UdpTransport::bind(bind).expect("bind loopback sender");
-    let mut receiver = UdpTransport::bind(bind).expect("bind loopback receiver");
-    let destination = receiver
-        .socket()
-        .local_addr()
-        .expect("get loopback address");
+    let mut unicast = SocketTrial::unicast();
+    let mut multicast = SocketTrial::multicast();
     for (codec, compress) in [("plain", false), ("LZ4", true)] {
         let packets = encode(&corpus, compress);
         println!(
@@ -247,14 +327,24 @@ fn main() {
                 follower(decode_messages(&encode(&corpus, compress)));
             },
         );
-        let datagrams = packets
-            .iter()
-            .map(|(bytes, _)| Datagram { destination, bytes })
-            .collect::<Vec<_>>();
-        measure(
-            &format!("{codec} loopback UDP + decode + follower (mock WAL)"),
-            minimum,
-            || udp_follower(&mut sender, &mut receiver, &datagrams),
-        );
+        for (name, sockets) in [
+            ("UDP unicast + one follower", &mut unicast),
+            ("UDP multicast + two followers", &mut multicast),
+        ] {
+            let datagrams = packets
+                .iter()
+                .map(|(bytes, _)| Datagram {
+                    destination: sockets.destination,
+                    bytes,
+                })
+                .collect::<Vec<_>>();
+            measure(
+                &format!("{codec} {name} (prebuilt frames, mock WAL)"),
+                minimum,
+                || {
+                    sockets.run(&datagrams);
+                },
+            );
+        }
     }
 }
