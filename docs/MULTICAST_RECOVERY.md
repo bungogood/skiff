@@ -1825,6 +1825,14 @@ once and both receivers had to apply the complete stream.
 This measures the added receive and follower work without
 concurrent scheduling, accumulated backlog, or gap repair.
 
+Replacing mock sync with the real LZ4 WAL in the
+single-follower, prebuilt-frame UDP path reduced the
+measured rate from 1,472 to 333 MB/s. Each timed WAL
+trial had 16,384 entries and 64 serial syncs; the reported
+result is the median of five trials. Each WAL reopened at
+the expected durable index. This is one synchronous
+follower over a short corpus, without quorum or repair.
+
 The transport-only loopback example delivered 300,000
 1 KiB packets to all four receivers. Selective multicast
 took 13.13 s and handed off 307 MB of data; TCP took

@@ -4,6 +4,8 @@ use std::collections::VecDeque;
 use std::hint::black_box;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -16,6 +18,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 const COMMAND_BYTES: usize = 256;
 const ENTRIES: u64 = 16_384;
 const GROUP: u64 = 256;
+const SOCKET_BATCH: usize = 16;
 
 fn commands() -> Bytes {
     let mut bytes =
@@ -238,86 +241,152 @@ impl SocketTrial {
     }
 
     fn run(&mut self, datagrams: &[Datagram<'_>], mut sync: impl FnMut(Entry) -> Option<u64>) {
-        const BATCH: usize = 16;
         let mut nodes = (2..)
             .take(self.receivers.len())
             .map(start_follower)
             .collect::<Vec<_>>();
-        let mut inbound = VecDeque::with_capacity(BATCH);
-        for batch in datagrams.chunks(BATCH) {
+        let mut inbound = VecDeque::with_capacity(SOCKET_BATCH);
+        for batch in datagrams.chunks(SOCKET_BATCH) {
             assert_eq!(
                 self.sender.try_send(batch).expect("send loopback batch"),
                 batch.len()
             );
-            let deadline = Instant::now() + Duration::from_secs(1);
             for (socket, node) in self.receivers.iter_mut().zip(&mut nodes) {
-                let mut remaining = batch.len();
-                while remaining != 0 {
-                    match socket.try_receive_into(remaining, MAX_DATAGRAM_BYTES, &mut inbound) {
-                        Ok(()) if !inbound.is_empty() => {
-                            remaining -= inbound.len();
-                            for packet in inbound.drain(..) {
-                                assert!(!packet.truncated);
-                                for message in frame_messages(packet.bytes) {
-                                    accept(node, message, &mut sync);
-                                }
-                            }
-                        }
-                        Ok(()) | Err(Error::WouldBlock) => {
-                            assert!(Instant::now() < deadline, "loopback batch did not arrive");
-                            std::thread::yield_now();
-                        }
-                        Err(error) => panic!("receive loopback batch: {error}"),
-                    }
-                }
+                receive_batch(socket, node, &mut inbound, batch.len(), &mut sync);
             }
         }
         nodes.into_iter().for_each(finish_follower);
+    }
+
+    fn run_parallel<S: FnMut(Entry) -> Option<u64> + Send>(
+        &mut self,
+        datagrams: &[Datagram<'_>],
+        syncs: Vec<S>,
+    ) {
+        assert_eq!(syncs.len(), self.receivers.len());
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (id, (socket, mut sync)) in (2..).zip(self.receivers.iter_mut().zip(syncs)) {
+                let (submit, batches) = mpsc::sync_channel(0);
+                let (complete, completions) = mpsc::sync_channel(0);
+                scope.spawn(move || {
+                    let mut node = start_follower(id);
+                    let mut inbound = VecDeque::with_capacity(SOCKET_BATCH);
+                    for count in batches {
+                        receive_batch(socket, &mut node, &mut inbound, count, &mut sync);
+                        if complete.send(()).is_err() {
+                            return;
+                        }
+                    }
+                    finish_follower(node);
+                });
+                workers.push((submit, completions));
+            }
+            for batch in datagrams.chunks(SOCKET_BATCH) {
+                assert_eq!(
+                    self.sender.try_send(batch).expect("send loopback batch"),
+                    batch.len()
+                );
+                for (submit, _) in &workers {
+                    submit.send(batch.len()).expect("submit batch to follower");
+                }
+                for (_, complete) in &workers {
+                    complete.recv().expect("receive follower batch completion");
+                }
+            }
+        });
+    }
+}
+
+fn receive_batch(
+    socket: &mut UdpTransport,
+    node: &mut Node,
+    inbound: &mut VecDeque<skiff_transport::ReceivedDatagram>,
+    mut remaining: usize,
+    mut sync: impl FnMut(Entry) -> Option<u64>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while remaining != 0 {
+        match socket.try_receive_into(remaining, MAX_DATAGRAM_BYTES, inbound) {
+            Ok(()) if !inbound.is_empty() => {
+                remaining -= inbound.len();
+                for packet in inbound.drain(..) {
+                    assert!(!packet.truncated);
+                    for message in frame_messages(packet.bytes) {
+                        accept(node, message, &mut sync);
+                    }
+                }
+            }
+            Ok(()) | Err(Error::WouldBlock) => {
+                assert!(Instant::now() < deadline, "loopback batch did not arrive");
+                thread::yield_now();
+            }
+            Err(error) => panic!("receive loopback batch: {error}"),
+        }
+    }
+}
+
+fn wal_sync(storage: &mut FileStorage) -> impl FnMut(Entry) -> Option<u64> + '_ {
+    let mut batch = Vec::with_capacity(usize::try_from(GROUP).expect("bounded batch"));
+    move |entry: Entry| {
+        let through = entry.index;
+        batch.push(entry);
+        if through % GROUP != 0 {
+            return None;
+        }
+        storage.append_log(&batch).expect("append WAL group");
+        let durable = storage.sync_log().expect("sync WAL group");
+        assert_eq!(durable, through);
+        batch.clear();
+        Some(durable)
     }
 }
 
 fn measure_wal(directory: &Path, sockets: &mut SocketTrial, datagrams: &[Datagram<'_>]) {
     let mut samples = Vec::new();
-    let mut batch = Vec::with_capacity(usize::try_from(GROUP).expect("bounded batch"));
+    let replicas = sockets.receivers.len();
     for _ in 0..5 {
-        let directory = tempfile::tempdir_in(directory).expect("create WAL directory");
-        let mut storage = FileStorage::open_with_compression(
-            directory.path(),
-            Config::default(),
-            WalCompression::Lz4,
-        )
-        .expect("create WAL");
-        storage
-            .persist_hard_state(HardState {
-                current_term: 1,
-                voted_for: None,
+        let directories = (0..replicas)
+            .map(|_| tempfile::tempdir_in(directory).expect("create WAL directory"))
+            .collect::<Vec<_>>();
+        let mut storages = directories
+            .iter()
+            .map(|path| {
+                let mut storage = FileStorage::open_with_compression(
+                    path.path(),
+                    Config::default(),
+                    WalCompression::Lz4,
+                )
+                .expect("create WAL");
+                storage
+                    .persist_hard_state(HardState {
+                        current_term: 1,
+                        voted_for: None,
+                    })
+                    .expect("persist benchmark leader term");
+                storage
             })
-            .expect("persist benchmark leader term");
+            .collect::<Vec<_>>();
         let start = Instant::now();
-        sockets.run(datagrams, |entry| {
-            let through = entry.index;
-            batch.push(entry);
-            if through % GROUP != 0 {
-                return None;
-            }
-            storage.append_log(&batch).expect("append WAL group");
-            let durable = storage.sync_log().expect("sync WAL group");
-            assert_eq!(durable, through);
-            batch.clear();
-            Some(durable)
-        });
+        if replicas == 1 {
+            sockets.run(datagrams, wal_sync(&mut storages[0]));
+        } else {
+            sockets.run_parallel(datagrams, storages.iter_mut().map(wal_sync).collect());
+        }
         samples.push(start.elapsed());
-        drop(storage);
-        let reopened = FileStorage::open(directory.path(), Config::default()).expect("reopen WAL");
-        let follower = reopened.recover_node(2, [1, 3]).expect("recover WAL");
-        assert_eq!(follower.durable_index(), ENTRIES);
+        drop(storages);
+        for (id, path) in (2..).zip(directories) {
+            let reopened = FileStorage::open(path.path(), Config::default()).expect("reopen WAL");
+            let follower = reopened.recover_node(id, [1, 5 - id]).expect("recover WAL");
+            assert_eq!(follower.durable_index(), ENTRIES);
+        }
     }
     samples.sort_unstable();
     let seconds = samples[samples.len() / 2].as_secs_f64();
     let bytes = u32::try_from(ENTRIES).expect("bounded corpus")
         * u32::try_from(COMMAND_BYTES).expect("bounded command");
     println!(
-        "LZ4 UDP unicast + one follower (prebuilt frames, real LZ4 WAL): {:.1} user MB/s \
+        "LZ4 UDP + {replicas} follower(s) (prebuilt frames, real LZ4 WAL): {:.1} user MB/s \
          (median of {} short trials, {:.3} s for the median trial)",
         f64::from(bytes) / seconds / 1e6,
         samples.len(),
@@ -410,16 +479,16 @@ fn main() {
                     sockets.run(&datagrams, mock_sync);
                 },
             );
-        }
-        if compress && let Some(directory) = &wal_directory {
-            let datagrams = packets
-                .iter()
-                .map(|(bytes, _)| Datagram {
-                    destination: unicast.destination,
-                    bytes,
-                })
-                .collect::<Vec<_>>();
-            measure_wal(Path::new(directory), &mut unicast, &datagrams);
+            if compress && sockets.receivers.len() == 2 {
+                measure(
+                    "LZ4 UDP multicast + two concurrent followers (prebuilt frames, mock WAL)",
+                    minimum,
+                    || sockets.run_parallel(&datagrams, vec![mock_sync; 2]),
+                );
+            }
+            if compress && let Some(directory) = &wal_directory {
+                measure_wal(Path::new(directory), sockets, &datagrams);
+            }
         }
     }
 }
