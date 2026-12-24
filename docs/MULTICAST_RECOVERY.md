@@ -2067,6 +2067,23 @@ the earlier overflow result with smaller socket limits.
 Grafana: [1.2 Gb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798144406-local-live-pace-1-1200-1050000ps-60s-drain%2Fskiff-node&from=1798144406000&to=1798144475000),
 [1.6 Gb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798144497-local-live-pace-2-1600-1050000ps-60s-drain%2Fskiff-node&from=1798144497000&to=1798144559000).
 
+The separate `perf` runs added a timestamp at outbound
+queue entry. Both rates took about 21–22 µs median and
+27 µs at the sampled 95th percentile to prepare the
+frame. From queue entry to socket handoff, median /
+95th-percentile wait was 0.540 / 8.013 ms at 1.2 Gb/s and
+0.103 / 0.303 ms at 1.6 Gb/s. The main change was the
+queue tail, even in the faster of the observed 1.2 Gb/s
+profiles. Durable goodput was 260.70 vs 267.79 MB/s.
+
+In 10 s task profiles of the leader and one follower,
+including their workers, `perf stat` counted 17.5% vs
+17.1% kernel cycles. Separate symbol samples attributed
+about 24% to leader wire LZ4 and about 25% to WAL LZ4 on
+the tracked workers at either rate. Compression is a
+large CPU cost, but frame preparation did not explain
+the change in sender delay.
+
 The automatic capacity search at a 1.2 Gb/s pacer confirmed
 575k/s in two 60 s trials (146.94 and 147.07 MB/s including
 drain). It classified 600k/s as overloaded in this campaign:
