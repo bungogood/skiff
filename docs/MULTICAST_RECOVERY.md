@@ -2188,6 +2188,33 @@ storage slowdown prevents ranking durable throughput
 by buffer size, even though the larger buffers clearly
 removed the observed socket loss.
 
+### Chicago: shared opaque payloads on the live path
+
+An identical benchmark binary on one Chicago bare-metal
+host used three voters on an isolated bridge and kept
+the 1 ms WAL wait. The followers had 8 MiB receive
+limits and the leader stayed at 416 KiB. All four trials
+applied their full target on every voter with zero
+UDP receive-buffer drops.
+
+| Offer (MB/s) | Pacer (Gb/s) | Durable MB/s, first / repeat | Drain (s), first / repeat | Total voter CPU-s |
+| ---: | ---: | ---: | ---: | ---: |
+| 256.0 | 1.2 | 254.83 / 254.84 | 0.276 / 0.272 | 42.3 / 42.3 |
+| 332.8 | 1.8 | 332.73 / 332.74 | 0.012 / 0.010 | 54.2 / 54.1 |
+
+The first 256 MB/s trial averaged 0.21–0.23 ms WAL
+checkpoint sync in its final 40 s, versus about 70 ms
+in Venera's slow 8 MiB trial at the same offer. The
+332.8 MB/s offer was fully served twice and therefore
+does not measure the ceiling. The previous Chicago
+wire-plus-WAL codec used about 160 CPU-s at this
+offer, but those runs used a different host and feeder.
+Treat the large CPU difference as an indication until
+the old codec is measured on the same replacement host.
+
+Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
+[332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
