@@ -18,6 +18,8 @@ pub struct Counts {
     pub duplicates: usize,
     pub beyond_credit: usize,
     pub injected_loss: usize,
+    pub reports_sent: usize,
+    pub final_report_drops: usize,
     pub resumed: Option<Instant>,
 }
 
@@ -46,6 +48,16 @@ impl Default for Window {
 }
 
 impl Window {
+    fn status(&self) -> Report {
+        Report {
+            prefix: self.prefix,
+            observed: self.observed,
+            limit: self.prefix + WINDOW,
+            retained: self.retained,
+            ..Report::default()
+        }
+    }
+
     fn receive(&mut self, index: u32, body: Frame, counts: &mut Counts) -> Result<(), Error> {
         self.observed = self.observed.max(index + 1);
         if index < self.prefix {
@@ -84,12 +96,33 @@ impl Window {
 }
 
 impl<T: DatagramTransport> Receiver<T> {
+    fn send_report(
+        &mut self,
+        publisher: SocketAddr,
+        report: Report,
+        counts: &mut Counts,
+    ) -> Result<bool, Error> {
+        let frame = report.encode();
+        match self.direct.try_send(&[Datagram {
+            destination: publisher,
+            bytes: &frame,
+        }]) {
+            Ok(n) => {
+                counts.reports_sent += n;
+                Ok(n == 1)
+            }
+            Err(Error::WouldBlock) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn run(
         mut self,
         id: usize,
         publisher: SocketAddr,
         scenario: Scenario,
         total: u32,
+        periodic_reports: bool,
         stop: &AtomicBool,
     ) -> Result<Counts, Error> {
         let started = Instant::now();
@@ -98,6 +131,8 @@ impl<T: DatagramTransport> Receiver<T> {
         let mut inbound = VecDeque::new();
         let mut next_report = started;
         let mut serial = 0;
+        let mut last_report = None;
+        let mut solicited = false;
         let mut lost_repair = false;
         let mut mute_until = None;
 
@@ -123,7 +158,7 @@ impl<T: DatagramTransport> Receiver<T> {
                     match decode(frame.bytes.as_ref()) {
                         Some(Packet::Probe(tip)) if tip <= total => {
                             window.observed = window.observed.max(tip);
-                            next_report = Instant::now();
+                            solicited = true;
                         }
                         Some(Packet::Data { index, repair }) if index < total => {
                             if scenario == Scenario::CreditStall && !repair && index < WINDOW {
@@ -165,23 +200,24 @@ impl<T: DatagramTransport> Receiver<T> {
             }
 
             let now = Instant::now();
-            if now >= next_report && mute_until.is_none_or(|until| now >= until) {
-                let frame = Report {
-                    serial,
-                    prefix: window.prefix,
-                    observed: window.observed,
-                    limit: window.prefix + WINDOW,
-                    retained: window.retained,
+            let status = window.status();
+            if now >= next_report
+                && mute_until.is_none_or(|until| now >= until)
+                && (periodic_reports || solicited || last_report != Some(status))
+            {
+                let drop_report = scenario == Scenario::FinalReportLoss
+                    && id == 0
+                    && status.prefix == total
+                    && counts.final_report_drops == 0;
+                // A dropped report looks accepted to the receiver.
+                counts.final_report_drops += usize::from(drop_report);
+                if drop_report
+                    || self.send_report(publisher, Report { serial, ..status }, &mut counts)?
+                {
+                    last_report = Some(status);
+                    solicited = false;
+                    serial += 1;
                 }
-                .encode();
-                match self.direct.try_send(&[Datagram {
-                    destination: publisher,
-                    bytes: &frame,
-                }]) {
-                    Ok(_) | Err(Error::WouldBlock) => {}
-                    Err(error) => return Err(error),
-                }
-                serial += 1;
                 next_report = now + REPORT_INTERVAL;
             }
             if !activity {

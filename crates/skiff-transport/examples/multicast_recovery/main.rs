@@ -15,7 +15,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use receive::Receiver;
 use send::{LIVE_PER_TICK, Run};
-use wire::DATA_BYTES;
+use wire::{DATA_BYTES, REPORT_BYTES};
 
 const PEERS: usize = 4;
 const INTERFACE: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -45,6 +45,7 @@ enum Ablation {
     None,
     NoRetryDelay,
     NoCreditProbe,
+    ProgressReports,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +55,7 @@ enum Scenario {
     CreditStall,
     TailLoss,
     FeedbackLoss,
+    FinalReportLoss,
     Pause,
 }
 
@@ -171,7 +173,10 @@ fn run_trial<T: DatagramTransport + Send>(
             .enumerate()
             .map(|(id, receiver)| {
                 let stop = &stop;
-                scope.spawn(move || receiver.run(id, publisher_address, scenario, total, stop))
+                let periodic = ablation != Ablation::ProgressReports;
+                scope.spawn(move || {
+                    receiver.run(id, publisher_address, scenario, total, periodic, stop)
+                })
             })
             .collect();
         let outcome = send(addresses);
@@ -211,12 +216,18 @@ fn run_trial<T: DatagramTransport + Send>(
         .iter()
         .map(|count| count.injected_loss)
         .sum::<usize>();
+    let reports = counts.iter().map(|count| count.reports_sent).sum::<usize>();
+    let final_report_drops = counts
+        .iter()
+        .map(|count| count.final_report_drops)
+        .sum::<usize>();
+    let report_bytes = reports * REPORT_BYTES;
     let (rejoin_ms, rejoin_under_load) = rejoin
         .map_or((String::new(), String::new()), |(ms, live)| {
             (ms.to_string(), live.to_string())
         });
     println!(
-        "{scenario:?},{policy:?},{profile:?},{},{},{live},{shared_repairs},{directed_repairs},{data_bytes},{duplicates},{beyond},{injected},{probes},{rejoin_ms},{rejoin_under_load},{ablation:?}",
+        "{scenario:?},{policy:?},{profile:?},{},{},{live},{shared_repairs},{directed_repairs},{data_bytes},{duplicates},{beyond},{injected},{probes},{rejoin_ms},{rejoin_under_load},{ablation:?},{reports},{report_bytes},{final_report_drops}",
         live_end.as_millis(),
         end.as_millis()
     );
@@ -230,9 +241,9 @@ fn main() -> Result<()> {
         .is_some_and(|arg| arg == "-h" || arg == "--help")
     {
         println!(
-            "multicast_recovery [all|clean|shared|credit-stall|tail|feedback|pause] \
+            "multicast_recovery [all|clean|shared|credit-stall|tail|feedback|final-report|pause] \
              [both|window|selective|tcp|compare] [records: 1024..=300000] [fixed|saturated|recovery] \
-             [full|no-retry-delay|no-credit-probe]"
+             [full|no-retry-delay|no-credit-probe|progress-reports]"
         );
         return Ok(());
     }
@@ -243,6 +254,7 @@ fn main() -> Result<()> {
             Scenario::CreditStall,
             Scenario::TailLoss,
             Scenario::FeedbackLoss,
+            Scenario::FinalReportLoss,
             Scenario::Pause,
         ][..],
         "clean" => &[Scenario::Clean],
@@ -250,6 +262,7 @@ fn main() -> Result<()> {
         "credit-stall" => &[Scenario::CreditStall],
         "tail" => &[Scenario::TailLoss],
         "feedback" => &[Scenario::FeedbackLoss],
+        "final-report" => &[Scenario::FinalReportLoss],
         "pause" => &[Scenario::Pause],
         _ => return Err("unknown scenario; see --help".into()),
     };
@@ -274,6 +287,7 @@ fn main() -> Result<()> {
         "full" => Ablation::None,
         "no-retry-delay" => Ablation::NoRetryDelay,
         "no-credit-probe" => Ablation::NoCreditProbe,
+        "progress-reports" => Ablation::ProgressReports,
         _ => return Err("unknown ablation; see --help".into()),
     };
     if !(1_024..=300_000).contains(&total) || args.len() > 5 {
@@ -293,7 +307,7 @@ fn main() -> Result<()> {
     println!(
         "scenario,policy,profile,live_end_ms,all_received_ms,live_packets,shared_repairs,directed_repairs,\
          sender_data_bytes,duplicate_receives,beyond_credit_receives,injected_losses,\
-         status_probes,rejoin_after_resume_ms,rejoin_under_load,ablation"
+         status_probes,rejoin_after_resume_ms,rejoin_under_load,ablation,reports_sent,report_bytes,final_report_drops"
     );
     for &scenario in scenarios {
         for &policy in policies {

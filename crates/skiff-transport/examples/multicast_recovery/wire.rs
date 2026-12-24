@@ -8,9 +8,9 @@ const LIVE: u8 = 1;
 const REPAIR: u8 = 2;
 const PROBE: u8 = 3;
 const REPORT: u8 = 4;
-const REPORT_BYTES: usize = 33;
+pub const REPORT_BYTES: usize = 33;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Report {
     pub serial: u32,
     pub prefix: u32,

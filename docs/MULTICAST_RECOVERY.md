@@ -634,6 +634,19 @@ In single paired ARM64 Docker loopback runs:
   this policy constant; it does not establish a throughput benefit
   for a split repair budget.
 
+**Reporting cadence.** The `progress-reports` variant sends on a
+changed prefix, watermark, or bitmap, and responds to probes; it
+keeps the same 2 ms minimum spacing as the periodic baseline. Run
+`all selective 16384 fixed` with each of `full` and `progress-reports`.
+In one paired ARM64 Docker run, clean reports fell from 4,275 to
+4,267 (264 payload bytes saved out of 141 kB); the receive state changed
+on nearly every interval at load. Paused rejoin was 176 ms in both
+runs. In `final-report`, voter 0 drops its first report after
+consuming the final packet. Both variants finished and sent zero
+data repairs; the change-only variant recovered via a status probe.
+Keep the baseline cadence for the first integration. This experiment
+does not compare longer report intervals or adaptive ACK frequency.
+
 The first Skiff integration should replace periodic UDP replay for
 peers with usable selective reports. Track missing **log ranges**,
 not demo packet numbers, and start a retry deadline only for ranges
@@ -648,6 +661,12 @@ or encoding. Carry over adaptive pacing or a separate repair lane only
 if matched-rate runs demonstrate a need. The first acceptance run is
 five-voter Docker at equal offered load, with a clean run and a paused
 follower per mode, reporting useful repair, bytes and all-voter apply.
+Start at the existing 500k/s for 60 seconds comparison: every voter
+must apply all 30M entries, and multicast must narrow the gap against
+the same-run TCP control while preserving a leader-byte advantage.
+In the current baseline the gap was 19.11 s, with 1.57 GB of periodic
+replay. Use those two measurements together: suppressing replay but
+moving the cost into a longer drain does not meet the goal.
 
 ## Test matrix
 
