@@ -708,6 +708,29 @@ Grafana: [1.2M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-ve
 [1.4M TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076458-tcp-ramp-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076457996&to=1798076543946),
 and [1.4M UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076545-udp-ramp-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076545693&to=1798076621538).
 
+#### Raising the multicast pace to 650 Mb/s
+
+| Offered/s | Committed at 60 s | Four voters applied all | All five applied | Leader handoff |
+| ---: | ---: | ---: | ---: | ---: |
+| 1.4M | 83.67M / 84M | 60.19 s | 90.00 s | 4.84 GB |
+| 1.6M | 84.67M / 96M | 78.70 s | 146.02 s | 7.23 GB |
+
+At 1.4M/s, raising the pacer let the leader and three followers
+keep up, but voter 3 started falling behind around 20 s and had
+accepted 46.50M and persisted 46.49M at offer end. At 1.6M/s it
+fell behind earlier and had accepted and persisted about 22.84M
+at offer end. In both runs its accepted prefix tracked its durable
+prefix, its mean WAL sync stayed around 5.4 ms during the offer,
+and runtime receive gating attributed only about 12 ms total to a
+storage barrier. Its lag was primarily before admission to its WAL.
+These runs didn't capture per-namespace UDP loss, so they don't
+distinguish socket drops from transport or receiver scheduling and
+repair behavior. Raising the pacer improved quorum progress at
+1.4M/s, but did not raise the demonstrated sustained rate for all five.
+
+[1.4M multicast at 650 Mb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076646-udp-pacer650-1400000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076646452&to=1798076739453)
+and [1.6M multicast at 650 Mb/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798076741-udp-pacer650-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798076741324&to=1798076890340).
+
 ## Related work and transport model
 
 The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
