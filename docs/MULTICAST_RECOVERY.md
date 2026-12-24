@@ -1700,6 +1700,35 @@ commit. A credit-only comparison can separate a window
 too small for this pipeline from a processing limit that
 would simply accumulate more queued work.
 
+At 640k commands/s on the same Chicago host, framed TCP
+and selective-recovery UDP multicast both applied all 38.4M
+commands. TCP finished in 65.22 s (150.73 MB/s); UDP
+finished in 60.98 s (161.21 MB/s). The slowest voter had
+applied 35.99M for TCP and 38.02M for UDP at 60 s. Leader
+transport handoff was 9.04 GB for TCP and 4.27 GB for
+multicast. These are application handoff bytes, before
+kernel headers and TCP retransmission. UDP had a
+1.2 Gb/s pacer; framed TCP used its normal queue and
+socket backpressure.
+
+A 10 s `perf` sample included user and kernel cycles
+in the leader, one follower, and their storage threads.
+The leader's wire LZ4 encoder accounted for 23.7% of
+sampled cycles in TCP and 22.3% in multicast. WAL LZ4
+encoding on the two sampled workers accounted for
+13.6% and 23.1%, respectively. The per-group WAL
+time averaged about 1.15 ms and sync about 0.24 ms in
+both modes. The main leader thread accumulated about
+5.1 CPU-s in TCP and 4.0 CPU-s in UDP over nearby 10 s
+thread-counter windows. This identifies encoding as a
+large CPU cost on the commit path; the sampled threads
+were not pinned at one full CPU, so these samples alone
+do not prove encoder saturation.
+
+Profiles and raw telemetry are in the remote run
+directories. Grafana: [TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798115192-local-profile-tcp-640000ps-60s-drain%2Fskiff-node&from=1798115192000&to=1798115260000)
+and [UDP multicast](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798115279-local-profile-udp-multicast-640000ps-60s-drain%2Fskiff-node&from=1798115279000&to=1798115342000).
+
 Raw artifacts: `skiff-voter-1:/var/tmp/skiff-chicago-DSSSYl/scale-1798113471.jsonl`.
 Grafana: [600k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113547-local-scale-600000ps-60s-drain%2Fskiff-node&from=1798113547000&to=1798113608300),
 [750k/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798113625-local-scale-750000ps-60s-drain%2Fskiff-node&from=1798113625000&to=1798113700200),
