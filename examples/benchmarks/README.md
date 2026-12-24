@@ -96,10 +96,14 @@ drain records already available up to the byte cap. At light load,
 flush the partial group at the age deadline. At high load, build the
 next group while the current sync is in flight where prepare-ahead
 is enabled. Keep barriers and revisions ordered. Measure the age of
-the oldest queued append as well as service time: growing age with
-an idle disk can justify reducing the collection wait, while growing
-age with a busy disk is a reason to backpressure admission. Raising
-credits or the timeout alone cannot resolve the latter.
+the oldest queued append from its submission timestamp, including
+any wait before the collector starts the group. An expired deadline
+stops intentional collection wait; it does not interrupt an active
+sync. Track queue age separately from disk service and from time spent
+waiting for the runtime to poll completed writes. Growing age with an
+idle disk can justify reducing the collection wait, while growing age
+with a busy disk is a reason to backpressure admission. Raising credits
+or the timeout alone cannot resolve the latter.
 
 Test the fixed byte and timeout profiles at equal offers before
 adding feedback. Then use a controlled ramp up and down and compare

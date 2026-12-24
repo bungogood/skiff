@@ -76,3 +76,30 @@ need a working link and Vultr confirmation before rebinding again.
 References: [Linux AF_XDP](https://docs.kernel.org/networking/af_xdp.html),
 [DPDK AF_XDP PMD](https://doc.dpdk.org/guides/nics/af_xdp.html),
 [DPDK E810 driver](https://doc.dpdk.org/guides/nics/ice.html).
+
+## Separate experiment: `io_uring` for the WAL
+
+Chicago's Linux 6.8 kernel accepted `io_uring_setup`.
+The live node already runs blocking disk I/O off the Raft
+thread, so the control is the existing WAL worker. At the
+640k/s offer, it completed about 190 groups per second per
+voter. Final sync averaged 0.24 ms of approximately 1.15 ms
+group service, before any queueing. `io_uring` would still
+need to pay the same filesystem durability cost.
+
+Compare the current writer, a blocking positional-write
+variant, and one buffered `io_uring` chain per group:
+payload writes, next checkpoint slot, then `DATASYNC`.
+Match encoded bytes, group size, and writer count. Check
+all write lengths and sync completion before reporting
+durability. Keep one unpublished checkpoint generation per
+segment; speculative publication could overwrite the last
+known-good alternating slot. Preserve hard-state and
+suffix-cut barriers, segment activation and directory sync,
+and buffer ownership through completion. Include `io-wq`
+CPU and queue-to-completion tails in the comparison.
+
+Read the [linked request rules](https://man7.org/linux/man-pages/man7/io_uring_linked_requests.7.html)
+and [filesystem sync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
+before testing. Verify crash recovery before using any new
+submission backend for live durable claims.
