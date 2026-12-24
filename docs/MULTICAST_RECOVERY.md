@@ -2327,6 +2327,23 @@ about 186 to 216 MB/s in the sampled window. Recovering
 a bounded part of late wakeups helped but did not make
 the larger ingress burst keep up.
 
+At the same offer, a benchmark-only worker encoded
+64 KiB of original command bytes at a time and handed
+each encoded batch to the leader over a one-batch
+channel. With relative pacing, inline packing delivered
+594.68–594.76 MB/s. Offloading delivered 515.53–515.61
+MB/s, with drain rising from about 2.0 to 11.5 s.
+All four runs reached full apply with no socket drops.
+
+Offloading freed leader runtime CPU (about 31.6 CPU-s
+versus 61.1) but moved the wait into the send queue.
+Its median occupancy rose from zero to 2.15–2.16 MB;
+mean oldest-frame age at handoff rose from 0.05 to
+8.90–8.92 ms. The worker was able to feed bursts faster
+than the relatively scheduled sender could drain them.
+The 640 MB/s follow-up was gated on two clean worker
+runs and was not started.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
