@@ -2316,6 +2316,17 @@ the larger budget built backlog in each. Each shape
 and budget had one trial. This was the relative pacer,
 before the bounded catch-up experiment.
 
+At 614.4 MB/s offered with 256 KiB of raw ingress per turn,
+the `catch-up` pacer improved 393.48–393.92 MB/s to
+454.19–455.85 MB/s at the same 3.0 Gb/s setting. All
+four trials finished and reported zero socket drops.
+Mean oldest-frame age fell from 12.85–12.88 ms to
+10.51–10.54 ms. Mean backlogged send lateness was
+about 0.10–0.12 ms, and live handoff increased from
+about 186 to 216 MB/s in the sampled window. Recovering
+a bounded part of late wakeups helped but did not make
+the larger ingress burst keep up.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
