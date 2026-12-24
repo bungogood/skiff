@@ -36,3 +36,20 @@ current work.
   [*Log-Based Receiver-Reliable Multicast for Distributed Interactive Simulation*](https://conferences.sigcomm.org/sigcomm/1995/papers/holbrook.pdf),
   SIGCOMM 1995. The paper describes shared-loss remulticast and proposes a
   separate multicast repair channel.
+- Sally Floyd et al., [*A Reliable Multicast Framework for Light-Weight
+  Sessions and Application Level Framing*](https://irl.cs.ucla.edu/data/files/papers/floyd1997reliable.pdf),
+  1997, and [NORM (RFC 5740)](https://www.rfc-editor.org/rfc/rfc5740.html).
+  Foundational work on receiver-driven loss detection, feedback suppression,
+  and shared repair.
+- [QUIC Loss Detection and Congestion Control (RFC 9002)](https://www.rfc-editor.org/rfc/rfc9002.html#section-6)
+  separates selective loss detection from probe timeouts.
+- Louis Navarre et al., [*Taking the Best of Multicast and Unicast with
+  Flexicast QUIC*](https://doi.org/10.1145/3750832.3750834), 2025. A Rust
+  implementation combines a shared multicast flow with per-receiver unicast
+  feedback, repair, and fallback. The
+  [Flexicast QUIC](https://datatracker.ietf.org/doc/draft-navarre-quic-flexicast/)
+  and [Multicast QUIC](https://datatracker.ietf.org/doc/draft-jholland-quic-multicast/)
+  proposals are Internet-Drafts.
+
+See the [recovery design and transport-only model](docs/MULTICAST_RECOVERY.md#related-work-and-transport-model)
+for how these ideas apply to Skiff.

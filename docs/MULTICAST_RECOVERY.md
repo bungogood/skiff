@@ -386,7 +386,60 @@ production; the follow-up is bounded per-peer tracking of actual
 repair attempts and receive credit rather than a workload-specific
 progress threshold.
 
-### Test matrix
+## Related work and transport model
+
+The closest current precedent is [Flexicast QUIC (CCR 2025)](https://doi.org/10.1145/3750832.3750834).
+Its [Rust implementation](https://github.com/IPNetworkingLab/flexicast-quic)
+uses a shared multicast flow with one unicast connection per receiver.
+The [September 2026 draft](https://datatracker.ietf.org/doc/draft-navarre-quic-flexicast/03/)
+leaves the choice of shared or directed repair to the sender and can
+move a bottleneck receiver off the group. The separate
+[Multicast QUIC draft](https://datatracker.ietf.org/doc/draft-jholland-quic-multicast/09/)
+also uses one-way shared channels and returns channel ACKs over unicast;
+it recommends FEC for shared repair and leaves scheduling open.
+[IETF 127 SQUAD minutes](https://datatracker.ietf.org/doc/minutes-127-squad/)
+record implementation demos and open questions around congestion
+control and repair. These are proposals, not an interoperable
+multicast QUIC standard.
+
+The [2026 Flexicast file-distribution preprint](https://louisna.github.io/files/2026-ton-scalable.pdf)
+tests adaptive ACK delays and a block carousel for late receivers.
+Those address broadcast-scale feedback and arrivals; a known Raft
+group can instead keep bounded state for each voter and replay from
+its exact missing prefix.
+
+| Reference | What to borrow |
+| --- | --- |
+| [LBRM, SIGCOMM 1995](https://conferences.sigcomm.org/sigcomm/1995/papers/holbrook.pdf) and [MoldUDP64](https://www.nasdaqtrader.com/content/technicalsupport/specifications/dataproducts/moldudp64.pdf) | A sent-sequence watermark exposes final-packet loss even after the stream goes idle. Recover named ranges; isolate one receiver's repair when possible. |
+| [SRM, IEEE/ACM ToN 1997](https://irl.cs.ucla.edu/data/files/papers/floyd1997reliable.pdf) and [NORM, RFC 5740](https://www.rfc-editor.org/rfc/rfc5740.html#section-5.3) | Suppress overlapping repair demand and send one copy for a shared hole. Start with central coalescing for four followers; randomized receiver suppression and FEC solve different scaling problems. |
+| [pgmcc, SIGCOMM 2000](https://conferences.sigcomm.org/sigcomm/2000/conf/paper/sigcomm2000-1-2.pdf) and [QUIC, RFCs 9000](https://www.rfc-editor.org/rfc/rfc9000.html#section-4) and [9002](https://www.rfc-editor.org/rfc/rfc9002.html#section-6) | Keep network pacing separate from receiver credit. Use selective loss evidence and bounded probes; timeout alone does not declare the window lost. |
+| [Aeron flow control](https://github.com/aeron-io/aeron/wiki/Flow-and-Congestion-Control/Transport-Protocol-Specification) and [Archive replay merge](https://github.com/aeron-io/aeron/blob/master/aeron-archive/src/main/java/io/aeron/archive/client/ReplayMerge.java) | Advertise a receive window, choose who constrains the live pace, and merge ordered replay into the live tail. Skiff still needs its own durable-progress rules. |
+
+Skiff's small, known group can afford per-voter reports. The first
+implementation question is how to preserve receiver credit, resolve
+shared loss, and keep a paused peer recovering without bounding live
+traffic by the slowest voter. Transport ACKs convey volatile receipt;
+they cannot stand in for Raft's durable ACKs.
+
+Run the no-dependency model from the repository root:
+
+```sh
+python3 examples/transport-recovery/model.py
+```
+
+It models one multicast sender, four receivers, a bounded receive
+window, per-peer repair attempt deadlines, and a reserved repair
+budget. It checks an idle tail loss, a shared hole with a lost first
+repair, missing feedback without body replay, and a paused receiver
+catching up while live sends continue. The model gives the sender
+an idealized per-tick status exchange, with the sent watermark known
+when scheduling. It has no socket I/O, packet RTT distribution, Raft,
+or durability, so its ticks and packet counts are behavioral checks.
+The next layer is the same fault schedule over real UDP, comparing
+shared repair with directed repair at equal sender budgets before
+integrating the scheduler with Raft.
+
+## Test matrix
 
 - Deterministic: drop an interior or final live packet, a gap request,
   a repair packet, and a durable ACK. Include duplicate requests across
