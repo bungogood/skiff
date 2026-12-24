@@ -2272,6 +2272,32 @@ generates, packs, and submits new entries.
 
 Capacity archive: `capacity-1798153710014730599.jsonl`.
 
+A matched ingress comparison used 64 KiB → 256 KiB →
+256 KiB → 64 KiB of user data per generation turn at the
+614.4 MB/s offer. These were 256 and 1,024 commands,
+respectively, because this trial used fixed 256-byte
+commands. The sizes refer to raw ingress, not compressed
+packets or the number of bytes synced by the WAL.
+
+| Ingress bytes | Durable MB/s, first / repeat | Drain (s), first / repeat | Mean oldest queued frame at handoff |
+| ---: | ---: | ---: | ---: |
+| 64 KiB | 591.04 / 590.78 | 2.37 / 2.40 | 0.05 ms |
+| 256 KiB | 391.68 / 391.62 | 34.12 / 34.13 | 12.94–12.95 ms |
+
+All four trials fully applied without reported socket
+drops or repair handoff. At 64 KiB the leader's main
+thread used 61.5 CPU-s over about 62.4 s, with no Raft
+admission deferrals and an empty median outbound queue.
+At 256 KiB the same thread used about 64.6 CPU-s over
+94.1 s; the median send queue held about 2.4 MB and
+the leader recorded about 103k admission deferrals in
+the sampled 39 s. The larger input bursts put the
+sender back into its slower queued regime. In both
+profiles leader LZ4 encode was the single largest
+sampled symbol (34–39% of sampled cycles). Results
+from fixed-width commands do not establish the best
+ingress byte budget for other command sizes.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
