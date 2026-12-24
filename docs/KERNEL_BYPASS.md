@@ -77,6 +77,39 @@ References: [Linux AF_XDP](https://docs.kernel.org/networking/af_xdp.html),
 [DPDK AF_XDP PMD](https://doc.dpdk.org/guides/nics/af_xdp.html),
 [DPDK E810 driver](https://doc.dpdk.org/guides/nics/ice.html).
 
+## Separate experiment: Mio for runtime readiness
+
+[`Runtime::run`](../crates/skiff-node/src/runtime.rs) uses
+bounded turns. When it has no immediate continuation, it
+waits on the WAL completion channel for up to 1 ms.
+The writer can wake the runtime early, but a newly readable
+socket cannot. This can add idle-to-receive and ACK latency
+even though Linux UDP already uses `recvmmsg`/`sendmmsg`.
+
+Start with an opt-in unicast UDP trial: register the UDP
+socket and one writer `Waker`, keep the completion channel
+authoritative, preserve WAL-first ordering, and retain the
+current 1 ms fallback. Publish completions or terminal
+errors before notifying, including worker exit. Compare
+identical offers, batching, and timers. Measure idle
+cycles, wake counts, socket-to-processing delay, durable
+ACK latency, and goodput. This tests early wakeup, not yet
+eliminating the periodic fallback.
+
+Before removing that fallback, carry readiness across
+receive budgets and WAL backpressure: Mio can use
+edge-triggered readiness, and a short receive batch does
+not establish `WouldBlock`. Test a saved batch with no
+second datagram, a completion-only wake, worker disconnect,
+and a timer-only wake. Wait on the earliest runnable
+heartbeat, election, metrics, run-end, or pacing deadline.
+Keep sub-millisecond pacing separate: on Linux Mio rounds
+positive wait timeouts up to milliseconds; a `timerfd`
+is one option if the deadline experiment needs finer
+resolution. TCP needs separate listener, stream and
+reconnect readiness; the multicast repair socket, when
+enabled, is also a separate descriptor.
+
 ## Separate experiment: `io_uring` for the WAL
 
 Chicago's Linux 6.8 kernel accepted `io_uring_setup`.
