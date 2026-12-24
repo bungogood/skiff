@@ -1321,6 +1321,41 @@ Grafana: [450 Mb/s, off](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=ski
 [450 Mb/s, LZ4](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103124-paper-lz4-fake-lz4-36m-udp-r1-1800000ps-20s-drain%2Fskiff-node&from=1798103124000&to=1798103147000),
 and [durable UDP with LZ4](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103229-paper-lz4-disk-lz4-48m-udp-r1-1600000ps-30s-drain%2Fskiff-node&from=1798103229000&to=1798103263000).
 
+#### Three-voter LZ4 replication
+
+Three real voters on the same private bridge ran TCP and
+selective UDP multicast with LZ4 append compression and
+uncompressed NVMe WALs. The multicast budget was 650 Mb/s.
+Every run fully applied on all three voters. User MB/s
+counts each 32-byte command once and includes the drain.
+
+| Offered entries/s | Transport | All applied (s) | Admitted / committed / slowest applied at offer end (M) | User MB/s | Leader GB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1.6M × 30 s | TCP | 30.19 | 47.65 / 47.63 / 47.63 | 50.87 | 1.69 |
+| 1.6M × 30 s | Selective UDP | 30.21 | 47.67 / 47.65 / 47.65 | 50.84 | 0.83 |
+| 2.0M × 60 s | TCP | 80.94 | 85.79 / 85.73 / 85.69 | 47.44 | 5.43 |
+| 2.0M × 60 s | Selective UDP | 60.20 | 119.60 / 119.58 / 119.58 | 63.78 | 2.07 |
+| 2.4M × 60 s | TCP | 117.62 | 98.32 / 98.29 / 98.29 | 39.18 | 6.75 |
+| 2.4M × 60 s | Selective UDP | 80.36 | 125.11 / 125.04 / 125.04 | 57.34 | 2.48 |
+
+The 2.0M/s UDP run was the fastest demonstrated 60 s
+all-voter point in this campaign: **63.78 MB/s of user
+data**, 120M entries, zero UDP receive-buffer drops, and
+1.998–2.000M/s for the slowest voter in each 10 s window
+after startup. It was a single run. At the 2.4M/s offer,
+the same mode serviced about 2.01–2.11M/s during the
+offer, but the queue of unadmitted work grew and took
+20.36 s to drain. The leader's mean WAL sync went from
+4.78 to 6.93 ms, and the two followers totaled 323 UDP
+receive-buffer drops. All three finished within 0.16 s
+of each other. TCP had slower WAL sync in these higher
+steps as well, so completion ratios are observations on
+this host, not isolated transport speedups.
+
+Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798103923.jsonl`.
+Grafana: [2.0M/s UDP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798104074-paper-three-voter-120m-udp-r2-2000000ps-60s-drain%2Fskiff-node&from=1798104074000&to=1798104138000),
+[2.0M/s TCP](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798103989-paper-three-voter-120m-tcp-r2-2000000ps-60s-drain%2Fskiff-node&from=1798103989000&to=1798104074000).
+
 #### Estimating the sustainable offer
 
 Use the slowest voter's apply rate as the capacity signal. For a
