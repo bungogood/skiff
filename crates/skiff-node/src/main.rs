@@ -10,10 +10,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{MulticastRepair, NodeConfig, Transport, UdpPaceSchedule};
+use config::{MulticastRepair, NodeConfig, StorageMode, Transport, UdpPaceSchedule};
 use payload::BlockApplication;
-use runtime::{Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits};
-use skiff_storage::{Config, FileStorage};
+use runtime::{
+    LabPersistence, Persistence, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer,
+    WriterLimits,
+};
+use skiff_core::{Node, NodeId};
+use skiff_storage::{Config, FileStorage, MemoryStorage};
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
@@ -36,13 +40,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
-    let storage = FileStorage::open(config.data_dir.join("payload-v1"), Config::default())?;
-    let mut node = storage
-        .recover_node(config.node_id, peers.keys().copied())?
+    match config.storage {
+        StorageMode::Disk => {
+            let data_dir = config.data_dir.as_ref().expect("validated disk data_dir");
+            let storage = FileStorage::open(data_dir.join("payload-v1"), Config::default())?;
+            let node = storage.recover_node(config.node_id, peers.keys().copied())?;
+            let writer = Writer::spawn(
+                storage,
+                WriterLimits {
+                    queue_entries: config.performance.wal_queue_entries,
+                    group_entries: config.performance.wal_group_entries,
+                    queue_bytes: config.performance.wal_queue_bytes.get(),
+                    group_bytes: config.performance.wal_group_bytes.get(),
+                    prepare_ahead: config.performance.wal_prepare_ahead,
+                    batch_submissions: config.performance.wal_batch_submissions,
+                },
+                Duration::from_micros(config.performance.wal_group_delay_us),
+            )?;
+            run_node(config, peers, profile, transport, node, writer)
+        }
+        StorageMode::Memory | StorageMode::None => {
+            let node = Node::new(config.node_id, peers.keys().copied()).expect("validated voters");
+            let lab = match config.storage {
+                StorageMode::Memory => LabPersistence::Memory(MemoryStorage::default()),
+                _ => LabPersistence::None,
+            };
+            run_node(config, peers, profile, transport, node, lab)
+        }
+    }
+}
+
+fn run_node(
+    config: NodeConfig,
+    peers: BTreeMap<NodeId, SocketAddr>,
+    profile: TransportProfile,
+    transport: Box<dyn DatagramTransport>,
+    node: Node,
+    storage: impl Persistence,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut node = node
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    node = match config.performance.multicast_repair {
+    node = match config.multicast_repair() {
         MulticastRepair::Periodic => node,
         MulticastRepair::Selective => node.with_multicast_selective_repair(false),
         MulticastRepair::SelectiveDirected => node.with_multicast_selective_repair(true),
@@ -55,23 +95,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let profile_name = tcp_repair
         .as_ref()
         .map_or(profile.as_str(), |_| "udp-multicast-tcp");
-    let telemetry = Telemetry::from_env(config.node_id, profile_name)?;
+    let storage_mode = config.storage.as_str();
+    let telemetry = Telemetry::from_env(config.node_id, profile_name, storage_mode)?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::with_application(
         node,
         transport,
-        Writer::spawn(
-            storage,
-            WriterLimits {
-                queue_entries: config.performance.wal_queue_entries,
-                group_entries: config.performance.wal_group_entries,
-                queue_bytes: config.performance.wal_queue_bytes.get(),
-                group_bytes: config.performance.wal_group_bytes.get(),
-                prepare_ahead: config.performance.wal_prepare_ahead,
-                batch_submissions: config.performance.wal_batch_submissions,
-            },
-            Duration::from_micros(config.performance.wal_group_delay_us),
-        )?,
+        storage,
         peers,
         RuntimeConfig {
             election_timeout: (election_min, election_max),
@@ -115,7 +145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (applied_commands, applied_command_bytes) = runtime.application().applied_totals();
     println!(
-        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes}",
+        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes} storage={storage_mode}",
         runtime.node().id(),
         runtime.node().role(),
         runtime.node().hard_state().current_term,

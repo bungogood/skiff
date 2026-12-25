@@ -24,6 +24,10 @@ each should finish with `applied_commands=3`. The example saves its logs under
 `examples/three-nodes/data/`. To try multicast, see the
 [configuration guide](docs/RUST_ARCHITECTURE.md).
 
+Use UDP multicast with disk storage for the main path, or TCP with disk
+storage on networks without multicast. Memory and no-storage modes are for
+isolated benchmarks. See [storage modes](docs/RUST_ARCHITECTURE.md#deployment-profiles).
+
 ## Notes
 
 - [Multicast recovery and benchmark results](docs/MULTICAST_RECOVERY.md)

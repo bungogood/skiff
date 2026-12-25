@@ -63,7 +63,11 @@ struct Instruments {
 
 impl Telemetry {
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn from_env(node_id: u32, transport_profile: &'static str) -> Result<Self, String> {
+    pub(crate) fn from_env(
+        node_id: u32,
+        transport_profile: &'static str,
+        storage_mode: &'static str,
+    ) -> Result<Self, String> {
         if !export_configured() {
             return Ok(Self::default());
         }
@@ -81,6 +85,7 @@ impl Telemetry {
                 KeyValue::new("service.instance.id", node_id.to_string()),
                 KeyValue::new("skiff.node.id", i64::from(node_id)),
                 KeyValue::new("skiff.transport.profile", transport_profile),
+                KeyValue::new("skiff.storage.mode", storage_mode),
             ])
             .build();
         let provider = SdkMeterProvider::builder()

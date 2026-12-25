@@ -88,7 +88,7 @@ pub(super) fn pack(batch: &AppendBatch, scratch: &mut AppendScratch) -> Vec<(Fra
         let size = end - start;
         let mut bytes = Vec::with_capacity(header_len + payload.len() + LENGTH_BYTES + CRC_BYTES);
         if size == 1 {
-            encode_header(&mut bytes, DATA_APPEND, *term);
+            encode_header(&mut bytes, DATA_APPEND, *term, batch.domain);
             bytes.put_u64(previous);
             bytes.put_u64(previous_term);
             bytes.put_u64(*leader_commit);

@@ -1468,6 +1468,37 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
   cargo build --locked --release -p skiff-node --target aarch64-unknown-linux-gnu
 ```
 
+## Deployment profiles
+
+Use `mode = "udp-multicast"` in `[transport]` for multicast on a private
+network, or `mode = "tcp"` for point-to-point replication. Both run the
+same Raft and payload code. Plain multicast defaults to selective recovery;
+an explicitly configured second repair group retains its periodic default.
+The loopback example still defaults to UDP unicast. The alternate repair
+policies and hybrid transport remain available for existing comparisons.
+QUIC is not implemented.
+
+Set `storage` at the top level of each node's TOML:
+
+| `storage` | State | Intended use |
+| --- | --- | --- |
+| `"disk"` (default) | `data_dir` is required. Term, vote, and log effects complete after their existing disk publication barriers. | Restartable cluster |
+| `"memory"` | The memory backend retains a simulated persisted prefix; all state disappears when the process exits. Omit `data_dir`. | Storage and correctness controls |
+| `"none"` | The core keeps its log and term/vote state; the runtime completes persistence effects in place without a second log or disk writes. Omit `data_dir`. | Transport and protocol controls |
+
+Use one storage mode per cluster. Votes, appends, and ACKs carry distinct
+wire identities across the modes. A listener drops a different identity
+before handing anything to Raft. Existing disk wire bytes and on-disk
+format are unchanged. This check relies on the existing trusted-peer
+assumption and does not authenticate packets.
+
+Both lab modes start empty and stop if the log would exceed 262,144
+entries. Run them on isolated endpoints and restart them as a fresh cluster;
+restarting a single volatile voter in a running cluster is unsupported.
+In a lab run, commit and apply are volatile quorum progress. The node
+prints the storage mode and reports it as the `skiff.storage.mode` OTLP
+resource attribute; lab completions do not emit WAL write or sync samples.
+
 ## Lean Verification
 
 `./verification/verify.sh` translates selected Rust functions and checks
@@ -1475,6 +1506,13 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
 [`Progress.lean`](../verification/Progress.lean), and
 [`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
 storage proof in [`WalPublication.lean`](../verification/WalPublication.lean).
+[`StorageContract.lean`](../verification/StorageContract.lean) models the
+wire-domain check and the evidence contributed by the storage adapter.
+Given distinct accepted disk ACKs for the same prefix and the disk
+publication contract, the model proves that a copy survives fewer disk
+losses than there are certified copies. This is a statement about the
+evidence at publication, not a proof that a reachable Rust leader constructs
+such a certificate or that a later leader preserves it.
 It requires Charon
 (`bea3fcc27f625ee05ffe2a1acd1d761e8d2f32b9`) and Aeneas
 (`6aaefc2be07fd1dc53a4074c383c29b33ff369fb`) on `PATH`, or specified via the

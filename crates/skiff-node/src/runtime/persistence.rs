@@ -6,8 +6,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use skiff_core::{Entry, Event, HardState, LogIndex, LogRevision};
-use skiff_storage::{PreparedLog, Storage, wal_record_bytes};
-use skiff_transport::protocol::MAX_COMMAND_BYTES;
+use skiff_storage::{MemoryStorage, PreparedLog, Storage, wal_record_bytes};
+use skiff_transport::protocol::{MAX_COMMAND_BYTES, WireDomain};
 
 use super::RuntimeError;
 use crate::telemetry::Telemetry;
@@ -17,6 +17,9 @@ use crate::telemetry::Telemetry;
 pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 4096;
 pub(crate) const MAX_QUEUE_ENTRIES: usize = 524_288;
 const SUBMISSION_BATCH: usize = 64;
+// A volatile node has no archived log reader or snapshot path. Stop the lab
+// run before it can retain an unbounded log or discard entries needed for repair.
+const LAB_LOG_ENTRIES: LogIndex = 262_144;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriterLimits {
@@ -217,16 +220,22 @@ pub(crate) struct Completion {
     checkpoint_sync_ns: Option<u64>,
     finished: Instant,
     collection: Option<(CollectionTiming, Duration)>,
+    disk_io: bool,
 }
 
 impl Completion {
     pub(super) fn trace_durable(&self, sample: &mut super::pipeline_trace::FrontierSample) {
-        if let Event::LogDurable { through, .. } = &self.event {
+        if self.disk_io
+            && let Event::LogDurable { through, .. } = &self.event
+        {
             sample.record(*through, self.finished.elapsed());
         }
     }
 
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
+        if !self.disk_io {
+            return self.event;
+        }
         if let Some((collection, handoff)) = self.collection {
             telemetry.wal_group_timing(
                 collection.reason,
@@ -255,6 +264,10 @@ impl Completion {
 
 pub(crate) trait Persistence {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError>;
+
+    fn wire_domain(&self) -> WireDomain {
+        WireDomain::Disk
+    }
 
     fn flush(&mut self) -> Result<(), RuntimeError> {
         Ok(())
@@ -285,6 +298,61 @@ pub(crate) trait Persistence {
 impl<S: Storage> Persistence for S {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
         persist_one(self, write).map(Some)
+    }
+}
+
+pub(crate) enum LabPersistence {
+    Memory(MemoryStorage),
+    None,
+}
+
+impl Persistence for LabPersistence {
+    fn wire_domain(&self) -> WireDomain {
+        match self {
+            Self::Memory(_) => WireDomain::Memory,
+            Self::None => WireDomain::NoStorage,
+        }
+    }
+
+    fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
+        if let Write::Append(_, entry) | Write::ReplaceSuffix(_, entry) = &write
+            && entry.index > LAB_LOG_ENTRIES
+        {
+            return Err(RuntimeError::new(
+                "volatile lab log reached its entry limit",
+            ));
+        }
+        let completion = match self {
+            Self::Memory(storage) => {
+                let mut completion = persist_one(storage, write)?;
+                completion.disk_io = false;
+                completion
+            }
+            Self::None => {
+                // The core still owns the live log. Only implement the
+                // completion interface here; never keep a second copy.
+                let event = match write {
+                    Write::HardState(state) => Event::HardStatePersisted(state),
+                    Write::Append(revision, entry) => Event::LogDurable {
+                        revision,
+                        through: entry.index,
+                    },
+                    Write::ReplaceSuffix(revision, _) => Event::LogSuffixReplaced(revision),
+                };
+                Completion {
+                    event,
+                    elapsed: Duration::ZERO,
+                    durable: None,
+                    writes: 0,
+                    bytes: 0,
+                    checkpoint_sync_ns: None,
+                    finished: Instant::now(),
+                    collection: None,
+                    disk_io: false,
+                }
+            }
+        };
+        Ok(Some(completion))
     }
 }
 
@@ -607,6 +675,7 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
         checkpoint_sync_ns: None,
         finished: Instant::now(),
         collection: None,
+        disk_io: true,
     })
 }
 
@@ -642,6 +711,7 @@ fn persist_group<S: Storage>(
         checkpoint_sync_ns: storage.last_checkpoint_sync_ns(),
         finished: Instant::now(),
         collection: None,
+        disk_io: true,
     })
 }
 

@@ -3,8 +3,8 @@ use crc32c::crc32c;
 use skiff_core::{Entry, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
-    APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode,
-    decode_packet, decode_packet_into, encode,
+    APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, WireDomain,
+    decode, decode_packet, decode_packet_into, decode_plain_packet_in, encode, encode_in,
 };
 
 const CHECKSUM_BYTES: usize = 4;
@@ -45,6 +45,53 @@ fn request_vote_round_trips_all_log_metadata() {
 fn vote_responses_round_trip() {
     for granted in [false, true] {
         round_trip(&Message::VoteResponse { term: 12, granted });
+    }
+}
+
+#[test]
+fn storage_domains_isolate_control_and_data_frames() {
+    let vote = Message::VoteResponse {
+        term: 1,
+        granted: true,
+    };
+    let ack = Message::AppendResponse {
+        term: 1,
+        accepted: true,
+        match_index: 2,
+        retry_index: 3,
+    };
+    let append = |previous| Message::AppendEntries {
+        term: 1,
+        prev_log_index: previous,
+        prev_log_term: u64::from(previous > 0),
+        leader_commit: 0,
+        entry: Some(entry(previous + 1, 1, b"data")),
+    };
+    let domains = [WireDomain::Disk, WireDomain::Memory, WireDomain::NoStorage];
+    for sender in domains {
+        let mut batch =
+            AppendBatch::with_frame_limit_in(append(0), MAX_DATAGRAM_BYTES, sender).unwrap();
+        assert!(batch.try_push(&append(1)));
+        let (packet, count) = batch.finish().next().unwrap();
+        assert_eq!(count, 2);
+        for receiver in domains {
+            for (packet, expected, tail) in [
+                (encode_in(&vote, sender).unwrap(), vote.clone(), None),
+                (encode_in(&ack, sender).unwrap(), ack.clone(), None),
+                (encode_in(&append(0), sender).unwrap(), append(0), None),
+                (packet.clone(), append(0), Some(append(1))),
+            ] {
+                let mut rest = std::collections::VecDeque::from([vote.clone()]);
+                let decoded = decode_plain_packet_in(packet, &mut rest, receiver);
+                if sender == receiver {
+                    assert_eq!(decoded.unwrap(), expected);
+                    assert_eq!(rest.pop_front(), tail);
+                } else {
+                    assert_eq!(decoded, Err(Error::InvalidIdentity));
+                }
+                assert!(rest.is_empty());
+            }
+        }
     }
 }
 

@@ -22,7 +22,9 @@ const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) struct NodeConfig {
     pub(crate) node_id: NodeId,
     pub(crate) bind: SocketAddr,
-    pub(crate) data_dir: PathBuf,
+    pub(crate) data_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) storage: StorageMode,
     pub(crate) peers: Vec<Peer>,
     #[serde(default)]
     pub(crate) transport: Transport,
@@ -33,6 +35,25 @@ pub(crate) struct NodeConfig {
     run_duration_ms: Option<u64>,
     #[serde(default)]
     pub(crate) proposals: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum StorageMode {
+    #[default]
+    Disk,
+    Memory,
+    None,
+}
+
+impl StorageMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disk => "disk",
+            Self::Memory => "memory",
+            Self::None => "none",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -112,7 +133,7 @@ impl Default for Timing {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
-    pub(crate) multicast_repair: MulticastRepair,
+    multicast_repair: Option<MulticastRepair>,
     pub(crate) append_frame_bytes: usize,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
@@ -149,7 +170,7 @@ impl Default for Performance {
     fn default() -> Self {
         Self {
             replicate_before_sync: false,
-            multicast_repair: MulticastRepair::Periodic,
+            multicast_repair: None,
             append_frame_bytes: MAX_DATAGRAM_BYTES,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
@@ -177,8 +198,10 @@ impl NodeConfig {
         config
             .validate()
             .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
-        if let Some(parent) = path.parent() {
-            config.data_dir = parent.join(config.data_dir);
+        if let Some(parent) = path.parent()
+            && let Some(data_dir) = &mut config.data_dir
+        {
+            *data_dir = parent.join(&*data_dir);
         }
         Ok(config)
     }
@@ -243,7 +266,7 @@ impl NodeConfig {
         {
             return Err("performance.udp_pace_mbps is only valid for UDP".into());
         }
-        if self.performance.multicast_repair != MulticastRepair::Periodic {
+        if self.multicast_repair() != MulticastRepair::Periodic {
             let Transport::UdpMulticast { .. } = self.transport else {
                 return Err("selective performance.multicast_repair requires UDP multicast".into());
             };
@@ -251,9 +274,7 @@ impl NodeConfig {
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
         }
-        if self.data_dir.as_os_str().is_empty() {
-            return Err("data_dir must not be empty".into());
-        }
+        self.validate_storage()?;
         if self.peers.is_empty() {
             return Err("at least one peer is required".into());
         }
@@ -307,6 +328,17 @@ impl NodeConfig {
             ));
         }
         Ok(())
+    }
+
+    fn validate_storage(&self) -> Result<(), String> {
+        match (self.storage, self.data_dir.as_deref()) {
+            (StorageMode::Disk, Some(path)) if !path.as_os_str().is_empty() => Ok(()),
+            (StorageMode::Disk, _) => Err("disk storage requires a nonempty data_dir".into()),
+            (StorageMode::Memory | StorageMode::None, None) => Ok(()),
+            (StorageMode::Memory | StorageMode::None, Some(_)) => {
+                Err("data_dir is only valid with disk storage".into())
+            }
+        }
     }
 
     fn validate_network(&self) -> Result<(), String> {
@@ -407,6 +439,15 @@ impl NodeConfig {
     pub(crate) fn run_duration(&self) -> Option<Duration> {
         self.run_duration_ms.map(Duration::from_millis)
     }
+
+    pub(crate) fn multicast_repair(&self) -> MulticastRepair {
+        self.performance
+            .multicast_repair
+            .unwrap_or(match self.transport {
+                Transport::UdpMulticast { repair: None, .. } => MulticastRepair::SelectiveRecovery,
+                _ => MulticastRepair::Periodic,
+            })
+    }
 }
 
 fn is_unicast(ip: IpAddr) -> bool {
@@ -415,7 +456,7 @@ fn is_unicast(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeConfig, Transport};
+    use super::{MulticastRepair, NodeConfig, StorageMode, Transport};
     use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
     const UNICAST: &str = r#"
@@ -447,12 +488,40 @@ mod tests {
     fn defaults_to_unicast_and_default_timing() {
         let config: NodeConfig = toml::from_str(UNICAST).unwrap();
         config.validate().unwrap();
+        let StorageMode::Disk = config.storage else {
+            panic!("expected the default disk storage profile");
+        };
         let Transport::UdpUnicast {} = config.transport else {
             panic!("expected the default unicast profile");
         };
         let (min, max) = config.election_timeout_range();
         assert_eq!((min.as_millis(), max.as_millis()), (300, 600));
         assert_eq!(config.heartbeat_interval().as_millis(), 100);
+    }
+
+    #[test]
+    fn volatile_modes_require_no_disk_directory() {
+        let no_directory = UNICAST.replace("data_dir = \"data\"", "");
+        let disk: NodeConfig = toml::from_str(&no_directory).unwrap();
+        assert!(
+            disk.validate()
+                .unwrap_err()
+                .contains("requires a nonempty data_dir")
+        );
+        for mode in ["memory", "none"] {
+            let config: NodeConfig =
+                toml::from_str(&format!("{no_directory}\nstorage = \"{mode}\"")).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.storage.as_str(), mode);
+            let with_directory: NodeConfig =
+                toml::from_str(&format!("{UNICAST}\nstorage = \"{mode}\"")).unwrap();
+            assert!(
+                with_directory
+                    .validate()
+                    .unwrap_err()
+                    .contains("only valid with disk")
+            );
+        }
     }
 
     #[test]
@@ -475,6 +544,10 @@ mod tests {
     fn loads_multicast_and_partial_timing() {
         let config: NodeConfig = toml::from_str(MULTICAST).unwrap();
         config.validate().unwrap();
+        assert_eq!(
+            config.multicast_repair(),
+            MulticastRepair::SelectiveRecovery
+        );
         let Transport::UdpMulticast {
             group, interface, ..
         } = config.transport

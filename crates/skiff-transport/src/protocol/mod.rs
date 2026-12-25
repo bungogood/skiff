@@ -25,6 +25,26 @@ pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
 pub const MIN_APPEND_FRAME_BYTES: usize = BATCH_OVERHEAD + INDEX_BYTES + LENGTH_BYTES;
 
 const MAGIC: &[u8; 4] = b"SKIF";
+
+/// Separates disk voters from volatile lab voters on every packet, including
+/// votes and acknowledgements. This is a protocol discriminator, not authentication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireDomain {
+    Disk,
+    Memory,
+    NoStorage,
+}
+
+impl WireDomain {
+    const fn magic(self) -> &'static [u8; 4] {
+        match self {
+            Self::Disk => MAGIC,
+            Self::Memory => b"SKIM",
+            Self::NoStorage => b"SKIN",
+        }
+    }
+}
+
 const VERSION: u8 = 8;
 const TAG_BYTES: usize = 6;
 const INDEX_BYTES: usize = size_of::<u64>();
@@ -86,6 +106,15 @@ fn fixed_body_bytes(kind: u8) -> Result<usize, Error> {
 /// Returns an error for an oversized command, non-contiguous append, or
 /// malformed repair range.
 pub fn encode(message: &Message) -> Result<Frame, Error> {
+    encode_in(message, WireDomain::Disk)
+}
+
+/// Encodes a message for a single storage domain.
+///
+/// # Errors
+///
+/// Returns the same errors as [`encode`].
+pub fn encode_in(message: &Message, domain: WireDomain) -> Result<Frame, Error> {
     let (kind, term, command_len) = match message {
         Message::RequestVote { term, .. } => (REQUEST_VOTE, *term, 0),
         Message::VoteResponse { term, granted } => {
@@ -131,13 +160,13 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
         }
     };
     let mut bytes = Vec::with_capacity(COMMON_BYTES + fixed_body_bytes(kind)? + command_len);
-    encode_header(&mut bytes, kind, term);
+    encode_header(&mut bytes, kind, term, domain);
     encode_body(message, &mut bytes);
     Ok(finish_frame(bytes))
 }
 
-fn encode_header(bytes: &mut Vec<u8>, kind: u8, term: u64) {
-    bytes.extend_from_slice(MAGIC);
+fn encode_header(bytes: &mut Vec<u8>, kind: u8, term: u64, domain: WireDomain) {
+    bytes.extend_from_slice(domain.magic());
     bytes.extend_from_slice(&[VERSION, kind]);
     bytes.put_u64(term);
 }
@@ -195,6 +224,7 @@ fn encode_body(message: &Message, bytes: &mut Vec<u8>) {
 /// Packs a contiguous run of appends without waiting for additional entries.
 pub struct AppendBatch {
     first: Message,
+    domain: WireDomain,
     last_index: u64,
     count: u16,
     variable_lengths: bool,
@@ -242,6 +272,19 @@ impl AppendBatch {
     /// Returns an error if the limit is outside the supported range or the
     /// message is not a valid single data append that fits the limit.
     pub fn with_frame_limit(first: Message, frame_limit: usize) -> Result<Self, Error> {
+        Self::with_frame_limit_in(first, frame_limit, WireDomain::Disk)
+    }
+
+    /// Starts a batch for a single storage domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::with_frame_limit`].
+    pub fn with_frame_limit_in(
+        first: Message,
+        frame_limit: usize,
+        domain: WireDomain,
+    ) -> Result<Self, Error> {
         if !(MIN_APPEND_FRAME_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_limit) {
             return Err(Error::InvalidLength);
         }
@@ -267,6 +310,7 @@ impl AppendBatch {
             frame_limit,
             bytes: Vec::new(),
             first,
+            domain,
         })
     }
 
@@ -347,7 +391,7 @@ impl AppendBatch {
         };
         if self.count == 1 {
             self.bytes = Vec::with_capacity(limit);
-            encode_header(&mut self.bytes, kind, *term);
+            encode_header(&mut self.bytes, kind, *term, self.domain);
             self.bytes.put_u64(*prev_log_index);
             self.bytes.put_u64(*prev_log_term);
             self.bytes.put_u64(*leader_commit);
@@ -393,7 +437,10 @@ impl AppendBatch {
     ) -> impl Iterator<Item = (Frame, usize)> + use<> {
         let (first, rest) = if self.count == 1 {
             (
-                Some((encode(&self.first).expect("validated single append"), 1)),
+                Some((
+                    encode_in(&self.first, self.domain).expect("validated single append"),
+                    1,
+                )),
                 Vec::new(),
             )
         } else if self.compress {
@@ -467,7 +514,7 @@ pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
 ///
 /// Returns an error for malformed frames, leaving `rest` empty.
 pub fn decode_packet_into(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
-    decode_packet_with(frame, rest, true)
+    decode_packet_with(frame, rest, true, WireDomain::Disk)
 }
 
 /// Decodes a packet carrying opaque append bytes without wire decompression.
@@ -479,16 +526,31 @@ pub fn decode_plain_packet_into(
     frame: Frame,
     rest: &mut VecDeque<Message>,
 ) -> Result<Message, Error> {
-    decode_packet_with(frame, rest, false)
+    decode_plain_packet_in(frame, rest, WireDomain::Disk)
+}
+
+/// Decodes an opaque packet only if it belongs to the expected storage domain.
+///
+/// # Errors
+///
+/// Returns the same errors as [`decode_plain_packet_into`], including an
+/// identity error for another storage domain.
+pub fn decode_plain_packet_in(
+    frame: Frame,
+    rest: &mut VecDeque<Message>,
+    domain: WireDomain,
+) -> Result<Message, Error> {
+    decode_packet_with(frame, rest, false, domain)
 }
 
 fn decode_packet_with(
     frame: Frame,
     rest: &mut VecDeque<Message>,
     allow_compression: bool,
+    domain: WireDomain,
 ) -> Result<Message, Error> {
     rest.clear();
-    let result = decode_packet_inner(frame, rest, allow_compression);
+    let result = decode_packet_inner(frame, rest, allow_compression, domain);
     if result.is_err() {
         rest.clear();
     }
@@ -499,12 +561,13 @@ fn decode_packet_inner(
     frame: Frame,
     rest: &mut VecDeque<Message>,
     allow_compression: bool,
+    domain: WireDomain,
 ) -> Result<Message, Error> {
     let bytes = frame.as_ref();
     if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
     }
-    if &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()] != VERSION {
+    if &bytes[..MAGIC.len()] != domain.magic() || bytes[MAGIC.len()] != VERSION {
         return Err(Error::InvalidIdentity);
     }
     let payload_end = bytes.len() - CRC_BYTES;
