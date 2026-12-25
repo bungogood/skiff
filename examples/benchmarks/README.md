@@ -3,8 +3,8 @@
 ## Start with saturation
 
 The feeder keeps a bounded, prepacked corpus ready and offers the next
-block as the leader admits work. There is no rate knob or unbounded
-pending queue. Skiff still uses its normal Raft and WAL byte credits.
+block as the leader admits work. By default there is no rate limit.
+Skiff still uses its normal Raft and WAL byte credits.
 This measures the ceiling of the chosen deployment and its settings.
 
 ```sh
@@ -33,6 +33,26 @@ output and verify its clean final totals against the leader's
 
 ## Fixed byte offers
 
+For a matched loopback TCP run, use the same runner with an explicit rate:
+
+```sh
+python3 examples/benchmarks/saturate.py target/release/skiff-node \
+    /path/on/test-disk/skiff-fixed-256 --seconds 30 --command-bytes 256 \
+    --offer-bytes-per-second 12000000
+```
+
+The rate must be a multiple of the command width. Each fresh cluster
+must apply exactly `rate × seconds` raw user bytes on every voter. If
+Raft backpressure delays admission, the feeder catches up at the first
+opportunity, and `observed_offer_close_lag_seconds` reports how far the
+feeder ran past the scheduled end. `observed_drain_seconds` includes
+that lag and ends at the slowest voter's full-apply sample. An overloaded
+trial may need a longer `run_duration_ms`; when running custom configs,
+leave time for election, the scheduled offer, and drain. Add the same
+`--offer-bytes-per-second` option to the intended leader for DTLS or TLS
+trials. See the [Chicago runbook](../../docs/benchmarks/chicago.md) for the
+on-box comparison and counters.
+
 `find_capacity.py` drives a fixed-rate benchmark runner from a single
 command. Offers and results use raw user bytes per second. The controller
 converts each offer to whole commands per second for the fixed-width runner.
@@ -51,8 +71,8 @@ voter's command count), and `final_third_fraction`. Use this contract
 for payload blocks, where one Raft index can represent multiple user
 commands.
 
-For example, supply the existing fixed-offer runner with its binary
-and transport options, keeping the same storage and pacing for every
+Supply a runner that implements this contract. Its summary format differs
+from the loopback runner above. Keep the same storage and pacing for every
 trial:
 
 ```sh

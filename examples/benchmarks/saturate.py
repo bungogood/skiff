@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run three disk voters over loopback TCP with a sustained input backlog."""
+"""Run three disk voters over loopback TCP with saturation or a fixed byte offer."""
 
 import argparse
 from contextlib import ExitStack
@@ -25,6 +25,7 @@ def summarize(directory, command_bytes):
     [start] = records[1]["bench_offer_start"]
     [end] = records[1]["bench_offer_end"]
     started, stopped = int(start["unix_ns"]), int(end["unix_ns"])
+    closed = int(end["closed_unix_ns"])
     target = int(end["target_user_bytes"])
     if target <= 0 or target % command_bytes or stopped <= started:
         raise ValueError("invalid offer window or byte target")
@@ -59,6 +60,7 @@ def summarize(directory, command_bytes):
         "command_bytes": command_bytes,
         "target_user_bytes": target,
         "offer_seconds": (stopped - started) / 1e9,
+        "observed_offer_close_lag_seconds": max(0, closed - stopped) / 1e9,
         "slowest_steady_user_bytes_per_s": min(v["steady_user_bytes_per_s"] for v in voters.values()),
         "all_voter_user_bytes_per_s_including_drain": target * 1e9 / (finish - started),
         "observed_drain_seconds": max(0, finish - stopped) / 1e9,
@@ -66,7 +68,7 @@ def summarize(directory, command_bytes):
     }
 
 
-def run(binary, directory, seconds, command_bytes, base_port, performance):
+def run(binary, directory, seconds, command_bytes, base_port, performance, offer_bytes_per_second=None):
     duration_ms = (seconds + 8) * 1000
     with ExitStack() as files:
         processes = []
@@ -91,6 +93,8 @@ def run(binary, directory, seconds, command_bytes, base_port, performance):
                 args = [binary, "--config", config, "--benchmark-progress"]
                 if voter == 1:
                     args += ["--saturate-seconds", str(seconds), "--command-bytes", str(command_bytes)]
+                    if offer_bytes_per_second is not None:
+                        args += ["--offer-bytes-per-second", str(offer_bytes_per_second)]
                 processes.append((voter, subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)))
             deadline = time.monotonic() + duration_ms / 1000 + 10
             for voter, process in processes:
@@ -109,17 +113,26 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for WALs, logs and summary")
     parser.add_argument("--command-bytes", type=int, required=True)
     parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--offer-bytes-per-second", type=int, help="fixed raw user-byte rate")
     parser.add_argument("--base-port", type=int, default=19400)
     parser.add_argument("--performance", type=Path, help="TOML fragment containing [performance]")
     args = parser.parse_args()
     if args.command_bytes <= 0 or args.seconds < 3 or not 0 < args.base_port <= 65532:
         parser.error("use a positive command width, at least three seconds and a valid base port")
+    rate = args.offer_bytes_per_second
+    if rate is not None and (rate <= 0 or rate % args.command_bytes):
+        parser.error("offer rate must be a positive multiple of command bytes")
     try:
         performance = args.performance.read_text() if args.performance else ""
         args.output.mkdir()
         run(args.binary.resolve(strict=True), args.output, args.seconds, args.command_bytes,
-            args.base_port, performance)
-        summary = json.dumps(summarize(args.output, args.command_bytes), indent=2)
+            args.base_port, performance, rate)
+        result = summarize(args.output, args.command_bytes)
+        if rate is not None:
+            if result["target_user_bytes"] != rate * args.seconds:
+                raise ValueError("fixed offer did not supply the requested bytes")
+            result["offered_user_bytes_per_s"] = rate
+        summary = json.dumps(result, indent=2)
         (args.output / "summary.json").write_text(summary + "\n")
         print(summary)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:

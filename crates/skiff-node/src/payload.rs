@@ -79,12 +79,10 @@ pub(crate) fn pack(
     if commands.peek().is_none() {
         return Ok(Vec::new());
     }
-    let mut blocks = Vec::new();
-    BlockPacker::new(max_payload).pack_into(commands, &mut blocks)?;
-    Ok(blocks)
+    BlockPacker::new(max_payload).pack(commands)
 }
 
-pub(crate) struct BlockPacker {
+struct BlockPacker {
     room: usize,
     max_command: usize,
     plain: BytesMut,
@@ -95,7 +93,7 @@ pub(crate) struct BlockPacker {
 }
 
 impl BlockPacker {
-    pub(crate) fn new(max_payload: usize) -> Self {
+    fn new(max_payload: usize) -> Self {
         let room = max_payload.saturating_sub(HEADER_BYTES);
         Self {
             room,
@@ -108,12 +106,11 @@ impl BlockPacker {
         }
     }
 
-    pub(crate) fn pack_into(
-        &mut self,
-        commands: impl IntoIterator<Item = Bytes>,
-        blocks: &mut impl Extend<Bytes>,
-    ) -> io::Result<()> {
-        let mut commands = commands.into_iter().peekable();
+    fn pack(
+        mut self,
+        mut commands: std::iter::Peekable<impl Iterator<Item = Bytes>>,
+    ) -> io::Result<Vec<Bytes>> {
+        let mut blocks = Vec::new();
         while commands.peek().is_some() {
             self.plain.clear();
             self.offsets.clear();
@@ -135,12 +132,12 @@ impl BlockPacker {
                     .extend_from_slice(&commands.next().expect("peeked command"));
                 self.offsets.push(self.plain.len());
             }
-            self.finish_blocks(blocks);
+            self.finish_blocks(&mut blocks);
         }
-        Ok(())
+        Ok(blocks)
     }
 
-    fn finish_blocks(&mut self, blocks: &mut impl Extend<Bytes>) {
+    fn finish_blocks(&mut self, blocks: &mut Vec<Bytes>) {
         let Self {
             room,
             plain,
@@ -184,7 +181,7 @@ impl BlockPacker {
             block.put_u16(u16::try_from(end - start).expect("bounded command count"));
             block.put_u16(u16::try_from(offsets[end] - offsets[start]).expect("bounded block"));
             block.extend_from_slice(body);
-            blocks.extend(std::iter::once(block.freeze()));
+            blocks.push(block.freeze());
             start = end;
         }
     }

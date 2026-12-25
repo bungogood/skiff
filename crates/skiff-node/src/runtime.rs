@@ -12,6 +12,7 @@ use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
 
+use crate::saturation::Backlog;
 use crate::telemetry::Telemetry;
 
 mod persistence;
@@ -253,6 +254,27 @@ enum AppendRoute {
 
 type AppendReply = (NodeId, Message);
 
+enum ProposalInput {
+    Configured(std::vec::IntoIter<Bytes>),
+    Benchmark(Backlog),
+}
+
+impl ProposalInput {
+    fn next_ready(&mut self, now: Instant) -> Option<Bytes> {
+        match self {
+            Self::Configured(commands) => commands.next(),
+            Self::Benchmark(backlog) => backlog.next_ready(now),
+        }
+    }
+
+    fn pending(&self) -> Option<usize> {
+        match self {
+            Self::Configured(commands) => Some(commands.len()),
+            Self::Benchmark(backlog) => backlog.finished().then_some(0),
+        }
+    }
+}
+
 pub(crate) struct Runtime<
     T: DatagramTransport,
     S: Persistence,
@@ -413,16 +435,31 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.append_frame_bytes - APPEND_OVERHEAD_BYTES
             )));
         }
-        self.run_input(duration, proposals.into_iter(), false)
+        self.run_input(
+            duration,
+            ProposalInput::Configured(proposals.into_iter()),
+            false,
+        )
     }
 
-    pub(crate) fn run_input(
+    pub(crate) fn run_benchmark(
         &mut self,
         duration: Option<Duration>,
-        proposals: impl Iterator<Item = Bytes>,
+        backlog: Option<Backlog>,
+    ) -> Result<(), RuntimeError> {
+        let input = backlog.map_or_else(
+            || ProposalInput::Configured(Vec::new().into_iter()),
+            ProposalInput::Benchmark,
+        );
+        self.run_input(duration, input, true)
+    }
+
+    fn run_input(
+        &mut self,
+        duration: Option<Duration>,
+        mut proposals: ProposalInput,
         report_progress: bool,
     ) -> Result<(), RuntimeError> {
-        let mut proposals = proposals.fuse();
         let mut retry = None;
         let started = Instant::now();
         let end = duration
@@ -447,7 +484,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             if end.is_some_and(|deadline| Instant::now() >= deadline) {
                 let writes = self.storage.pending();
-                let pending = proposals.size_hint().0 + usize::from(retry.is_some());
+                let pending = proposals.pending().unwrap_or(1) + usize::from(retry.is_some());
                 if writes != 0 {
                     return Err(RuntimeError::new(format!(
                         "timed shutdown with {writes} pending storage write(s), {} pending proposal(s) and {} outbound datagram(s)",
@@ -455,8 +492,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         self.outbound.len()
                     )));
                 }
-                if retry.is_none() && proposals.size_hint().1 == Some(0) && self.outbound.is_empty()
-                {
+                if pending == 0 && self.outbound.is_empty() {
                     return Ok(());
                 }
                 return Err(RuntimeError::new(format!(
@@ -478,7 +514,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 let mut admitted = 0;
                 let mut bytes = 0;
                 while bytes < PROPOSAL_TURN_BYTES && admitted < PROPOSAL_WORK {
-                    let Some(proposal) = retry.take().or_else(|| proposals.next()) else {
+                    let Some(proposal) = retry.take().or_else(|| proposals.next_ready(now)) else {
                         break;
                     };
                     let len = proposal.len();
@@ -502,7 +538,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.observe_metrics();
                 next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
             }
-            if (receive_needs_poll || (proposal_turn_full && proposals.size_hint().1 != Some(0)))
+            if (receive_needs_poll || (proposal_turn_full && proposals.pending() != Some(0)))
                 && self.storage.ready()
             {
                 continue;
@@ -923,12 +959,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             recipients.clear();
             return Ok(());
         }
-        self.finish_append_packet(pending.take())?;
-        *pending = Some((
+        self.start_append_run(
             AppendRoute::Peers(std::mem::take(recipients)),
-            start_append_packet(message, self.append_frame_bytes)?,
-        ));
-        Ok(())
+            message,
+            pending,
+        )
     }
 
     fn finish_append_packet(
@@ -1021,6 +1056,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         {
             return Ok(());
         }
+        self.start_append_run(route, message, pending)
+    }
+
+    fn start_append_run(
+        &mut self,
+        route: AppendRoute,
+        message: Message,
+        pending: &mut Option<(AppendRoute, AppendBatch)>,
+    ) -> Result<(), RuntimeError> {
         self.finish_append_packet(pending.take())?;
         *pending = Some((
             route,

@@ -1,4 +1,5 @@
 use std::io;
+use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -11,10 +12,14 @@ const CORPUS_BYTES: usize = 256 * 1024;
 /// generation or compression is required inside the measured interval.
 pub(crate) struct Backlog {
     blocks: Vec<(Bytes, u64)>,
+    tail: Vec<(Bytes, u64)>,
+    remaining_cycles: Option<u64>,
+    rate: Option<NonZeroU64>,
     next: usize,
     duration: Duration,
     started: Option<(Instant, jiff::Timestamp)>,
     bytes: u64,
+    closed: bool,
 }
 
 impl Backlog {
@@ -22,6 +27,7 @@ impl Backlog {
         duration: Duration,
         command_bytes: usize,
         max_payload: usize,
+        rate: Option<NonZeroU64>,
     ) -> io::Result<Self> {
         if command_bytes == 0 || command_bytes > max_command_bytes(max_payload) {
             return Err(io::Error::new(
@@ -30,8 +36,8 @@ impl Backlog {
             ));
         }
         let mut word = 1u64;
-        let blocks = pack(
-            (0..CORPUS_BYTES.div_ceil(command_bytes)).map(|_| {
+        let commands: Vec<_> = (0..CORPUS_BYTES.div_ceil(command_bytes))
+            .map(|_| {
                 let mut command = vec![0; command_bytes];
                 for chunk in command.chunks_mut(8) {
                     word ^= word << 13;
@@ -40,37 +46,62 @@ impl Backlog {
                     chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
                 }
                 Bytes::from(command)
-            }),
-            max_payload,
-        )?;
-        let blocks = blocks
-            .into_iter()
-            .map(|block| {
-                let bytes = block_user_bytes(&block);
-                (block, bytes)
             })
             .collect();
+        let (remaining_cycles, tail) = if let Some(rate) = rate {
+            let width = command_bytes as u64;
+            let target = rate
+                .get()
+                .checked_mul(duration.as_secs())
+                .filter(|bytes| *bytes != 0 && rate.get().is_multiple_of(width))
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "offer must fit in bytes and send whole commands per second",
+                    )
+                })?;
+            let total_commands = target / width;
+            let cycle = commands.len() as u64;
+            let remainder =
+                usize::try_from(total_commands % cycle).expect("remainder fits the corpus");
+            (
+                Some(total_commands / cycle),
+                packed(&commands[..remainder], max_payload)?,
+            )
+        } else {
+            (None, Vec::new())
+        };
         Ok(Self {
-            blocks,
+            blocks: packed(&commands, max_payload)?,
+            tail,
+            remaining_cycles,
+            rate,
             next: 0,
             duration,
             started: None,
             bytes: 0,
+            closed: false,
         })
     }
-}
 
-impl Iterator for Backlog {
-    type Item = Bytes;
-
-    fn next(&mut self) -> Option<Bytes> {
+    pub(crate) fn next_ready(&mut self, now: Instant) -> Option<Bytes> {
+        if self.closed {
+            return None;
+        }
         let (started, wall_start) = *self.started.get_or_insert_with(|| {
             let wall_start = jiff::Timestamp::now();
-            let started = Instant::now();
             println!("bench_offer_start unix_ns={}", wall_start.as_nanosecond());
-            (started, wall_start)
+            (now, wall_start)
         });
-        if started.elapsed() >= self.duration {
+        let elapsed = now.duration_since(started);
+        let blocks = if self.remaining_cycles == Some(0) {
+            &self.tail
+        } else {
+            &self.blocks
+        };
+        if self.rate.is_none() && elapsed >= self.duration
+            || self.remaining_cycles == Some(0) && self.next == self.tail.len()
+        {
             println!(
                 "bench_offer_end unix_ns={} closed_unix_ns={} target_user_bytes={}",
                 wall_start.as_nanosecond()
@@ -78,11 +109,63 @@ impl Iterator for Backlog {
                 jiff::Timestamp::now().as_nanosecond(),
                 self.bytes
             );
+            self.closed = true;
             return None;
         }
-        let (block, bytes) = &self.blocks[self.next];
+        let (block, bytes) = &blocks[self.next];
+        if let Some(rate) = self.rate
+            && u128::from(self.bytes + bytes) * 1_000_000_000
+                > elapsed.as_nanos().saturating_mul(u128::from(rate.get()))
+        {
+            return None;
+        }
         self.bytes += bytes;
-        self.next = (self.next + 1) % self.blocks.len();
+        self.next += 1;
+        if self.remaining_cycles != Some(0) && self.next == blocks.len() {
+            self.next = 0;
+            if let Some(cycles) = &mut self.remaining_cycles {
+                *cycles -= 1;
+            }
+        }
         Some(block.clone())
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.closed
+    }
+}
+
+fn packed(commands: &[Bytes], max_payload: usize) -> io::Result<Vec<(Bytes, u64)>> {
+    Ok(pack(commands.iter().cloned(), max_payload)?
+        .into_iter()
+        .map(|block| {
+            let bytes = block_user_bytes(&block);
+            (block, bytes)
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fixed_offer_starts_empty_and_finishes_with_exact_user_bytes() {
+        let rate = NonZeroU64::new(1_235 * 256).unwrap();
+        let second = Duration::from_secs(1);
+        let mut backlog = Backlog::new(second, 256, 1_340, Some(rate)).unwrap();
+        let start = Instant::now();
+        assert_eq!(backlog.next_ready(start), None);
+        let mut supplied = 0;
+        while let Some(block) = backlog.next_ready(start + second / 2) {
+            supplied += block_user_bytes(&block);
+        }
+        assert!((1..=rate.get() / 2).contains(&supplied));
+        assert!(!backlog.finished());
+        while let Some(block) = backlog.next_ready(start + second) {
+            supplied += block_user_bytes(&block);
+        }
+        assert!(backlog.finished());
+        assert_eq!(supplied, rate.get());
     }
 }
