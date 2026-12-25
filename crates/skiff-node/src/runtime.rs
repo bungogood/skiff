@@ -24,7 +24,8 @@ pub(crate) use persistence::{
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
-const PROPOSAL_BATCH: usize = 256;
+const PROPOSAL_TURN_BYTES: usize = 256 * 1024;
+const PROPOSAL_WORK: usize = 256;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
 const PACED_SEND_BATCH: usize = 32;
@@ -118,6 +119,7 @@ pub(crate) trait Application {
         true
     }
 
+    /// Monotonic process-lifetime totals of applied user commands and bytes.
     fn command_progress(&self) -> Option<(u64, u64)> {
         None
     }
@@ -263,6 +265,7 @@ pub(crate) struct Runtime<
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
+    reported_application: (u64, u64),
     inbound: VecDeque<ReceivedDatagram>,
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
@@ -271,7 +274,6 @@ pub(crate) struct Runtime<
     append_frame_bytes: usize,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
-    outbound_logical_deliveries: usize,
     urgent_outbound: usize,
     priority_repair_outbound: usize,
     udp_pacing: Option<UdpPacing>,
@@ -357,6 +359,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             peers,
             sources,
             application,
+            reported_application: (0, 0),
             inbound: VecDeque::new(),
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
@@ -365,7 +368,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             append_frame_bytes: config.append_frame_bytes,
             outbound: VecDeque::new(),
             outbound_bytes: 0,
-            outbound_logical_deliveries: 0,
             urgent_outbound: 0,
             priority_repair_outbound: 0,
             udp_pacing: None,
@@ -410,6 +412,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.append_frame_bytes - APPEND_OVERHEAD_BYTES
             )));
         }
+        self.run_input(duration, proposals.into_iter(), false)
+    }
+
+    pub(crate) fn run_input(
+        &mut self,
+        duration: Option<Duration>,
+        proposals: impl Iterator<Item = Bytes>,
+        report_progress: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut proposals = proposals.fuse();
+        let mut retry = None;
         let started = Instant::now();
         let end = duration
             .map(|duration| {
@@ -418,25 +431,36 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     .ok_or_else(|| RuntimeError::new("run duration exceeds the clock range"))
             })
             .transpose()?;
-        let mut proposals = VecDeque::from(proposals);
         let mut next_snapshot = started;
+        let mut next_progress = started;
         loop {
             while self.poll_storage(Duration::ZERO)? {}
+            if report_progress && Instant::now() >= next_progress {
+                if let Some((commands, bytes)) = self.application.command_progress() {
+                    println!(
+                        "bench_apply unix_ns={} commands={commands} user_bytes={bytes}",
+                        jiff::Timestamp::now().as_nanosecond()
+                    );
+                }
+                next_progress = Instant::now() + Duration::from_millis(250);
+            }
             if end.is_some_and(|deadline| Instant::now() >= deadline) {
                 let writes = self.storage.pending();
+                let pending = proposals.size_hint().0 + usize::from(retry.is_some());
                 if writes != 0 {
                     return Err(RuntimeError::new(format!(
                         "timed shutdown with {writes} pending storage write(s), {} pending proposal(s) and {} outbound datagram(s)",
-                        proposals.len(),
+                        pending,
                         self.outbound.len()
                     )));
                 }
-                if proposals.is_empty() && self.outbound.is_empty() {
+                if retry.is_none() && proposals.size_hint().1 == Some(0) && self.outbound.is_empty()
+                {
                     return Ok(());
                 }
                 return Err(RuntimeError::new(format!(
                     "timed shutdown with {} pending proposal(s) and {} outbound datagram(s) ({} bytes)",
-                    proposals.len(),
+                    pending,
                     self.outbound.len(),
                     self.outbound_bytes
                 )));
@@ -445,26 +469,31 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.flush_outbound()?;
             let receive_needs_poll = self.receive()?;
             let now = Instant::now();
-            let mut proposal_batch_full = false;
+            let mut proposal_turn_full = false;
             if self.node.role() == Role::Leader {
                 if now >= self.heartbeat_deadline {
                     self.heartbeat()?;
                 }
-                let available = proposals.len();
-                for _ in 0..available.min(PROPOSAL_BATCH) {
-                    let proposal = proposals.pop_front().expect("proposal is queued");
-                    if let Some(retry) = self.submit_proposal(proposal)? {
-                        proposals.push_front(retry);
+                let mut admitted = 0;
+                let mut bytes = 0;
+                while bytes < PROPOSAL_TURN_BYTES && admitted < PROPOSAL_WORK {
+                    let Some(proposal) = retry.take().or_else(|| proposals.next()) else {
+                        break;
+                    };
+                    let len = proposal.len();
+                    retry = self.submit_proposal(proposal)?;
+                    if retry.is_some() {
                         break;
                     }
+                    bytes += len;
+                    admitted += 1;
                 }
                 self.storage.flush()?;
                 if let Some(submitted) = self.submitted_log.take() {
                     self.deliver(submitted)?;
                 }
-                let admitted = available - proposals.len();
                 self.telemetry.proposals_admitted(admitted);
-                proposal_batch_full = admitted == PROPOSAL_BATCH;
+                proposal_turn_full = bytes >= PROPOSAL_TURN_BYTES || admitted == PROPOSAL_WORK;
             } else if now >= self.election_deadline && self.storage.ready() {
                 self.deliver(Event::ElectionTimeout)?;
             }
@@ -472,7 +501,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.observe_metrics();
                 next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
             }
-            if (receive_needs_poll || (proposal_batch_full && !proposals.is_empty()))
+            if (receive_needs_poll || (proposal_turn_full && proposals.size_hint().1 != Some(0)))
                 && self.storage.ready()
             {
                 continue;
@@ -558,7 +587,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 continue;
             }
             let Some(&from) = self.sources.get(&datagram.source) else {
-                self.telemetry.unauthenticated_datagram();
+                self.telemetry.unknown_source_datagram();
                 continue;
             };
             let Ok(message) = protocol::decode_packet_in(
@@ -624,7 +653,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             && (entry.command.len() > self.append_frame_bytes - APPEND_OVERHEAD_BYTES
                 || !self.application.accepts(&entry.command))
         {
-            self.telemetry.malformed_datagram();
+            self.telemetry.rejected_append_payload();
             return Ok(());
         }
         match self.node.accept_next_append(from, message) {
@@ -1049,11 +1078,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             let (mut sent_bytes, mut logical_deliveries) = (0, 0);
             let (mut live_bytes, mut gap_bytes, mut replay_bytes) = (0, 0, 0);
             let mut udp_repair_bytes = 0;
+            let mut oldest = None::<Instant>;
             for outbound in self.outbound.range(..sent) {
                 let bytes = outbound.frame.len();
                 sent_bytes += bytes;
-                logical_deliveries += outbound.logical_deliveries;
                 if observe {
+                    logical_deliveries += outbound.logical_deliveries;
+                    if let Some(queued_at) = outbound.queued_at {
+                        oldest = Some(oldest.map_or(queued_at, |time| time.min(queued_at)));
+                    }
                     match outbound.kind {
                         OutboundKind::MulticastLive => live_bytes += bytes,
                         _ if multicast && outbound.directed_repair() => {
@@ -1073,17 +1106,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 replay_bytes,
                 udp_repair_bytes,
             );
-            if self.telemetry.enabled()
-                && let Some(queued_at) = self
-                    .outbound
-                    .range(..sent)
-                    .filter_map(|frame| frame.queued_at)
-                    .min()
-            {
+            if let Some(queued_at) = oldest {
                 self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
             }
             if !sending_urgent && let Some(pacing) = &mut self.udp_pacing {
-                if self.outbound.len() > sent {
+                if observe && self.outbound.len() > sent {
                     self.telemetry
                         .paced_send_lateness(now.saturating_duration_since(pacing.next_send));
                 }
@@ -1108,10 +1135,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .outbound_bytes
                 .checked_sub(sent_bytes)
                 .expect("outbound byte accounting remains consistent");
-            self.outbound_logical_deliveries = self
-                .outbound_logical_deliveries
-                .checked_sub(logical_deliveries)
-                .expect("outbound logical delivery accounting remains consistent");
             self.telemetry
                 .datagrams_sent(sent, logical_deliveries, sent_bytes);
             if self.udp_pacing.is_some() && !sending_urgent {
@@ -1221,11 +1244,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .checked_sub(existing.frame.len())
                 .and_then(|total| total.checked_add(frame.len()))
                 .ok_or_else(|| RuntimeError::new("outbound byte count overflow"))?;
-            let next_logical_deliveries = self
-                .outbound_logical_deliveries
-                .checked_sub(existing.logical_deliveries)
-                .and_then(|total| total.checked_add(logical_deliveries))
-                .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
             let queued_bytes = Outbound::queued_bytes(next_bytes, frames);
             if queued_bytes > max_bytes && next_bytes > self.outbound_bytes {
                 if self.udp_pacing.is_some() {
@@ -1240,7 +1258,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             existing.logical_deliveries = logical_deliveries;
             existing.queued_at = queued_at;
             self.outbound_bytes = next_bytes;
-            self.outbound_logical_deliveries = next_logical_deliveries;
             return Ok(());
         }
 
@@ -1252,10 +1269,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             return Ok(());
         };
-        let next_logical_deliveries = self
-            .outbound_logical_deliveries
-            .checked_add(logical_deliveries)
-            .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
         let outbound = Outbound {
             destination,
             frame,
@@ -1266,7 +1279,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         self.push_outbound(outbound, urgent, priority_repair);
         self.outbound_bytes = next_bytes;
-        self.outbound_logical_deliveries = next_logical_deliveries;
         Ok(())
     }
 
@@ -1314,24 +1326,25 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(Some(self.outbound_bytes + bytes))
     }
 
-    pub(crate) fn observe_metrics(&self) {
+    pub(crate) fn observe_metrics(&mut self) {
+        if !self.telemetry.enabled() {
+            return;
+        }
         self.telemetry
             .node_state(&self.node, self.node.applied_index());
         if let Some((commands, bytes)) = self.application.command_progress() {
-            self.telemetry.command_progress(commands, bytes);
+            self.telemetry.commands_applied(
+                commands - self.reported_application.0,
+                bytes - self.reported_application.1,
+            );
+            self.reported_application = (commands, bytes);
         }
-        if self.telemetry.enabled() {
-            for peer in self.peers.keys().copied() {
-                if let Some(index) = self.node.peer_match_index(peer) {
-                    self.telemetry.peer_durable_match(peer, index);
-                }
+        for peer in self.peers.keys().copied() {
+            if let Some(index) = self.node.peer_match_index(peer) {
+                self.telemetry.peer_durable_match(peer, index);
             }
         }
-        self.telemetry.outbound_queue(
-            self.outbound.len(),
-            self.outbound_logical_deliveries,
-            self.outbound_bytes,
-        );
+        self.telemetry.outbound_queue(self.outbound_bytes);
     }
 
     fn reset_election_timer(&mut self, now: Instant) {
@@ -1838,7 +1851,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(runtime.outbound.len(), 3);
-        assert_eq!(runtime.outbound_logical_deliveries, 3);
         assert!(
             runtime
                 .outbound
@@ -1875,7 +1887,14 @@ mod tests {
         runtime.execute_effects(effects).unwrap();
 
         assert_eq!(runtime.outbound.len(), 6);
-        assert_eq!(runtime.outbound_logical_deliveries, 150);
+        assert_eq!(
+            runtime
+                .outbound
+                .iter()
+                .map(|item| item.logical_deliveries)
+                .sum::<usize>(),
+            150
+        );
         for (packet, count) in runtime.outbound.iter().zip([44, 44, 44, 6, 6, 6]) {
             assert_eq!(packet.logical_deliveries, count);
             assert_eq!(
@@ -1902,7 +1921,7 @@ mod tests {
         let item = runtime.outbound.front().unwrap();
         assert_eq!(item.destination, group);
         assert_eq!(item.logical_deliveries, 3);
-        assert_eq!(runtime.outbound_logical_deliveries, 3);
+        assert_eq!(runtime.outbound[0].logical_deliveries, 3);
     }
 
     #[test]

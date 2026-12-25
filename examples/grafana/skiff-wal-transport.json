@@ -37,14 +37,14 @@
       ]
     },
     {
-      "id": 2, "title": "Encoded transport egress", "type": "timeseries",
-      "description": "Bits accepted by the transport, including replay and repair traffic but excluding outer headers. This is not NIC utilization.",
+      "id": 2, "title": "Encoded transport handoff", "type": "timeseries",
+      "description": "Encoded bytes retired by the runtime, including replay and repair but excluding transport headers. TCP can discard frames after handoff.",
       "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
-      "fieldConfig": {"defaults": {"unit": "bps", "min": 0, "custom": {"fillOpacity": 10}}},
+      "fieldConfig": {"defaults": {"unit": "Bps", "min": 0, "custom": {"fillOpacity": 10}}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "8 * rate(skiff_network_frame_bytes_sent_total{job=\"$job\"}[$window])"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_network_frame_bytes_sent_total{job=\"$job\"}[$window])"}
       ]
     },
     {
@@ -66,7 +66,7 @@
       "fieldConfig": {"defaults": {"unit": "cps", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_groups_total{job=\"$job\"}[$window])"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_wal_group_bytes_count{job=\"$job\"}[$window])"}
       ]
     },
     {
@@ -82,8 +82,8 @@
       ]
     },
     {
-      "id": 6, "title": "Physical sends and logical deliveries", "type": "timeseries",
-      "description": "Compare actual transport datagrams with represented peer deliveries. One multicast frame may represent several deliveries; delivery itself is not confirmed here.",
+      "id": 6, "title": "Frame handoffs and intended deliveries", "type": "timeseries",
+      "description": "Frames retired by the runtime and the peer deliveries they represent. A batched multicast frame can represent several entries for several peers.",
       "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "fieldConfig": {"defaults": {"unit": "cps", "min": 0}},
@@ -123,8 +123,8 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "{{instance}} sender drops", "expr": "increase(skiff_network_paced_queue_drops_total{job=\"$job\"}[$window]) or on(job, instance) (0 * skiff_current_role{job=\"$job\"})"},
-        {"refId": "B", "legendFormat": "{{instance}} priority repairs", "expr": "increase(skiff_network_gap_repairs_priority_sent_total{job=\"$job\"}[$window]) or on(job, instance) (0 * skiff_current_role{job=\"$job\"})"}
+        {"refId": "A", "legendFormat": "{{instance}} sender drops", "expr": "increase(skiff_network_paced_queue_drops_total{job=\"$job\"}[$window])"},
+        {"refId": "B", "legendFormat": "{{instance}} priority repairs", "expr": "increase(skiff_network_gap_repairs_priority_sent_total{job=\"$job\"}[$window])"}
       ]
     },
     {

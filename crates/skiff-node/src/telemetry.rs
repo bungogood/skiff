@@ -29,12 +29,12 @@ struct Instruments {
     multicast_bytes_sent: Counter<u64>,
     logical_deliveries_sent: Counter<u64>,
     malformed_datagrams: Counter<u64>,
-    unauthenticated_datagrams: Counter<u64>,
+    rejected_append_payloads: Counter<u64>,
+    unknown_source_datagrams: Counter<u64>,
     beyond_reorder_horizon: Counter<u64>,
     proposals: Counter<u64>,
     proposal_deferrals: Counter<u64>,
     hard_state_duration_ns: Histogram<u64>,
-    wal_groups: Counter<u64>,
     wal_entries: Counter<u64>,
     wal_group_duration_ns: Histogram<u64>,
     wal_collection_ns: Histogram<u64>,
@@ -50,12 +50,11 @@ struct Instruments {
     peer_durable_match_index: Gauge<u64>,
     commit_index: Gauge<u64>,
     apply_index: Gauge<u64>,
-    applied_commands: Gauge<u64>,
-    applied_command_bytes: Gauge<u64>,
+    applied_commands: Counter<u64>,
+    applied_command_bytes: Counter<u64>,
     current_term: Gauge<u64>,
     role: Gauge<u64>,
-    outbound_datagrams: Gauge<u64>,
-    outbound_logical_deliveries: Gauge<u64>,
+    snapshot_time: Gauge<i64>,
     outbound_bytes: Gauge<u64>,
     run_complete: Gauge<u64>,
 }
@@ -139,13 +138,13 @@ impl Telemetry {
             messages_received: counter(
                 &meter,
                 "skiff.network.messages.received",
-                "Authenticated, decoded consensus messages received",
+                "Decoded consensus messages from configured peer endpoints",
                 "{message}",
             ),
             datagrams_sent: counter(
                 &meter,
                 "skiff.network.datagrams.sent",
-                "Physical datagrams sent by the transport",
+                "Frames retired by the runtime after handing them to the transport",
                 "{datagram}",
             ),
             paced_queue_drops: counter(
@@ -179,7 +178,7 @@ impl Telemetry {
             frame_bytes_sent: counter(
                 &meter,
                 "skiff.network.frame_bytes.sent",
-                "Encoded frame bytes taken by the transport, excluding outer headers",
+                "Encoded frame bytes handed to the transport, excluding outer headers",
                 "By",
             ),
             multicast_bytes_sent: counter(
@@ -191,7 +190,7 @@ impl Telemetry {
             logical_deliveries_sent: counter(
                 &meter,
                 "skiff.network.logical_deliveries.sent",
-                "Logical peer deliveries represented by sent datagrams",
+                "Intended peer deliveries represented by frames handed to the transport",
                 "{delivery}",
             ),
             malformed_datagrams: counter(
@@ -200,9 +199,15 @@ impl Telemetry {
                 "Truncated or malformed datagrams rejected",
                 "{datagram}",
             ),
-            unauthenticated_datagrams: counter(
+            rejected_append_payloads: counter(
                 &meter,
-                "skiff.network.unauthenticated",
+                "skiff.log.receive.rejected_payloads",
+                "Decoded append entries rejected by the runtime payload boundary",
+                "{entry}",
+            ),
+            unknown_source_datagrams: counter(
+                &meter,
+                "skiff.network.unknown_source",
                 "Datagrams rejected because their source is not a configured peer",
                 "{datagram}",
             ),
@@ -228,12 +233,6 @@ impl Telemetry {
                 &meter,
                 "skiff.hard_state.persistence.duration",
                 "Hard-state persistence duration",
-            ),
-            wal_groups: counter(
-                &meter,
-                "skiff.wal.groups",
-                "Durably completed log persistence groups",
-                "{group}",
             ),
             wal_entries: counter(
                 &meter,
@@ -323,20 +322,18 @@ impl Telemetry {
                 "skiff.log.apply.index",
                 "Highest application-completed log index",
             ),
-            applied_commands: meter
-                .u64_gauge("skiff.application.applied.commands")
-                .with_description(
-                    "Number of user commands applied through the contiguous log prefix",
-                )
-                .with_unit("{command}")
-                .build(),
-            applied_command_bytes: meter
-                .u64_gauge("skiff.application.applied.command_bytes")
-                .with_description(
-                    "Original user command bytes applied through the contiguous log prefix",
-                )
-                .with_unit("By")
-                .build(),
+            applied_commands: counter(
+                &meter,
+                "skiff.application.applied.commands",
+                "User commands applied in this process, including recovery replay",
+                "{command}",
+            ),
+            applied_command_bytes: counter(
+                &meter,
+                "skiff.application.applied.command_bytes",
+                "Original user bytes applied in this process, including recovery replay",
+                "By",
+            ),
             current_term: meter
                 .u64_gauge("skiff.current.term")
                 .with_description("Current consensus term")
@@ -347,15 +344,10 @@ impl Telemetry {
                 .with_description("Current role: follower=0, candidate=1, leader=2")
                 .with_unit("{role}")
                 .build(),
-            outbound_datagrams: meter
-                .u64_gauge("skiff.network.outbound.queued.datagrams")
-                .with_description("Datagrams currently queued for transport")
-                .with_unit("{datagram}")
-                .build(),
-            outbound_logical_deliveries: meter
-                .u64_gauge("skiff.network.outbound.queued.logical_deliveries")
-                .with_description("Logical peer deliveries represented by queued datagrams")
-                .with_unit("{delivery}")
+            snapshot_time: meter
+                .i64_gauge("skiff.node.snapshot.time")
+                .with_description("Unix time when the node last sampled its own runtime state")
+                .with_unit("s")
                 .build(),
             outbound_bytes: meter
                 .u64_gauge("skiff.network.outbound.queued.bytes")
@@ -459,9 +451,15 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn unauthenticated_datagram(&self) {
+    pub(crate) fn rejected_append_payload(&self) {
         if let Some(inner) = &self.inner {
-            inner.unauthenticated_datagrams.add(1, &[]);
+            inner.rejected_append_payloads.add(1, &[]);
+        }
+    }
+
+    pub(crate) fn unknown_source_datagram(&self) {
+        if let Some(inner) = &self.inner {
+            inner.unknown_source_datagrams.add(1, &[]);
         }
     }
 
@@ -507,7 +505,6 @@ impl Telemetry {
 
     pub(crate) fn log_persisted(&self, duration: Duration, entries: u64, bytes: usize) {
         if let Some(inner) = &self.inner {
-            inner.wal_groups.add(1, &[]);
             inner.wal_entries.add(entries, &[]);
             inner.wal_group_bytes.record(as_u64(bytes), &[]);
             inner
@@ -537,6 +534,9 @@ impl Telemetry {
                 .current_term
                 .record(node.hard_state().current_term, &[]);
             inner.role.record(role_value(node.role()), &[]);
+            inner
+                .snapshot_time
+                .record(jiff::Timestamp::now().as_second(), &[]);
             let history = node.take_history_read_stats();
             if history.pages_loaded != 0 {
                 inner.wal_history_page_loads.add(history.pages_loaded, &[]);
@@ -553,19 +553,15 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn command_progress(&self, commands: u64, bytes: u64) {
+    pub(crate) fn commands_applied(&self, commands: u64, bytes: u64) {
         if let Some(inner) = &self.inner {
-            inner.applied_commands.record(commands, &[]);
-            inner.applied_command_bytes.record(bytes, &[]);
+            inner.applied_commands.add(commands, &[]);
+            inner.applied_command_bytes.add(bytes, &[]);
         }
     }
 
-    pub(crate) fn outbound_queue(&self, datagrams: usize, logical_deliveries: usize, bytes: usize) {
+    pub(crate) fn outbound_queue(&self, bytes: usize) {
         if let Some(inner) = &self.inner {
-            inner.outbound_datagrams.record(as_u64(datagrams), &[]);
-            inner
-                .outbound_logical_deliveries
-                .record(as_u64(logical_deliveries), &[]);
             inner.outbound_bytes.record(as_u64(bytes), &[]);
         }
     }

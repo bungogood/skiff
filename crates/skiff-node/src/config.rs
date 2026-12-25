@@ -37,7 +37,7 @@ pub(crate) struct NodeConfig {
     pub(crate) proposals: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum StorageMode {
     #[default]

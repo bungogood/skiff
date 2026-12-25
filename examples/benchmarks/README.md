@@ -1,4 +1,37 @@
-# Durable capacity search
+# Durable capacity benchmarks
+
+## Start with saturation
+
+The feeder keeps a bounded, prepacked corpus ready and offers the next
+block as the leader admits work. There is no rate knob or unbounded
+pending queue. Skiff still uses its normal Raft and WAL byte credits.
+This measures the ceiling of the chosen deployment and its settings.
+
+```sh
+cargo build --locked --release -p skiff-node
+python3 examples/benchmarks/saturate.py target/release/skiff-node \
+    /path/on/test-disk/skiff-saturation-256 --seconds 30 --command-bytes 256
+```
+
+The runner starts three real disk voters over loopback TCP. It keeps
+configs, logs, WALs and `summary.json` in a new directory. Allow at least
+3 GiB for the initial preallocated segments, plus room for WAL growth.
+Pass the same `[performance]` TOML fragment
+with `--performance` for repeated runs. The summary reports the slowest
+voter's final-third user bytes/s and all-voter goodput including drain.
+It requires exact final command and byte totals on all three voters.
+Drain timings come from 250 ms progress samples. This is a prepacked
+opaque payload, no-op application control; command generation,
+compression and application handlers are outside the timed path.
+
+For a private multicast deployment, set `run_duration_ms` on all three
+fresh disk configs to leave room for election and drain. Start followers
+with `--benchmark-progress`; give the intended leader
+`--saturate-seconds 30 --command-bytes 256`. Collect each node's local
+output and verify its clean final totals against the leader's
+`bench_offer_end` target. Use synchronized clocks for cross-host windows.
+
+## Fixed byte offers
 
 `find_capacity.py` drives a fixed-rate benchmark runner from a single
 command. Offers and results use raw user bytes per second. The controller
@@ -152,3 +185,31 @@ and commit progress. The benchmark judges capacity by the last voter
 to apply, but normal client success can follow the service's existing
 quorum durability and application contract. A slow follower must not
 silently change what client success means.
+
+## Hardware profile
+
+On the target Linux hosts, first run repeated, interleaved release A/B
+trials without profilers. Match width, payload mix, MTU, pacing, disk sync
+settings and telemetry. Record the slowest voter's steady bytes/s, drain
+and CPU per user GiB. Repeat with a slow voter or induced loss; report
+repair separately. Use NIC/socket counters for link traffic and losses,
+encoded WAL record bytes for software work, and device counters for disk
+traffic.
+
+Profile a separate matched run with `perf stat` and `perf record` across
+runtime and WAL worker threads on leader and followers. Run allocation
+profiling separately to distinguish allocation rate, allocated bytes
+and retained capacity. Split startup, live load and drain/repair.
+
+| Inspect first | Decision the profile should support |
+| --- | --- |
+| WAL parcels, record assembly and CRC | Recycle parcels or remove a copy if user-space allocation/copy time matters after separating group wait and device sync. |
+| Frame encoding and receive ownership | Check batch occupancy and fixed-to-variable promotion, TCP receive allocation/zeroing and UDP slabs pinned by shared slices. |
+| TCP per-peer effect construction and sort | Measure before changing order; the current order lets peers share frame encoding. |
+| SP1 packing and cold WAL history | Profile separately with real ingress or forced catch-up. |
+
+CRC32C already uses hardware instructions on supported targets, and the
+LZ4 encoder already compares machine words. Verify the selected CRC path
+on the test machine. Test custom SIMD only for a measured hot loop and
+compare it against copy removal using actual frame and record sizes and
+end-to-end durable goodput.

@@ -1,6 +1,7 @@
 mod config;
 mod payload;
 mod runtime;
+mod saturation;
 mod telemetry;
 
 use std::collections::BTreeMap;
@@ -13,8 +14,7 @@ use clap::{CommandFactory, Parser, error::ErrorKind};
 use config::{NodeConfig, StorageMode, Transport};
 use payload::BlockApplication;
 use runtime::{
-    LabPersistence, Persistence, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer,
-    WriterLimits,
+    LabPersistence, Persistence, Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits,
 };
 use skiff_core::{Node, NodeId};
 use skiff_storage::{Config, FileStorage, MemoryStorage};
@@ -28,11 +28,32 @@ struct Cli {
     /// Path to the node's TOML configuration.
     #[arg(short, long, value_name = "FILE", default_value = "skiff.toml")]
     config: PathBuf,
+    /// Offer a sustained synthetic backlog for this many seconds after becoming leader.
+    #[arg(long, requires = "command_bytes")]
+    saturate_seconds: Option<std::num::NonZeroU32>,
+    /// Original bytes per synthetic user command.
+    #[arg(long, requires = "saturate_seconds")]
+    command_bytes: Option<std::num::NonZeroUsize>,
+    /// Report local applied bytes periodically, without requiring an OTLP collector.
+    #[arg(long)]
+    benchmark_progress: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = NodeConfig::load(&Cli::parse().config)
+    let cli = Cli::parse();
+    let config = NodeConfig::load(&cli.config)
         .unwrap_or_else(|err| Cli::command().error(ErrorKind::ValueValidation, err).exit());
+    if (cli.saturate_seconds.is_some() || cli.benchmark_progress)
+        && (config.storage != StorageMode::Disk
+            || !config.proposals.is_empty()
+            || config.run_duration().is_none()
+            || config.peers.len() != 2)
+    {
+        return Err(
+            "benchmark mode requires three disk voters, a run duration and no configured proposals"
+                .into(),
+        );
+    }
 
     let peers = config
         .peers
@@ -53,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 Duration::from_micros(config.performance.wal_group_delay_us),
             )?;
-            run_node(config, peers, profile, transport, node, writer)
+            run_node(config, peers, profile, transport, node, writer, &cli)
         }
         StorageMode::Memory | StorageMode::None => {
             let node = Node::new(config.node_id, peers.keys().copied()).expect("validated voters");
@@ -61,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 StorageMode::Memory => LabPersistence::Memory(MemoryStorage::default()),
                 _ => LabPersistence::None,
             };
-            run_node(config, peers, profile, transport, node, lab)
+            run_node(config, peers, profile, transport, node, lab, &cli)
         }
     }
 }
@@ -73,7 +94,11 @@ fn run_node(
     transport: Box<dyn DatagramTransport>,
     node: Node,
     storage: impl Persistence,
+    cli: &Cli,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if (cli.saturate_seconds.is_some() || cli.benchmark_progress) && node.last_log_index() != 0 {
+        return Err("benchmark mode requires a fresh WAL".into());
+    }
     let node = node
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
@@ -100,40 +125,39 @@ fn run_node(
         runtime = runtime.with_udp_pacing(rate);
     }
     let duration = config.run_duration();
-    let proposals = payload::pack(
-        config.proposals.into_iter().map(Bytes::from),
-        config.performance.append_frame_bytes - APPEND_OVERHEAD_BYTES,
-    )?;
-    let run_result = runtime.run(duration, proposals);
+    let max_payload = config.performance.append_frame_bytes - APPEND_OVERHEAD_BYTES;
+    let run_result = if let Some(seconds) = cli.saturate_seconds {
+        let offer = Duration::from_secs(u64::from(seconds.get()));
+        if duration.is_some_and(|duration| offer >= duration) {
+            return Err("run duration must allow time for election, offer and drain".into());
+        }
+        let input = saturation::Backlog::new(
+            offer,
+            cli.command_bytes.expect("required with saturation").get(),
+            max_payload,
+        )?;
+        runtime.run_input(duration, input, true)
+    } else if cli.benchmark_progress {
+        runtime.run_input(duration, std::iter::empty(), true)
+    } else {
+        let proposals = payload::pack(config.proposals.into_iter().map(Bytes::from), max_payload)?;
+        runtime.run(duration, proposals)
+    };
     runtime.observe_metrics();
-    finish_run(run_result, &telemetry)?;
-
     let (applied_commands, applied_command_bytes) = runtime.application().applied_totals();
     println!(
-        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes} storage={storage_mode}",
+        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes} storage={storage_mode} complete={}",
         runtime.node().id(),
         runtime.node().role(),
         runtime.node().hard_state().current_term,
         runtime.node().commit_index(),
         runtime.application().applied_index(),
+        run_result.is_ok(),
     );
-    Ok(())
-}
-
-fn finish_run(
-    run_result: Result<(), RuntimeError>,
-    telemetry: &Telemetry,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let telemetry_result = telemetry.finish(run_result.is_ok());
-    match (run_result, telemetry_result) {
-        (Err(run), Err(telemetry)) => Err(std::io::Error::other(format!(
-            "{run}; telemetry shutdown also failed: {telemetry}"
-        ))
-        .into()),
-        (Err(run), Ok(())) => Err(run.into()),
-        (Ok(()), Err(telemetry)) => Err(std::io::Error::other(telemetry).into()),
-        (Ok(()), Ok(())) => Ok(()),
+    if let Err(error) = telemetry.finish(run_result.is_ok()) {
+        eprintln!("telemetry shutdown failed: {error}");
     }
+    run_result.map_err(Into::into)
 }
 
 fn open_transport(

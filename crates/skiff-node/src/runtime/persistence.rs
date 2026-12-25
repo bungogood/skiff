@@ -178,7 +178,7 @@ pub(crate) struct Completion {
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
-        let Some(elapsed) = self.elapsed else {
+        let Some(elapsed) = self.elapsed.filter(|_| telemetry.enabled()) else {
             return self.event;
         };
         if let Some(collection) = self.collection {

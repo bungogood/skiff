@@ -32,7 +32,7 @@
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "options": {"colorMode": "none", "graphMode": "none", "textMode": "name", "reduceOptions": {"calcs": ["lastNotNull"]}},
       "targets": [
-        {"refId": "A", "instant": true, "legendFormat": "Voter {{instance}}", "expr": "(skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15)"}
+        {"refId": "A", "instant": true, "legendFormat": "Voter {{instance}}", "expr": "(skiff_current_role{job=\"$job\"} == 2) and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)"}
       ]
     },
     {
@@ -43,7 +43,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}},
       "options": {"colorMode": "none", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
       "targets": [
-        {"refId": "A", "instant": true, "expr": "count(time() - timestamp(skiff_current_role{job=\"$job\"}) < 15) or vector(0)"}
+        {"refId": "A", "instant": true, "expr": "count(time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15) or vector(0)"}
       ]
     },
     {
@@ -54,7 +54,7 @@
       "fieldConfig": {"defaults": {"unit": "locale", "decimals": 0}},
       "options": {"colorMode": "none", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
       "targets": [
-        {"refId": "A", "instant": true, "expr": "max(skiff_log_commit_index{job=\"$job\"} and on(job, instance) ((skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15)))"}
+        {"refId": "A", "instant": true, "expr": "max(skiff_log_commit_index{job=\"$job\"} and on(job, instance) (skiff_current_role{job=\"$job\"} == 2) and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15))"}
       ]
     },
     {
@@ -65,18 +65,18 @@
       "fieldConfig": {"defaults": {"unit": "locale", "decimals": 0}},
       "options": {"colorMode": "none", "graphMode": "none", "reduceOptions": {"calcs": ["lastNotNull"]}},
       "targets": [
-        {"refId": "A", "instant": true, "expr": "max(clamp_min(max by(job) (skiff_log_commit_index{job=\"$job\"} and on(job, instance) ((skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15))) - on(job) group_right() (skiff_log_local_last_index{job=\"$job\"} and (time() - timestamp(skiff_log_local_last_index{job=\"$job\"}) < 15)), 0))"}
+        {"refId": "A", "instant": true, "expr": "max(clamp_min(max by(job) (skiff_log_commit_index{job=\"$job\"} and on(job, instance) (skiff_current_role{job=\"$job\"} == 2) and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)) - on(job) group_right() (skiff_log_local_last_index{job=\"$job\"} and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)), 0))"}
       ]
     },
     {
-      "id": 5, "title": "Applied goodput", "type": "timeseries",
-      "description": "Slope of the applied index per voter. Do not sum voters: each applies the same replicated commands.",
+      "id": 5, "title": "Applied user bytes/s", "type": "timeseries",
+      "description": "Original command bytes applied per voter, including replay after restart. Use the slowest expected voter for durable goodput; do not sum replicas.",
       "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
-      "fieldConfig": {"defaults": {"unit": "cps", "min": 0, "custom": {"fillOpacity": 10}}},
+      "fieldConfig": {"defaults": {"unit": "Bps", "min": 0, "custom": {"fillOpacity": 10}}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "clamp_min(deriv(skiff_log_apply_index{job=\"$job\"}[$window]), 0)"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_application_applied_command_bytes_total{job=\"$job\"}[$window])"}
       ]
     },
     {
@@ -87,7 +87,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "min": 0, "custom": {"fillOpacity": 10}}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "clamp_min(max by(job) (skiff_log_commit_index{job=\"$job\"} and on(job, instance) ((skiff_current_role{job=\"$job\"} == 2) and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15))) - on(job) group_right() (skiff_log_local_last_index{job=\"$job\"} and (time() - timestamp(skiff_log_local_last_index{job=\"$job\"}) < 15)), 0)"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "clamp_min(max by(job) (skiff_log_commit_index{job=\"$job\"} and on(job, instance) (skiff_current_role{job=\"$job\"} == 2) and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)) - on(job) group_right() (skiff_log_local_last_index{job=\"$job\"} and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)), 0)"}
       ]
     },
     {
@@ -140,7 +140,7 @@
       },
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "time() - timestamp(skiff_current_role{job=\"$job\"})"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "time() - skiff_node_snapshot_time_seconds{job=\"$job\"}"}
       ]
     },
     {
@@ -155,7 +155,7 @@
       },
       "options": {"mergeValues": true, "showValue": "auto", "legend": {"displayMode": "list", "placement": "bottom"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_current_role{job=\"$job\"} and (time() - timestamp(skiff_current_role{job=\"$job\"}) < 15)"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_current_role{job=\"$job\"} and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)"}
       ]
     }
   ]

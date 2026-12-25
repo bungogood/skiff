@@ -28,7 +28,17 @@ struct Header {
     expanded: usize,
 }
 
+pub(crate) fn block_user_bytes(block: &Bytes) -> u64 {
+    Header::read(block)
+        .expect("locally packed block")
+        .user_bytes()
+}
+
 impl Header {
+    fn user_bytes(&self) -> u64 {
+        (self.expanded - self.count * LENGTH_BYTES) as u64
+    }
+
     fn read(block: &[u8]) -> Option<Self> {
         let [
             b'S',
@@ -211,7 +221,7 @@ impl Application for BlockApplication {
             let header = Header::read(&entry.command)
                 .ok_or_else(|| RuntimeError::new("invalid committed payload block"))?;
             commands = commands.saturating_add(header.count as u64);
-            bytes = bytes.saturating_add((header.expanded - header.count * LENGTH_BYTES) as u64);
+            bytes = bytes.saturating_add(header.user_bytes());
         }
         let applied = self.contiguous.apply(entries)?;
         self.commands = commands;

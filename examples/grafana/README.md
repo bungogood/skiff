@@ -4,6 +4,41 @@ Use the Grafana and Prometheus already included in LGTM. The dashboards
 query Skiff's existing OTLP metrics; they do not require a sidecar or a
 dashboard plugin.
 
+### Metric boundaries
+
+| Question | Instrument and aggregation |
+| --- | --- |
+| How much user work applied? | `skiff.application.applied.command_bytes` and `.commands` are cumulative counters per process, including recovery replay. Use `rate()` per voter; never sum replicated user work. |
+| Where is a voter behind? | Accepted, durable, commit and apply indexes are gauges in Raft entries. Role freshness uses the value of `skiff.node.snapshot.time`, not the collector's sample timestamp. The 15 s dashboard cutoff assumes timely exports and synchronized host clocks. |
+| Where are the bytes going? | Transport handoff counts encoded frames, with separate multicast traffic classes. It excludes outer headers and TCP retransmits, and TCP can discard frames after handoff. WAL group bytes count encoded records, excluding filesystem and device overhead. The queue gauge is encoded frame occupancy; admission additionally charges queue metadata. |
+| Where does backpressure occur? | Runtime queue age, WAL input wait, collection, service, checkpoint sync and completion pickup observe different boundaries. Use histogram `_count` for groups/s and `histogram_quantile` over per-bucket rates; a low observation count makes tail estimates noisy. Group stats include suffix replacement; the sync histogram samples final append-group checkpoints. |
+| Was traffic rejected? | Track paced queue drops, malformed frames, rejected append payloads, unknown source endpoints and entries beyond the reorder horizon separately. Sender and receiver counters do not establish link loss. A missing series or baseline is unknown. |
+| Did the run finish? | Recent Runs shows exits of observed voters. Use local final results and the expected voter set to verify full workload apply; an OTLP export is not the completion record. |
+
+Use cumulative counters for completed work, gauges for instantaneous
+state, and histograms for timings with a defined observation boundary.
+Keep labels bounded to traffic class, reason, or configured peer IDs.
+With LGTM, OTLP flows through the Collector to Prometheus's OTLP
+receiver. Queries use the translated suffixes (`_total`, `_seconds`,
+`_bucket`); check those names and the resulting `job`/`instance` labels
+when changing the backend or Collector config. Resource attributes are
+not necessarily labels on every series. Use unique `service.namespace`
+values for measurements and bound retention when generating many runs.
+
+The detailed WAL histograms distinguish separate waits; the histogram
+observation count replaces the redundant group counter. The outbound
+queue exports bytes because only the byte occupancy is actionable for
+admission. Keep the proposal/defer counters for tuning those credits,
+and the hot-log and cold-history metrics for catch-up and recovery
+diagnostics. Cold-history totals can include startup reads. Treat
+peer-match samples as leader-only diagnostics: the last exported sample
+can survive a step-down, so gate queries on fresh leader role.
+
+For telemetry overhead measurements, interleave the same workload with
+OTLP disabled, the normal export interval, and a short diagnostic
+interval. Compare user bytes/s, CPU and drain. Keep local completion
+records independent of exports in each run.
+
 | Dashboard | Use it to answer |
 | --- | --- |
 | [Recent runs](skiff-recent-runs.json) | When did a run happen, did it shut down cleanly, and how far did its slowest voter get? Click a run to open its Raft charts. |
