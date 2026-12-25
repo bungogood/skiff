@@ -169,21 +169,19 @@ type Completed = Result<Completion, RuntimeError>;
 
 pub(crate) struct Completion {
     event: Event,
-    elapsed: Duration,
-    durable: Option<LogIndex>,
+    elapsed: Option<Duration>,
     writes: usize,
     bytes: usize,
     checkpoint_sync_ns: Option<u64>,
     finished: Instant,
     collection: Option<CollectionTiming>,
-    disk_io: bool,
 }
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
-        if !self.disk_io {
+        let Some(elapsed) = self.elapsed else {
             return self.event;
-        }
+        };
         if let Some(collection) = self.collection {
             telemetry.wal_group_timing(
                 collection.reason,
@@ -192,13 +190,13 @@ impl Completion {
                 self.finished.elapsed(),
             );
         }
-        if self.durable.is_some() {
-            telemetry.log_persisted(self.elapsed, self.writes as u64, self.bytes);
+        if let Event::HardStatePersisted(_) = &self.event {
+            telemetry.hard_state_persisted(elapsed);
+        } else {
+            telemetry.log_persisted(elapsed, self.writes as u64, self.bytes);
             if let Some(sync_ns) = self.checkpoint_sync_ns {
                 telemetry.wal_checkpoint(sync_ns);
             }
-        } else {
-            telemetry.hard_state_persisted(self.elapsed);
         }
         self.event
     }
@@ -272,7 +270,7 @@ impl Persistence for LabPersistence {
         let completion = match self {
             Self::Memory(storage) => {
                 let mut completion = persist_one(storage, write)?;
-                completion.disk_io = false;
+                completion.elapsed = None;
                 completion
             }
             Self::None => {
@@ -288,14 +286,12 @@ impl Persistence for LabPersistence {
                 };
                 Completion {
                     event,
-                    elapsed: Duration::ZERO,
-                    durable: None,
+                    elapsed: None,
                     writes: 0,
                     bytes: 0,
                     checkpoint_sync_ns: None,
                     finished: Instant::now(),
                     collection: None,
-                    disk_io: false,
                 }
             }
         };
@@ -469,12 +465,12 @@ impl Persistence for Writer {
 fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, RuntimeError> {
     let started = Instant::now();
     let bytes = write.bytes();
-    let (event, durable) = match write {
+    let event = match write {
         Write::HardState(state) => {
             storage
                 .persist_hard_state(state)
                 .map_err(|error| RuntimeError::storage("hard-state persistence", error))?;
-            (Event::HardStatePersisted(state), None)
+            Event::HardStatePersisted(state)
         }
         Write::Append(revision, entry) => {
             return persist_appends(storage, revision, std::slice::from_ref(&entry), bytes);
@@ -483,19 +479,17 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
             storage
                 .replace_log_suffix(&entry)
                 .map_err(|error| RuntimeError::storage("log suffix replacement", error))?;
-            (Event::LogSuffixReplaced(revision), Some(entry.index))
+            Event::LogSuffixReplaced(revision)
         }
     };
     Ok(Completion {
         event,
-        elapsed: started.elapsed(),
-        durable,
+        elapsed: Some(started.elapsed()),
         writes: 1,
         bytes,
         checkpoint_sync_ns: None,
         finished: Instant::now(),
         collection: None,
-        disk_io: true,
     })
 }
 
@@ -514,14 +508,12 @@ fn persist_appends(
         .map_err(|error| RuntimeError::storage("log synchronization", error))?;
     Ok(Completion {
         event: Event::LogDurable { revision, through },
-        elapsed: started.elapsed(),
-        durable: Some(through),
+        elapsed: Some(started.elapsed()),
         writes: batch.len(),
         bytes,
         checkpoint_sync_ns: storage.last_checkpoint_sync_ns(),
         finished: Instant::now(),
         collection: None,
-        disk_io: true,
     })
 }
 
