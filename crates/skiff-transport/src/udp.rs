@@ -21,7 +21,6 @@ const RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
 /// A nonblocking datagram transport backed by [`UdpSocket`].
 pub struct UdpTransport {
     socket: UdpSocket,
-    repair: Option<(SocketAddr, UdpSocket)>,
     receive_buffer: BytesMut,
 }
 
@@ -62,7 +61,6 @@ impl UdpTransport {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket: socket.into(),
-            repair: None,
             receive_buffer: BytesMut::new(),
         })
     }
@@ -76,31 +74,8 @@ impl UdpTransport {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
-            repair: None,
             receive_buffer: BytesMut::new(),
         })
-    }
-
-    /// Joins a repair multicast group on a separate socket.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the repair group uses the primary port or when
-    /// the new multicast socket cannot be configured.
-    pub fn with_repair_multicast(
-        mut self,
-        group: SocketAddrV4,
-        interface: Ipv4Addr,
-    ) -> Result<Self, Error> {
-        if group.port() == self.socket.local_addr()?.port() {
-            return Err(Error::InvalidInput(
-                "repair multicast needs a separate port",
-            ));
-        }
-        let bind = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, group.port());
-        let repair = Self::bind_multicast_v4(bind.into(), group, interface)?;
-        self.repair = Some((group.into(), repair.socket));
-        Ok(self)
     }
 
     #[must_use]
@@ -115,13 +90,9 @@ impl UdpTransport {
     ///
     /// Returns an operating-system error if a buffer cannot be configured.
     pub fn set_buffer_sizes(&self, bytes: usize) -> Result<(), Error> {
-        for socket in
-            std::iter::once(&self.socket).chain(self.repair.iter().map(|(_, socket)| socket))
-        {
-            let socket = SockRef::from(socket);
-            socket.set_send_buffer_size(bytes)?;
-            socket.set_recv_buffer_size(bytes)?;
-        }
+        let socket = SockRef::from(&self.socket);
+        socket.set_send_buffer_size(bytes)?;
+        socket.set_recv_buffer_size(bytes)?;
         Ok(())
     }
 
@@ -180,20 +151,10 @@ impl DatagramTransport for UdpTransport {
         while sent < datagrams.len() {
             let remaining = &datagrams[sent..];
             let batch = &remaining[..remaining.len().min(SOCKET_BATCH)];
-            let (socket, count) = if let Some((group, repair)) = &self.repair {
-                let uses_repair = batch[0].destination == *group;
-                let count = batch
-                    .iter()
-                    .take_while(|datagram| (datagram.destination == *group) == uses_repair)
-                    .count();
-                (if uses_repair { repair } else { &self.socket }, count)
-            } else {
-                (&self.socket, batch.len())
-            };
-            match send_to(socket, &batch[..count]) {
+            match send_to(&self.socket, batch) {
                 Ok(written) => {
                     sent += written;
-                    if written < count {
+                    if written < batch.len() {
                         break;
                     }
                 }
@@ -225,18 +186,13 @@ impl DatagramTransport for UdpTransport {
         let capacity = max_datagram_bytes
             .checked_add(1)
             .ok_or(Error::InvalidInput("maximum datagram size is too large"))?;
-        let buffer = &mut self.receive_buffer;
-        if let Some((_, repair)) = &self.repair {
-            let primary_limit = max_datagrams.div_ceil(2);
-            receive_from(&self.socket, received, primary_limit, capacity, buffer)?;
-            let primary_full = received.len() == primary_limit;
-            receive_from(repair, received, max_datagrams, capacity, buffer)?;
-            if primary_full {
-                receive_from(&self.socket, received, max_datagrams, capacity, buffer)?;
-            }
-        } else {
-            receive_from(&self.socket, received, max_datagrams, capacity, buffer)?;
-        }
+        receive_from(
+            &self.socket,
+            received,
+            max_datagrams,
+            capacity,
+            &mut self.receive_buffer,
+        )?;
         if received.is_empty() {
             Err(Error::WouldBlock)
         } else {

@@ -64,15 +64,7 @@ pub(crate) enum Transport {
     UdpMulticast {
         group: SocketAddrV4,
         interface: Ipv4Addr,
-        repair: Option<RepairMulticast>,
     },
-}
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RepairMulticast {
-    pub(crate) group: SocketAddrV4,
-    pub(crate) interface: Ipv4Addr,
 }
 
 impl Default for Transport {
@@ -81,25 +73,11 @@ impl Default for Transport {
     }
 }
 
-impl Transport {
-    fn multicast_settings(self) -> Option<(SocketAddrV4, Ipv4Addr, Option<RepairMulticast>)> {
-        match self {
-            Self::UdpMulticast {
-                group,
-                interface,
-                repair,
-            } => Some((group, interface, repair)),
-            Self::UdpUnicast {} | Self::Tcp {} => None,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Peer {
     pub(crate) id: NodeId,
     pub(crate) address: SocketAddr,
-    pub(crate) repair_address: Option<SocketAddrV4>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,10 +273,8 @@ impl NodeConfig {
         {
             return Err("bind must use a local or wildcard address and a nonzero port".into());
         }
-        let multicast = self.transport.multicast_settings();
-        let (local_endpoint, repair_endpoint) = match multicast {
-            None => (self.bind, None),
-            Some((group, interface, repair)) => {
+        let local_endpoint = match self.transport {
+            Transport::UdpMulticast { group, interface } => {
                 if self.bind.ip() != Ipv4Addr::UNSPECIFIED || self.bind.port() != group.port() {
                     return Err("multicast bind must use 0.0.0.0 and the group port".into());
                 }
@@ -308,23 +284,12 @@ impl NodeConfig {
                 if !is_unicast(interface.into()) {
                     return Err("transport.interface must be a local unicast IPv4 address".into());
                 }
-                if let Some(repair) = repair
-                    && (!repair.group.ip().is_multicast()
-                        || repair.group.port() == 0
-                        || repair.group.port() == group.port()
-                        || !is_unicast(repair.interface.into()))
-                {
-                    return Err("repair multicast needs a group on a separate nonzero port and an explicit unicast interface".into());
-                }
-                (
-                    SocketAddrV4::new(interface, group.port()).into(),
-                    repair.map(|repair| SocketAddrV4::new(repair.interface, repair.group.port())),
-                )
+                SocketAddrV4::new(interface, group.port()).into()
             }
+            Transport::UdpUnicast {} | Transport::Tcp {} => self.bind,
         };
         let mut ids = BTreeSet::new();
         let mut addresses = BTreeSet::new();
-        let mut repair_addresses = BTreeSet::new();
         for peer in &self.peers {
             if peer.id == 0 || peer.id == self.node_id {
                 return Err("peer IDs must be nonzero and differ from node_id".into());
@@ -340,7 +305,7 @@ impl NodeConfig {
                     peer.id
                 ));
             }
-            if let Some((group, _, _)) = multicast
+            if let Transport::UdpMulticast { group, .. } = self.transport
                 && (!peer.address.is_ipv4() || peer.address.port() != group.port())
             {
                 return Err(format!(
@@ -353,20 +318,6 @@ impl NodeConfig {
             }
             if !ids.insert(peer.id) || !addresses.insert(peer.address) {
                 return Err("peer IDs and addresses must be unique".into());
-            }
-            match (repair_endpoint, peer.repair_address) {
-                (Some(local), Some(remote))
-                    if remote != local
-                        && remote.port() == local.port()
-                        && is_unicast((*remote.ip()).into())
-                        && repair_addresses.insert(remote) => {}
-                (None, None) => {}
-                _ => {
-                    return Err(format!(
-                        "peer {} must have a unique unicast repair address on the repair group port, configured only with a repair group",
-                        peer.id
-                    ));
-                }
             }
         }
         Ok(())
@@ -482,10 +433,7 @@ mod tests {
     fn loads_multicast_and_partial_timing() {
         let config: NodeConfig = toml::from_str(MULTICAST).unwrap();
         config.validate().unwrap();
-        let Transport::UdpMulticast {
-            group, interface, ..
-        } = config.transport
-        else {
+        let Transport::UdpMulticast { group, interface } = config.transport else {
             panic!("expected the configured multicast profile");
         };
         assert_eq!(group.to_string(), "239.192.0.1:9400");
@@ -498,29 +446,17 @@ mod tests {
     }
 
     #[test]
-    fn repair_multicast_requires_a_distinct_port_and_peer_repair_addresses() {
+    fn rejects_dedicated_repair_group_configuration() {
         let repair = format!(
             "{MULTICAST}\n[transport.repair]\ngroup = \"239.192.0.2:9401\"\ninterface = \"10.30.0.1\"\n"
         );
-        let config: NodeConfig = toml::from_str(&repair).unwrap();
-        assert!(config.validate().unwrap_err().contains("peer 2"));
+        assert!(toml::from_str::<NodeConfig>(&repair).is_err());
 
-        let repair = repair.replace(
+        let repair_address = MULTICAST.replace(
             "address = \"10.20.0.2:9400\"",
             "address = \"10.20.0.2:9400\", repair_address = \"10.30.0.2:9401\"",
         );
-        toml::from_str::<NodeConfig>(&repair)
-            .unwrap()
-            .validate()
-            .unwrap();
-        let same_port = repair.replace("239.192.0.2:9401", "239.192.0.2:9400");
-        assert!(
-            toml::from_str::<NodeConfig>(&same_port)
-                .unwrap()
-                .validate()
-                .unwrap_err()
-                .contains("separate nonzero port")
-        );
+        assert!(toml::from_str::<NodeConfig>(&repair_address).is_err());
     }
 
     #[test]

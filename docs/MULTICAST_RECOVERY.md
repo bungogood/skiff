@@ -16,12 +16,9 @@ voter advanced durably at only 0.07–0.08M/s. That voter made about
 0.96M/s of durable progress after the leader finished. See the
 [benchmarks](RUST_ARCHITECTURE.md#durable-bursts-with-docker-lgtm).
 
-The heartbeat retry starts from each peer's durable match, or a newer
-receipt for one retry. It can replay a window when the data is already
-received but not synced, or when a durable ACK was lost. Exact-gap
-repair and periodic retry do not share pending ranges. Periodic retry
-can also look up the same WAL entries for multiple peers before
-deduplicating them. See [`emit_appends` and `multicast_repairs`](../crates/skiff-core/src/node/replication.rs).
+The old periodic retry started from each peer's durable match, or a newer
+receipt for one retry. It could replay an entire window when data was
+already received but not synced, or when a durable ACK was lost.
 
 At 1.4M commands/s and the measured multicast encoding cost of roughly
 33 bytes/command, one copy costs about 370 Mbps of encoded data. Four
@@ -421,10 +418,11 @@ measure client socket-to-durable-ACK latency or a physical link ceiling.
 
 ## Selective repair in Skiff
 
-These comparisons used the repair-policy switch available at `b9deb94`.
-Current builds use receiver-driven recovery for plain multicast and
-periodic replay for a dedicated repair group. Remove `multicast_repair`
-from current configs. The historical switch was:
+Current builds use one receiver-driven multicast policy. A single
+requester's repair goes over UDP unicast; overlapping requests share one
+copy per missing entry on the live group.
+
+The comparisons below used the repair-policy switch available at `b9deb94`:
 
 ```toml
 [performance]
@@ -448,15 +446,14 @@ refresh a lost durable ACK only through the follower's own matched,
 durable prefix. The common-prefix search on leadership changes uses
 the existing Raft path.
 
-The watermark is the logical live frontier, rather than a socket
-receipt. For repairs, each encoded datagram carries its term and
-range in the sender queue. Backpressure does not mark a repair as
+The probe watermark includes live frames handed to the socket or explicitly
+dropped by the bounded send queue. For repairs, each encoded datagram carries
+its term and range in the sender queue. Backpressure does not mark a repair as
 sent: only the accepted prefix of the UDP batch updates the peer's
 attempt. An attempt expires after two retry heartbeat ticks once its
 whole range hits the socket, or after eight ticks without further
 handoff, so a discarded queue entry cannot suppress repair forever.
-The receiver reports its oldest gap and does not advertise a full
-bitmap. Production defaults remain at `periodic`.
+The receiver reports its oldest gap.
 
 In the 60-second, 500k/s, five-voter pause workload above, the first
 all-multicast selective build committed about 502k/s from five seconds
@@ -870,7 +867,7 @@ pending live tail even if the application offers no new commands.
 
 Live handoff already in the queue can still complete. This policy
 trades some healthy-voter throughput during catch-up for a chance
-to reduce all-voter drain; periodic repair is still the default.
+to reduce all-voter drain; periodic repair was still the default in those builds.
 A deterministic test checks both resumption after catch-up and
 expiry when the same request is repeated. The matched Venera
 experiment uses a deliberate 150 ms pause of voter 3 during the

@@ -86,8 +86,9 @@ reached disk alongside an incomplete batch, recovery can fall back to the
 verified previous header at the start of that batch.
 
 Before reusing space, recovery syncs the chosen checkpoint, invalidates the
-other slot, and syncs that invalidation. Existing version 1 data directories
-are rejected; use fresh directories. Linux uses `posix_fallocate`; macOS
+other slot, and syncs that invalidation. Only plain WAL segments are supported.
+Opening an unsupported segment stops without rewriting or deleting existing
+segments. Linux uses `posix_fallocate`; macOS
 attempts `F_PREALLOCATE` before setting segment length.
 
 For a conflict above the known commit index, the follower fences its previous
@@ -151,8 +152,8 @@ accepting it, without inflating the body. This assumes a trusted leader and
 crash faults: a successful durable ACK validates storage of the bytes, not
 LZ4 decodability. The built-in no-op application reads the headers to count
 commands and original bytes; it does not execute handlers or inflate payloads.
-The storage crate still supports its previous WAL codec. The transport crate
-retains a bounded decoder for legacy compressed batches; it emits plain frames.
+The WAL and wire each have one framing format. The LZ4 codec is used only
+inside the `SP1` command payload.
 
 [MoldUDP64]: https://www.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/moldudp64.pdf
 
@@ -277,10 +278,10 @@ Benchmark physical link bytes, committed goodput, and p99 on real nodes
 before interpreting these counts as speedup. TCP is a separate point-to-point
 baseline using the same durability and payload limits.
 
-Outbound traffic is bounded by physical datagram count and exact encoded bytes.
-Each queue item also records its logical recipient deliveries, so one multicast
-datagram can represent N peer deliveries without weakening physical queue
-limits. Empty heartbeats can be replaced under backpressure. Telemetry reports
+The outbound queue charges each datagram for encoded bytes plus queue metadata.
+It tracks logical recipient deliveries separately, so one multicast datagram
+can represent several peer deliveries. Empty heartbeats can be replaced
+under backpressure. Telemetry reports
 physical datagrams and logical deliveries separately and includes the bounded
 `skiff.transport.profile` resource attribute.
 
@@ -575,10 +576,10 @@ full receive batch and has room for more writes, it polls again without a
 Remove `wal_prepare_ahead`, `wal_queue_entries`, and `wal_group_entries` from
 older configs. The single ordered writer uses the WAL byte budgets.
 
-The runtime sends up to 64 consecutive writes as one queue item. It flushes partial submissions at the
-end of each receive or proposal turn, before polling storage, and before a
-barrier. This does not add a timer or change the WAL group limits, and staged
-entries consume the same writer credits as queued entries.
+The runtime sends up to 64 consecutive writes as one queue item. It flushes
+partial submissions at the end of each receive or proposal turn, before
+polling storage, and before a barrier. Staged entries consume the same
+writer byte credits as queued entries.
 
 Size the replication window from the desired encoded replication byte rate
 times the observed durable-ACK round trip. Size a WAL group from the desired
@@ -985,11 +986,11 @@ drops; the drop total alone cannot identify which hole drove the lag.
 
 Multicast live batches advance with quorum commit. A follower behind a
 hole can retain at most 256 nearby entries and records a gap hint for
-farther-ahead entries. It then depends on the leader's repair stream to
-advance its contiguous prefix. Periodic repair shares the paced queue
-with live data. With retry deferral disabled, three blackout trials filled
-the roughly 32 MiB queue and dropped 51k–97k frames there. The leader sent
-434–448 MB but committed only 779k–884k of 2.62M commands by the 8 s
+farther-ahead entries. It asks the leader for the missing range to
+advance its contiguous prefix. In the old periodic-repair build, repair
+shared the paced queue with live data. With retry deferral disabled, three
+blackout trials filled the roughly 32 MiB queue and dropped 51k–97k frames
+there. The leader sent 434–448 MB but committed only 779k–884k of 2.62M commands by the 8 s
 deadline. With at most one deferred tick instead of three, both trials
 completed, but last-voter finish was mixed compared with stock and leader
 egress was higher (194–224 MB versus 179–200 MB in four stock blackout
@@ -1371,20 +1372,10 @@ The multicast listener requires the IPv4 wildcard address. The interface is
 the node's local unicast IPv4 address, and the listener, group, and all IPv4
 unicast peer addresses must use the same nonzero port.
 
-Repair data uses the live group unless a separate group is configured:
-
-```toml
-[transport.repair]
-group = "239.192.0.2:9001"
-interface = "192.0.2.101"
-```
-
-Set a matching `repair_address` (for example, `"192.0.2.102:9001"`) on every
-`[[peers]]` entry. The repair socket uses the configured interface and its own
-group port. Choose a second NIC and switch path for independent data delivery.
-Both sockets still share the runtime, and point-to-point control uses the
-primary peer addresses. Losing the live group alone can be repaired on the
-second group as long as control has connectivity.
+Live appends and the overlapping portions of repair requests use the
+configured group. Control and single-requester repairs use the configured
+unicast peer addresses. A retry heartbeat probes followers for missing
+data or durable acknowledgments, even when no more proposals arrive.
 
 For the Turing Pi 2 private VLAN, see the
 [BMC VLAN setup notes](../firmware/turing-pi-2/README.md).
@@ -1473,11 +1464,8 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
 
 Use `mode = "udp-multicast"` in `[transport]` for multicast on a private
 network, or `mode = "tcp"` for point-to-point replication. Both run the
-same Raft and payload code. Plain multicast uses selective recovery;
-an explicitly configured second repair group uses periodic replay.
-Remove `performance.multicast_repair` from existing configs; the two
-topologies keep their previous defaults. The loopback example defaults to
-UDP unicast. The former `udp-multicast-tcp`
+same Raft and payload code. Multicast uses receiver-driven recovery on one
+socket. The loopback example defaults to UDP unicast. The former `udp-multicast-tcp`
 experiment is available in commit `d091bed`.
 QUIC is not implemented.
 

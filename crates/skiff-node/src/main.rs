@@ -74,13 +74,10 @@ fn run_node(
     node: Node,
     storage: impl Persistence,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut node = node
+    let node = node
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    if let Transport::UdpMulticast { repair: None, .. } = config.transport {
-        node = node.with_multicast_recovery_hold();
-    }
     let storage_mode = config.storage.as_str();
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str(), storage_mode)?;
     let (election_min, election_max) = config.election_timeout_range();
@@ -101,18 +98,6 @@ fn run_node(
     )?;
     if let Some(rate) = config.performance.udp_pace_mbps {
         runtime = runtime.with_udp_pacing(rate);
-    }
-    if let Transport::UdpMulticast {
-        repair: Some(repair),
-        ..
-    } = config.transport
-    {
-        let sources = config
-            .peers
-            .iter()
-            .filter_map(|peer| peer.repair_address.map(|address| (address.into(), peer.id)))
-            .collect();
-        runtime = runtime.with_repair_group(repair.group.into(), sources);
     }
     let duration = config.run_duration();
     let proposals = payload::pack(
@@ -166,22 +151,12 @@ fn open_transport(
             TransportProfile::UdpUnicast,
             UdpTransport::bind(config.bind)?,
         ),
-        Transport::UdpMulticast {
-            group,
-            interface,
-            repair,
-        } => {
-            let mut transport = UdpTransport::bind_multicast_v4(config.bind, group, interface)?;
-            if let Some(repair) = repair {
-                transport = transport.with_repair_multicast(repair.group, repair.interface)?;
-            }
-            (
-                TransportProfile::UdpMulticast {
-                    group: group.into(),
-                },
-                transport,
-            )
-        }
+        Transport::UdpMulticast { group, interface } => (
+            TransportProfile::UdpMulticast {
+                group: group.into(),
+            },
+            UdpTransport::bind_multicast_v4(config.bind, group, interface)?,
+        ),
     };
     if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
         transport.set_buffer_sizes(bytes.get())?;

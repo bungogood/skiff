@@ -85,28 +85,11 @@ impl Node {
         self
     }
 
-    /// Emits new entries as group sends; peer-specific sends carry control
-    /// messages and repair data.
+    /// Emits new entries as group sends and repairs gaps on receiver demand.
     #[must_use]
     pub fn with_multicast_stream(mut self) -> Self {
         self.multicast.get_or_insert_with(LiveStream::default);
         self
-    }
-
-    /// Enables receiver-driven repair and briefly holds live sends for a
-    /// progressing lagging receiver.
-    #[must_use]
-    pub fn with_multicast_recovery_hold(mut self) -> Self {
-        let live = self.multicast.get_or_insert_with(LiveStream::default);
-        live.receiver_driven = true;
-        self
-    }
-
-    #[must_use]
-    pub fn multicast_selective_repair(&self) -> bool {
-        self.multicast
-            .as_ref()
-            .is_some_and(|live| live.receiver_driven)
     }
 
     #[must_use]

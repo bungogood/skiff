@@ -262,8 +262,6 @@ pub(crate) struct Runtime<
     wire_domain: WireDomain,
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
-    repair_sources: BTreeMap<SocketAddr, NodeId>,
-    repair_group: Option<SocketAddr>,
     application: A,
     inbound: VecDeque<ReceivedDatagram>,
     inbound_appends: VecDeque<Message>,
@@ -358,8 +356,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             wire_domain,
             peers,
             sources,
-            repair_sources: BTreeMap::new(),
-            repair_group: None,
             application,
             inbound: VecDeque::new(),
             inbound_appends: VecDeque::new(),
@@ -394,16 +390,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             deferred_retries: 0,
             priority_repairs_sent: 0,
         });
-        self
-    }
-
-    pub(crate) fn with_repair_group(
-        mut self,
-        group: SocketAddr,
-        sources: BTreeMap<SocketAddr, NodeId>,
-    ) -> Self {
-        self.repair_group = Some(group);
-        self.repair_sources = sources;
         self
     }
 
@@ -571,9 +557,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.malformed_datagram();
                 continue;
             }
-            let primary_source = self.sources.get(&datagram.source);
-            let Some(&from) = primary_source.or_else(|| self.repair_sources.get(&datagram.source))
-            else {
+            let Some(&from) = self.sources.get(&datagram.source) else {
                 self.telemetry.unauthenticated_datagram();
                 continue;
             };
@@ -585,13 +569,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.malformed_datagram();
                 continue;
             };
-            if primary_source.is_none() {
-                let Message::AppendEntries { entry: Some(_), .. } = &message else {
-                    self.inbound_appends.clear();
-                    self.telemetry.malformed_datagram();
-                    continue;
-                };
-            }
             self.inbound_append_source = from;
             if let Message::AppendEntries { .. } = message {
                 saw_append = true;
@@ -953,14 +930,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         let (term, first) = batch.start_position();
         let (frame, entries) = batch.finish();
-        let range = self
-            .node
-            .multicast_selective_repair()
-            .then_some(AppendRange {
+        let range = if let TransportProfile::UdpMulticast { .. } = self.profile {
+            Some(AppendRange {
                 term,
                 first,
                 through: first + (entries as u64 - 1),
-            });
+            })
+        } else {
+            None
+        };
         match route {
             AppendRoute::Peers(peers) => self.route_unicast(
                 &peers,
@@ -1010,20 +988,20 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 "multicast append requires a multicast group",
             ));
         };
-        let (destination, kind, message) = match effect {
-            Effect::MulticastAppend(message) => (group, OutboundKind::MulticastLive, message),
+        let (kind, message) = match effect {
+            Effect::MulticastAppend(message) => (OutboundKind::MulticastLive, message),
             Effect::MulticastRepair(message) => (
-                self.repair_group.unwrap_or(group),
                 if append_kind == OutboundKind::GapRepair {
                     OutboundKind::GapRepair
                 } else {
+                    // Raft prefix search can also send data on the group.
                     OutboundKind::MulticastReplay
                 },
                 message,
             ),
             _ => unreachable!("matched a multicast effect"),
         };
-        let route = AppendRoute::Group(destination, kind);
+        let route = AppendRoute::Group(group, kind);
         if let Some((current, batch)) = pending
             && *current == route
             && batch.try_push(&message)
@@ -1389,8 +1367,8 @@ mod tests {
     };
 
     use super::{
-        MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, Outbound, OutboundKind, PACED_PRIORITY_REPAIRS,
-        PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
+        MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_PACED_OUTBOUND_BYTES, Outbound, OutboundKind,
+        PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
     };
     use crate::telemetry::Telemetry;
 
@@ -1584,6 +1562,35 @@ mod tests {
                     .contains("outbound byte limit exceeded")
             );
         }
+    }
+
+    #[test]
+    fn paced_queue_reserves_bytes_for_control_and_priority_repairs() {
+        let destination = "127.0.0.1:9102".parse().unwrap();
+        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let frame: Frame = vec![0; MAX_DATAGRAM_BYTES].into();
+        let slots = MAX_PACED_OUTBOUND_BYTES / Outbound::queued_bytes(frame.len(), 1);
+        let bulk = slots - PACED_SEND_BATCH - PACED_PRIORITY_REPAIRS;
+        for _ in 0..=bulk {
+            runtime
+                .enqueue_packet(destination, frame.clone(), OutboundKind::Append, 1)
+                .unwrap();
+        }
+        assert_eq!(runtime.outbound.len(), bulk);
+        for _ in 0..PACED_PRIORITY_REPAIRS {
+            runtime
+                .enqueue_packet(destination, frame.clone(), OutboundKind::GapRepair, 1)
+                .unwrap();
+        }
+        for _ in 0..PACED_SEND_BATCH {
+            runtime
+                .enqueue_packet(destination, frame.clone(), OutboundKind::Control, 1)
+                .unwrap();
+        }
+        assert_eq!(runtime.outbound.len(), slots);
+        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS);
+        assert_eq!(runtime.urgent_outbound, PACED_SEND_BATCH);
+        assert_eq!(runtime.outbound_bytes, slots * frame.len());
     }
 
     #[test]
@@ -1889,24 +1896,22 @@ mod tests {
     }
 
     #[test]
-    fn udp_multicast_uses_the_separate_group_for_repairs() {
+    fn udp_multicast_queues_shared_gap_repair_on_the_live_group() {
         let group = "239.192.0.1:9100".parse().unwrap();
-        let repair = "239.192.0.2:9101".parse().unwrap();
-        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group })
-            .with_repair_group(repair, BTreeMap::new());
+        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
         runtime
-            .execute_effects(VecDeque::from([
-                Effect::MulticastAppend(append(1)),
-                Effect::MulticastRepair(append(1)),
-            ]))
+            .queue_effects(
+                VecDeque::from([Effect::MulticastRepair(append(1))]),
+                None,
+                OutboundKind::GapRepair,
+            )
             .unwrap();
-        assert!(
-            runtime
-                .outbound
-                .iter()
-                .map(|item| item.destination)
-                .eq([group, repair])
-        );
+        assert_eq!(runtime.outbound.len(), 1);
+        let repair = runtime.outbound.front().unwrap();
+        assert_eq!(repair.destination, group);
+        assert!(repair.kind == OutboundKind::GapRepair);
+        assert_eq!(repair.logical_deliveries, 3);
+        assert!(repair.append_range.is_some());
     }
 
     #[test]

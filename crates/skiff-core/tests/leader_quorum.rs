@@ -79,6 +79,13 @@ fn elect(mut node: Node) -> Node {
     node
 }
 
+fn initial_durable(through: u64) -> Event {
+    Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through,
+    }
+}
+
 fn propose_durable(node: &mut Node) {
     let Effect::PersistLog {
         revision: LogRevision::INITIAL,
@@ -88,10 +95,7 @@ fn propose_durable(node: &mut Node) {
         panic!("expected the proposal to append to the initial log");
     };
     assert_eq!(entry.index, 1);
-    let effects = node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 1,
-    });
+    let effects = node.step(initial_durable(1));
     assert_eq!(node.commit_index(), 0);
     assert_eq!(
         appends(&effects)
@@ -190,13 +194,7 @@ fn byte_window_blocks_large_entries_until_durable_progress() {
         for len in [32, 32, 100, 0] {
             node.propose(vec![0; len].into()).unwrap();
         }
-        assert_eq!(
-            sent(&node.step(Event::LogDurable {
-                revision: LogRevision::INITIAL,
-                through: 4
-            })),
-            [1, 2]
-        );
+        assert_eq!(sent(&node.step(initial_durable(4))), [1, 2]);
         assert!(
             node.step(Event::Received {
                 from: 2,
@@ -266,10 +264,7 @@ fn uncommitted_bytes_allow_a_new_term_entry_past_an_inherited_suffix() {
     let Err(ProposalError::Retry(_)) = node.propose(Bytes::new()) else {
         panic!("remote durability must not release local admission credit");
     };
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 2,
-    });
+    node.step(initial_durable(2));
     assert_eq!(node.commit_index(), 2);
     node.propose(Bytes::new()).unwrap();
 }
@@ -328,10 +323,7 @@ fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
     }
 
     for (offset, through) in [1, 2].into_iter().enumerate() {
-        let effects = node.step(Event::LogDurable {
-            revision: LogRevision::INITIAL,
-            through,
-        });
+        let effects = node.step(initial_durable(through));
         assert_eq!(node.commit_index(), through);
         assert!(effects.contains(&Effect::Apply(vec![node.log()[offset].clone()])));
         assert!(
@@ -491,10 +483,7 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
     for _ in 0..8 {
         node.propose(Bytes::from_static(b"command")).unwrap();
     }
-    let first = node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 8,
-    });
+    let first = node.step(initial_durable(8));
     assert!(live_indexes(&first).eq([1, 2]));
     assert_eq!(node.commit_index(), 0);
     assert!(
@@ -537,20 +526,16 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
 }
 
 #[test]
-fn gap_repair_is_bounded_and_does_not_advance_commit() {
+fn unicast_gap_repair_is_bounded_and_does_not_advance_commit() {
     let mut node = elect(
         Node::new(1, [2, 3])
             .unwrap()
-            .with_multicast_stream()
             .with_replication_window(32u32.try_into().unwrap()),
     );
     for _ in 0..32 {
         node.propose(Bytes::from_static(&[0; 118])).unwrap();
     }
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 32,
-    });
+    node.step(initial_durable(32));
     let gap = |term, first, through| Event::Received {
         from: 2,
         message: Message::AppendGap {
@@ -562,52 +547,59 @@ fn gap_repair_is_bounded_and_does_not_advance_commit() {
     assert!(node.step(gap(2, 1, 32)).is_empty());
     assert!(node.step(gap(1, 0, 32)).is_empty());
     assert!(node.step(gap(1, 2, 33)).is_empty());
-    assert!(node.step(gap(1, 2, 32)).is_empty());
+    let repair = node.step(gap(1, 2, 32));
+    assert!(
+        appends(&repair)
+            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .eq((2..=17).map(|index| (2, index)))
+    );
     assert!(node.step(gap(1, 18, 32)).is_empty());
-    assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq(2..=17));
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 
     // Losing the repair still leaves the regular heartbeat fallback.
     let fallback = node.step(Event::HeartbeatTimeout);
-    assert!(repair_indexes(&fallback).eq(1..=32));
-    assert!(node.step(gap(1, 18, 32)).is_empty());
-    assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq(18..=32));
+    assert!(
+        appends(&fallback)
+            .filter_map(|(peer, _, entry)| (peer == 2).then_some(entry?.index))
+            .eq(1..=32)
+    );
+    let retry = node.step(gap(1, 18, 32));
+    assert!(
+        appends(&retry)
+            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .eq((18..=32).map(|index| (2, index)))
+    );
 }
 
 #[test]
-fn plain_gap_repair_is_byte_bounded_even_for_empty_entries() {
+fn unicast_gap_repair_is_byte_bounded_even_for_empty_entries() {
     let entries = 300u32;
     let through = u64::from(entries);
     let mut node = elect(
         Node::new(1, [2, 3])
             .unwrap()
-            .with_multicast_stream()
             .with_replication_window(entries.try_into().unwrap()),
     );
     for _ in 0..entries {
         node.propose(Bytes::new()).unwrap();
     }
-    let live = node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through,
+    let live = node.step(initial_durable(through));
+    assert_eq!(appends(&live).count(), 2 * entries as usize);
+    let repairs = node.step(Event::Received {
+        from: 2,
+        message: Message::AppendGap {
+            term: 1,
+            first: 1,
+            through,
+        },
     });
-    assert!(live_indexes(&live).eq(1..=through));
-
-    assert!(
-        node.step(Event::Received {
-            from: 2,
-            message: Message::AppendGap {
-                term: 1,
-                first: 1,
-                through,
-            },
-        })
-        .is_empty()
-    );
-    let repairs = node.step(Event::FlushRepairs);
     // Even an empty entry costs ten bytes: 204 fit, but 205 exceed 2 KiB.
-    assert!(repair_indexes(&repairs).eq(1..=204));
+    assert!(
+        appends(&repairs)
+            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .eq((1..=204).map(|index| (2, index)))
+    );
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 }
@@ -624,10 +616,7 @@ fn gap_repair_keeps_the_missing_suffix_after_a_durable_ack() {
         for _ in 0..8 {
             node.propose(Bytes::new()).unwrap();
         }
-        node.step(Event::LogDurable {
-            revision: LogRevision::INITIAL,
-            through: 8,
-        });
+        node.step(initial_durable(8));
         node.step(Event::Received {
             from: 2,
             message: Message::AppendResponse {
@@ -647,16 +636,17 @@ fn gap_repair_keeps_the_missing_suffix_after_a_durable_ack() {
         };
         assert!(node.step(gap(1, 3)).is_empty());
         let effects = node.step(gap(2, 6));
-        if multicast {
+        let repairs = if multicast {
             assert!(effects.is_empty());
-            assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq(4..=6));
+            node.step(Event::FlushRepairs)
         } else {
-            assert!(
-                appends(&effects)
-                    .filter_map(|(_, _, entry)| entry.map(|entry| entry.index))
-                    .eq(4..=6)
-            );
-        }
+            effects
+        };
+        assert!(
+            appends(&repairs)
+                .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+                .eq((4..=6).map(|index| (2, index)))
+        );
         assert_eq!(node.peer_match_index(2), Some(3));
         assert_eq!(node.commit_index(), 3);
     }
@@ -674,10 +664,10 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
         for _ in 0..4 {
             node.propose(Bytes::new()).unwrap();
         }
-        let live = node.step(Event::LogDurable {
-            revision: LogRevision::INITIAL,
-            through: 4,
-        });
+        let live = node.step(initial_durable(4));
+        if multicast {
+            node.live_send_resolved(1, 4);
+        }
         let mut repairs = Vec::new();
         for from in 2..=9 {
             repairs.extend(node.step(Event::Received {
@@ -694,7 +684,23 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
         if multicast {
             assert!(live_indexes(&live).eq(1..=4));
             assert!(repair_indexes(&repairs).eq(2..=3));
-            assert!(repair_indexes(&fallback).eq(1..=4));
+            assert!(repair_indexes(&fallback).next().is_none());
+            assert_eq!(
+                fallback
+                    .iter()
+                    .filter(|effect| {
+                        let Effect::Send {
+                            message: Message::AppendProbe { term, through },
+                            ..
+                        } = effect
+                        else {
+                            return false;
+                        };
+                        *term == 1 && *through == 4
+                    })
+                    .count(),
+                8
+            );
             for effects in [&live, &repairs, &fallback] {
                 assert!(appends(effects).all(|(_, _, entry)| entry.is_none()));
             }
@@ -724,14 +730,11 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
 
 #[test]
 fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request() {
-    let mut node = elect(Node::new(1, 2..=5).unwrap().with_multicast_recovery_hold());
+    let mut node = elect(Node::new(1, 2..=5).unwrap().with_multicast_stream());
     for _ in 0..8 {
         node.propose(Bytes::new()).unwrap();
     }
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 8,
-    });
+    node.step(initial_durable(8));
     let gap = |from, first, through| Event::Received {
         from,
         message: Message::AppendGap {
@@ -757,16 +760,51 @@ fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request()
 }
 
 #[test]
+fn selective_repair_limits_both_entry_count_and_bytes() {
+    let through = 4_100u32;
+    // Empty entries hit the 4,096-entry cap; 128-byte charges hit 192 KiB first.
+    for (command, expected) in [
+        (Bytes::new(), 4_096),
+        (Bytes::from_static(&[0; 118]), 1_536),
+    ] {
+        let mut node = elect(
+            Node::new(1, [2, 3])
+                .unwrap()
+                .with_multicast_stream()
+                .with_replication_window(through.try_into().unwrap()),
+        );
+        for _ in 0..through {
+            node.propose(command.clone()).unwrap();
+        }
+        let live = node.step(initial_durable(through.into()));
+        assert!(live_indexes(&live).eq(1..=u64::from(through)));
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendGap {
+                term: 1,
+                first: 1,
+                through: through.into(),
+            },
+        });
+        let repair = node.step(Event::FlushRepairs);
+        assert!(
+            appends(&repair)
+                .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+                .eq((1..=expected).map(|index| (2, index)))
+        );
+        assert_eq!(node.peer_match_index(2), Some(0));
+        assert_eq!(node.commit_index(), 0);
+    }
+}
+
+#[test]
 fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
     for recovered in [false, true] {
-        let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());
+        let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_stream());
         for _ in 0..40 {
             node.propose(Bytes::new()).unwrap();
         }
-        let local = node.step(Event::LogDurable {
-            revision: LogRevision::INITIAL,
-            through: 40,
-        });
+        let local = node.step(initial_durable(40));
         assert!(live_indexes(&local).eq(1..=8));
         let ack = |from, match_index| Event::Received {
             from,
@@ -817,14 +855,11 @@ fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
 
 #[test]
 fn recovery_probe_advertises_only_resolved_live_sends() {
-    let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());
+    let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_stream());
     for _ in 0..8 {
         node.propose(Bytes::new()).unwrap();
     }
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 8,
-    });
+    node.step(initial_durable(8));
     let watermarks = |node: &mut Node| {
         node.step(Event::HeartbeatTimeout)
             .into_iter()
@@ -851,14 +886,11 @@ fn recovery_probe_advertises_only_resolved_live_sends() {
 
 #[test]
 fn selective_retry_waits_for_the_socket_batch_and_has_a_queue_deadline() {
-    let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());
+    let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_stream());
     for _ in 0..8 {
         node.propose(Bytes::new()).unwrap();
     }
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 8,
-    });
+    node.step(initial_durable(8));
     let request = |node: &mut Node| {
         node.step(Event::Received {
             from: 2,
@@ -893,7 +925,7 @@ fn selective_retry_waits_for_the_socket_batch_and_has_a_queue_deadline() {
 }
 
 #[test]
-fn multicast_gap_repair_merges_overlaps_without_filling_unrequested_ranges() {
+fn multicast_gap_repair_shares_only_overlaps_without_filling_unrequested_ranges() {
     let mut node = elect(
         Node::new(1, 2..=5)
             .unwrap()
@@ -903,10 +935,7 @@ fn multicast_gap_repair_merges_overlaps_without_filling_unrequested_ranges() {
     for _ in 0..10 {
         node.propose(Bytes::new()).unwrap();
     }
-    let live = node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 10,
-    });
+    let live = node.step(initial_durable(10));
     assert!(live_indexes(&live).eq(1..=10));
 
     for (from, first, through) in [(2, 1, 4), (3, 2, 3), (4, 4, 5), (5, 8, 9)] {
@@ -922,7 +951,13 @@ fn multicast_gap_repair_merges_overlaps_without_filling_unrequested_ranges() {
             .is_empty()
         );
     }
-    assert!(repair_indexes(&node.step(Event::FlushRepairs)).eq((1..=5).chain(8..=9)));
+    let repairs = node.step(Event::FlushRepairs);
+    assert!(repair_indexes(&repairs).eq(2..=4));
+    assert!(
+        appends(&repairs)
+            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .eq([(2, 1), (4, 5), (5, 8), (5, 9)])
+    );
 }
 
 #[test]
@@ -952,10 +987,7 @@ fn inherited_suffix_does_not_block_a_new_terms_live_window() {
     for _ in 0..3 {
         node.propose(Bytes::new()).unwrap();
     }
-    let first = node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 7,
-    });
+    let first = node.step(initial_durable(7));
     assert!(live_indexes(&first).eq([5, 6]));
     assert_eq!(node.commit_index(), 0);
 }
@@ -981,7 +1013,7 @@ fn selective_repair_keeps_raft_prefix_search_after_election() {
             },
         )
         .unwrap()
-        .with_multicast_recovery_hold(),
+        .with_multicast_stream(),
     );
     let term = node.hard_state().current_term;
     let reject = node.step(Event::Received {
@@ -1116,10 +1148,7 @@ fn a_receipt_only_skips_a_prefix_for_one_retry() {
     for _ in 0..3 {
         node.propose(Bytes::from_static(b"command")).unwrap();
     }
-    node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 3,
-    });
+    node.step(initial_durable(3));
 
     for (term, through) in [(1, 2), (1, 4), (2, 3)] {
         assert!(
@@ -1187,10 +1216,7 @@ fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
     for _ in 0..20 {
         node.propose(Bytes::from_static(b"command")).unwrap();
     }
-    let initial = node.step(Event::LogDurable {
-        revision: LogRevision::INITIAL,
-        through: 20,
-    });
+    let initial = node.step(initial_durable(20));
     assert!(
         appends(&initial)
             .map(|(peer, _, entry)| (entry.unwrap().index, peer))

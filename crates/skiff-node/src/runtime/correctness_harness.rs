@@ -39,18 +39,14 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::with_profile(TransportProfile::UdpUnicast, None)
+        Self::with_profile(TransportProfile::UdpUnicast)
     }
 
-    fn with_profile(profile: TransportProfile, repair: Option<SocketAddr>) -> Self {
-        Self::with_voters(&NODE_IDS, profile, repair)
+    fn with_profile(profile: TransportProfile) -> Self {
+        Self::with_voters(&NODE_IDS, profile)
     }
 
-    fn with_voters(
-        voters: &[NodeId],
-        profile: TransportProfile,
-        repair: Option<SocketAddr>,
-    ) -> Self {
+    fn with_voters(voters: &[NodeId], profile: TransportProfile) -> Self {
         let network = SimulatedNetwork::default();
         let addresses: BTreeMap<NodeId, SocketAddr> = voters
             .iter()
@@ -68,17 +64,8 @@ impl Harness {
                     storage.recovered_state().unwrap(),
                 )
                 .unwrap();
-                let node = if let (TransportProfile::UdpMulticast { .. }, None) = (profile, repair)
-                {
-                    node.with_multicast_recovery_hold()
-                } else {
-                    node
-                };
                 let mut transport = network.bind(addresses[&id]).unwrap();
                 if let TransportProfile::UdpMulticast { group } = profile {
-                    transport.join_multicast(group).unwrap();
-                }
-                if let Some(group) = repair {
                     transport.join_multicast(group).unwrap();
                 }
                 let runtime = Runtime::new(
@@ -93,11 +80,6 @@ impl Harness {
                     Telemetry::default(),
                 )
                 .unwrap();
-                let runtime = if let Some(group) = repair {
-                    runtime.with_repair_group(group, BTreeMap::new())
-                } else {
-                    runtime
-                };
                 (id, runtime)
             })
             .collect();
@@ -119,6 +101,36 @@ impl Harness {
             .get_mut(&id)
             .unwrap()
             .deliver(Event::HeartbeatTimeout)
+    }
+
+    fn solicit_multicast_repairs(&mut self) {
+        self.heartbeat(1).unwrap();
+        let mut saw_probe = false;
+        for frame in self.pending() {
+            match frame.message {
+                Message::AppendProbe { .. } => saw_probe = true,
+                Message::AppendEntries { entry: None, .. } => {}
+                _ => panic!("expected only multicast retry control traffic"),
+            }
+            self.network.deliver(frame.id).unwrap();
+        }
+        assert!(saw_probe);
+        for id in self
+            .addresses
+            .keys()
+            .copied()
+            .filter(|&id| id != 1)
+            .collect::<Vec<_>>()
+        {
+            self.poll(id).unwrap();
+        }
+        // Deliver feedback in the same receive turn so overlapping gaps
+        // can be served by a single group transmission.
+        for frame in self.pending() {
+            assert_eq!(frame.to, 1);
+            self.network.deliver(frame.id).unwrap();
+        }
+        self.poll(1).unwrap();
     }
 
     fn propose(&mut self, id: NodeId, command: &'static [u8]) -> Result<(), RuntimeError> {
@@ -412,11 +424,9 @@ fn restarted_leader_commits_a_prior_term_entry_only_after_a_current_term_entry()
 }
 
 #[test]
-fn losing_the_live_group_still_allows_repair_group_commit() {
+fn losing_the_live_frame_at_every_follower_recovers_on_the_same_group() {
     let group = "239.192.0.1:19100".parse().unwrap();
-    let repair_group = "239.192.0.2:19104".parse().unwrap();
-    let mut harness =
-        Harness::with_profile(TransportProfile::UdpMulticast { group }, Some(repair_group));
+    let mut harness = Harness::with_profile(TransportProfile::UdpMulticast { group });
     harness.elect_one().unwrap();
     harness.propose(1, b"lost on the live stream").unwrap();
 
@@ -426,16 +436,21 @@ fn losing_the_live_group_still_allows_repair_group_commit() {
     harness.network.drop_datagram(live[0].id).unwrap();
     assert_eq!(harness.nodes[&1].node.commit_index(), 0);
 
-    harness.heartbeat(1).unwrap();
+    harness.solicit_multicast_repairs();
     let repair = harness.network.pending();
     assert_eq!(repair.len(), 1);
-    assert_eq!(repair[0].destination, repair_group);
+    assert_eq!(repair[0].destination, group);
     assert_eq!(repair[0].bytes, live[0].bytes);
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
+    assert_eq!(harness.nodes[&2].node.durable_index(), 0);
+    assert_eq!(harness.nodes[&3].node.durable_index(), 0);
     harness.network.deliver(repair[0].id).unwrap();
     harness.poll(2).unwrap();
     harness.poll(3).unwrap();
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.durable_index(), 1);
+        assert_eq!(runtime.node.commit_index(), 1);
         assert_eq!(runtime.node.applied_index(), 1);
     }
 }
@@ -443,14 +458,9 @@ fn losing_the_live_group_still_allows_repair_group_commit() {
 #[test]
 fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
     let group = "239.192.0.1:19100".parse().unwrap();
-    let repair_group = "239.192.0.2:19104".parse().unwrap();
     let voters = [1, 2, 3, 4, 5];
-    for (repair, missed) in [None, Some(repair_group)]
-        .into_iter()
-        .flat_map(|mode| (1..=4).map(move |missed| (mode, missed)))
-    {
-        let mut harness =
-            Harness::with_voters(&voters, TransportProfile::UdpMulticast { group }, repair);
+    for missed in 1..=4 {
+        let mut harness = Harness::with_voters(&voters, TransportProfile::UdpMulticast { group });
         harness.campaign(1).unwrap();
         harness.drain().unwrap();
         assert_eq!(harness.nodes[&1].node.role(), Role::Leader);
@@ -481,33 +491,23 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
         }
 
         // No subsequent proposal is needed to reveal the missing final entry.
-        harness.heartbeat(1).unwrap();
-        if repair.is_none() {
-            let probes = harness.network.pending();
-            assert!(probes.iter().all(|packet| packet.destination != group));
-            for packet in probes {
-                harness.network.deliver(packet.id).unwrap();
-            }
-            for id in &voters[1..] {
-                harness.poll(*id).unwrap();
-            }
-            for packet in harness.network.pending() {
-                harness.network.deliver(packet.id).unwrap();
-            }
-            harness.poll(1).unwrap();
-        }
-        let repair_destination = if repair.is_none() && missed == 1 {
+        harness.solicit_multicast_repairs();
+        let repair_destination = if missed == 1 {
             harness.addresses[&5]
         } else {
-            repair.unwrap_or(group)
+            group
         };
         let repairs: Vec<_> = harness
             .network
             .pending()
             .into_iter()
-            .filter(|packet| packet.destination == repair_destination)
+            .filter(|packet| {
+                let (first, _) = protocol::decode_packet(packet.bytes.clone()).unwrap();
+                appended_entry(&first).is_some()
+            })
             .collect();
         assert_eq!(repairs.len(), 1, "only one repair copy is needed");
+        assert_eq!(repairs[0].destination, repair_destination);
         harness.network.drop_datagram(repairs[0].id).unwrap();
         harness.drain().unwrap();
         assert_eq!(
@@ -517,11 +517,10 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
 
         harness.heartbeat(1).unwrap();
         harness.drain().unwrap();
-        if repair.is_none() {
-            harness.heartbeat(1).unwrap();
-            harness.drain().unwrap();
-        }
+        harness.heartbeat(1).unwrap();
+        harness.drain().unwrap();
         for runtime in harness.nodes.values() {
+            assert_eq!(runtime.node.durable_index(), 1);
             assert_eq!(runtime.node.commit_index(), 1);
             assert_eq!(runtime.node.applied_index(), 1);
         }
@@ -532,7 +531,7 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
 fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
     let voters = [1, 2, 3, 4, 5];
     let group = "239.192.0.1:19100".parse().unwrap();
-    let mut harness = Harness::with_voters(&voters, TransportProfile::UdpMulticast { group }, None);
+    let mut harness = Harness::with_voters(&voters, TransportProfile::UdpMulticast { group });
     harness.campaign(1).unwrap();
     harness.drain().unwrap();
     harness.propose(1, b"lost ACK").unwrap();
@@ -547,10 +546,13 @@ fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
     }
     assert_eq!(harness.nodes[&1].node.commit_index(), 0);
     harness.heartbeat(1).unwrap();
-    let control = harness.network.pending();
-    assert!(control.iter().all(|packet| packet.destination != group));
-    for packet in control {
-        harness.network.deliver(packet.id).unwrap();
+    for frame in harness.pending() {
+        let (Message::AppendProbe { .. } | Message::AppendEntries { entry: None, .. }) =
+            frame.message
+        else {
+            panic!("a lost durable ACK should not trigger data replay");
+        };
+        harness.network.deliver(frame.id).unwrap();
     }
     for id in &voters[1..] {
         harness.poll(*id).unwrap();
@@ -571,9 +573,7 @@ fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
 fn lost_multicast_range_is_repaired_in_one_packet_and_commits_after_delivery() {
     let entries = u64::from(Node::DEFAULT_REPLICATION_WINDOW.get());
     let group = "239.192.0.1:19100".parse().unwrap();
-    let repair_group = "239.192.0.2:19104".parse().unwrap();
-    let mut harness =
-        Harness::with_profile(TransportProfile::UdpMulticast { group }, Some(repair_group));
+    let mut harness = Harness::with_profile(TransportProfile::UdpMulticast { group });
     harness.elect_one().unwrap();
     for _ in 0..entries {
         harness.propose(1, &[0x5a; 32]).unwrap();
@@ -585,10 +585,10 @@ fn lost_multicast_range_is_repaired_in_one_packet_and_commits_after_delivery() {
     assert_eq!(harness.nodes[&1].node.durable_index(), entries);
     assert_eq!(harness.nodes[&1].node.commit_index(), 0);
 
-    harness.heartbeat(1).unwrap();
+    harness.solicit_multicast_repairs();
     let repair = harness.network.pending();
     assert_eq!(repair.len(), 1);
-    assert_eq!(repair[0].destination, repair_group);
+    assert_eq!(repair[0].destination, group);
     let (first, rest) = protocol::decode_packet(repair[0].bytes.clone()).unwrap();
     assert!(
         std::iter::once(first)
@@ -598,16 +598,24 @@ fn lost_multicast_range_is_repaired_in_one_packet_and_commits_after_delivery() {
     );
     harness.network.drop_datagram(repair[0].id).unwrap();
     assert_eq!(harness.nodes[&1].node.commit_index(), 0);
-    harness.heartbeat(1).unwrap();
+    harness.solicit_multicast_repairs();
+    assert!(
+        harness.network.pending().is_empty(),
+        "retry waits for the handoff deadline"
+    );
+    harness.solicit_multicast_repairs();
     let retry = harness.network.pending();
     assert_eq!(retry.len(), 1);
-    assert_eq!(retry[0].destination, repair_group);
+    assert_eq!(retry[0].destination, group);
     assert_eq!(retry[0].bytes, repair[0].bytes);
+    assert_eq!(harness.nodes[&1].node.commit_index(), 0);
     harness.network.deliver(retry[0].id).unwrap();
     harness.poll(2).unwrap();
     harness.poll(3).unwrap();
     harness.drain().unwrap();
     for runtime in harness.nodes.values() {
+        assert_eq!(runtime.node.durable_index(), entries);
+        assert_eq!(runtime.node.commit_index(), entries);
         assert_eq!(runtime.node.applied_index(), entries);
     }
 }

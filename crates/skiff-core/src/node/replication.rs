@@ -136,9 +136,8 @@ impl PeerProgress {
 
 #[derive(Debug, Default)]
 pub(super) struct LiveStream {
-    pub(super) receiver_driven: bool,
-    // Inherited entries are repaired by unicast. A leader must be able to send
-    // a current-term entry even if its inherited suffix exceeds a window.
+    // A leader must be able to send a current-term entry even if its
+    // inherited suffix exceeds a window.
     start: LogIndex,
     sent: LogIndex,
     resolved_live: LogIndex,
@@ -306,11 +305,7 @@ impl Node {
                 }
             }));
         }
-        if self
-            .multicast
-            .as_ref()
-            .is_some_and(|live| live.receiver_driven)
-        {
+        if self.multicast.is_some() {
             // A lease can expire while the leader has nothing new to persist.
             self.replicate_all(Replicate::New, &mut effects);
         }
@@ -430,10 +425,7 @@ impl Node {
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
         if entry.is_none()
             && let RoleState::Follower(Some(progress)) = &mut self.role
-            && !self
-                .multicast
-                .as_ref()
-                .is_some_and(|live| live.receiver_driven)
+            && self.multicast.is_none()
         {
             // A keepalive gives a new chance to ask for a gap if the
             // previous request or repair was lost.
@@ -591,15 +583,10 @@ impl Node {
         if term != self.hard_state.current_term || first == 0 || first > through {
             return Vec::new();
         }
-        let multicast_sent = self.multicast.as_ref().map_or(0, |live| {
-            let sent = live.sent_through();
-            if live.receiver_driven {
-                sent.max(live.start)
-            } else {
-                sent
-            }
-        });
-        let receiver_driven = self.multicast_selective_repair();
+        let multicast_sent = self
+            .multicast
+            .as_ref()
+            .map(|live| live.sent_through().max(live.start));
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
         };
@@ -607,16 +594,16 @@ impl Node {
             return Vec::new();
         };
         if progress.probe_previous.is_some()
-            || (!receiver_driven && progress.repaired_gap_this_tick)
+            || (multicast_sent.is_none() && progress.repaired_gap_this_tick)
             || through <= progress.match_index
-            || through > progress.sent_through.max(multicast_sent)
+            || through > progress.sent_through.max(multicast_sent.unwrap_or(0))
         {
             return Vec::new();
         }
         // A durable ACK can overtake a gap request. Keep its missing suffix
         // and spend the repair budget only above the confirmed prefix.
         let first = first.max(progress.match_index + 1);
-        if receiver_driven {
+        if let Some(multicast_sent) = multicast_sent {
             let prefix = first - 1;
             if progress
                 .recovery_prefix
@@ -662,10 +649,6 @@ impl Node {
         let capped = self
             .log
             .window_tip(first - 1, through, MAX_GAP_REPAIR_BYTES);
-        if self.multicast.is_some() {
-            progress.pending_gap = Some((first, capped));
-            return Vec::new();
-        }
         (first..=capped)
             .map(|index| Self::append_effect(&self.log, term, follower, index - 1, Some(index)))
             .collect()
@@ -683,14 +666,12 @@ impl Node {
             if let Some((first, through)) = progress.pending_gap.take()
                 && through > progress.match_index
             {
-                if live.receiver_driven {
-                    progress.sent_through = progress.sent_through.max(through);
-                    progress.repair = Some(RepairAttempt {
-                        through,
-                        handed_through: first - 1,
-                        ticks: 0,
-                    });
-                }
+                progress.sent_through = progress.sent_through.max(through);
+                progress.repair = Some(RepairAttempt {
+                    through,
+                    handed_through: first - 1,
+                    ticks: 0,
+                });
                 ranges.push((
                     first.saturating_sub(1).max(progress.match_index),
                     through,
@@ -700,15 +681,7 @@ impl Node {
         }
         let mut effects = Vec::new();
         let term = self.hard_state.current_term;
-        if live.receiver_driven {
-            Self::emit_selective_ranges(&self.log, term, live, &ranges, &mut effects);
-        } else {
-            let mut shared: Vec<_> = ranges
-                .into_iter()
-                .map(|(after, through, _)| (after, through))
-                .collect();
-            Self::emit_multicast_ranges(&self.log, term, live, &mut shared, &mut effects);
-        }
+        Self::emit_selective_ranges(&self.log, term, live, &ranges, &mut effects);
         effects
     }
 
@@ -947,7 +920,6 @@ impl Node {
         self.log.inherited_index = self.last_log_index();
         if let Some(live) = &mut self.multicast {
             *live = LiveStream {
-                receiver_driven: live.receiver_driven,
                 start: durable,
                 ..LiveStream::default()
             };
@@ -1020,14 +992,10 @@ impl Node {
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
-                let watermark = if live.receiver_driven {
-                    available.min(live.start.max(live.resolved_live))
-                } else {
-                    available
-                };
+                let watermark = available.min(live.start.max(live.resolved_live));
                 let mut ranges = Vec::new();
                 for (&peer, progress) in peers {
-                    if live.receiver_driven && progress.probe_previous.is_none() {
+                    if progress.probe_previous.is_none() {
                         effects.push(Effect::SendKeepalive {
                             recipient: peer,
                             message: Self::append_message(
@@ -1066,10 +1034,8 @@ impl Node {
                     .window_tip(base, available.min(base.saturating_add(window)), bytes);
             let after = live.sent.max(live.start);
             let mut recovering = false;
-            if live.receiver_driven {
-                for peer in peers.values_mut() {
-                    recovering |= peer.hold_live(after, window);
-                }
+            for peer in peers.values_mut() {
+                recovering |= peer.hold_live(after, window);
             }
             if after < through && !recovering {
                 for index in (after + 1)..=through {
