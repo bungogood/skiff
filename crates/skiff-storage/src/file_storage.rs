@@ -38,7 +38,7 @@ impl FileStorage {
         } else {
             HardStateStore::open(&directory)?
         };
-        let wal = SegmentedWal::open_indexed(&directory, config)?;
+        let wal = SegmentedWal::open(&directory, config)?;
         if !initialized {
             publish_manifest(&directory)?;
         }

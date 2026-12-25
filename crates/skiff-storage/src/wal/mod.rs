@@ -47,19 +47,13 @@ pub struct SegmentedWal {
 }
 
 impl SegmentedWal {
-    /// Opens an existing WAL or creates its first preallocated segment.
+    /// Opens a WAL and builds its sparse index, or creates its first segment.
     ///
     /// # Errors
     ///
     /// Returns an error when configuration is invalid, storage operations fail,
     /// or an existing segment fails format, checksum, or continuity validation.
-    pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<(Self, Vec<Entry>), Error> {
-        let wal = Self::open_indexed(directory, config)?;
-        let entries = wal.entries(1..wal.durable_index.saturating_add(1))?;
-        Ok((wal, entries))
-    }
-
-    pub(crate) fn open_indexed(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
+    pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
         let config = config.validate()?;
         let directory = directory.as_ref().to_path_buf();
         fs::create_dir_all(&directory)?;
@@ -90,7 +84,12 @@ impl SegmentedWal {
         Ok(wal)
     }
 
-    pub(crate) fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
+    /// Reads an explicit half-open range of appended entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range is out of bounds or the records cannot be read.
+    pub fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
         let mut entries = Vec::new();
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -516,7 +515,7 @@ mod tests {
             let dir = tempdir().unwrap();
             let prefix = [entry(1, 1)];
             let batch = [entry(2, 1), entry(3, 1)];
-            let (mut wal, _) = SegmentedWal::open(dir.path(), config()).unwrap();
+            let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
             wal.append_batch(&prefix).unwrap();
             wal.sync().unwrap();
             assert_eq!(wal.active.generation, 1);
@@ -540,7 +539,10 @@ mod tests {
             }
             drop(wal);
 
-            let (mut wal, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+            let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
+            let recovered = wal
+                .entries(1..wal.durable_index().saturating_add(1))
+                .unwrap();
             if written == 7 {
                 assert_eq!(recovered, [&prefix[..], &batch[..]].concat());
             } else {
@@ -550,7 +552,10 @@ mod tests {
                 wal.append_batch(&[entry(2, 2)]).unwrap();
                 wal.sync().unwrap();
                 drop(wal);
-                let (_, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+                let wal = SegmentedWal::open(dir.path(), config()).unwrap();
+                let recovered = wal
+                    .entries(1..wal.durable_index().saturating_add(1))
+                    .unwrap();
                 assert_eq!(recovered, [entry(1, 1), entry(2, 2)]);
             }
         }
@@ -560,7 +565,7 @@ mod tests {
     fn a_torn_replacement_cannot_republish_valid_records_from_the_old_suffix() {
         let dir = tempdir().unwrap();
         let old = [entry(1, 1), entry(2, 1)];
-        let (mut wal, _) = SegmentedWal::open(dir.path(), config()).unwrap();
+        let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
         wal.append_batch(&old).unwrap();
         wal.sync().unwrap();
         drop(wal);
@@ -568,8 +573,9 @@ mod tests {
         let offset = format::SEGMENT_HEADER_BYTES + u64::from(record_len(&old[0]).unwrap());
         let cut = truncate::plan(dir.path(), 0, offset, 1).unwrap();
         truncate::publish(dir.path(), cut).unwrap();
-        let (mut wal, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
-        assert_eq!(recovered, old[..1]);
+        let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
+        assert_eq!(wal.entries(1..2).unwrap(), old[..1]);
+        assert_eq!(wal.durable_index(), 1);
 
         let replacement = entry(2, 2);
         wal.append_batch(std::slice::from_ref(&replacement))
@@ -587,13 +593,17 @@ mod tests {
         persist_image_header(&mut wal, header);
         drop(wal);
 
-        let (mut wal, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
-        assert_eq!(recovered, old[..1]);
+        let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
+        assert_eq!(wal.entries(1..2).unwrap(), old[..1]);
+        assert_eq!(wal.durable_index(), 1);
         wal.append_batch(std::slice::from_ref(&replacement))
             .unwrap();
         wal.sync().unwrap();
         drop(wal);
-        let (_, recovered) = SegmentedWal::open(dir.path(), config()).unwrap();
+        let wal = SegmentedWal::open(dir.path(), config()).unwrap();
+        let recovered = wal
+            .entries(1..wal.durable_index().saturating_add(1))
+            .unwrap();
         assert_eq!(recovered, [old[0].clone(), replacement]);
     }
 }

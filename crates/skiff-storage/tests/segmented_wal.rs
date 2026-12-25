@@ -24,13 +24,16 @@ fn entry(index: u64, bytes: usize) -> Entry {
 fn recovers_synced_entries_in_order() {
     let directory = TempDir::new().unwrap();
     {
-        let (mut wal, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();
-        assert!(recovered.is_empty());
+        let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
+        assert_eq!(wal.durable_index(), 0);
         wal.append_batch(&[entry(1, 100), entry(2, 200)]).unwrap();
         assert_eq!(wal.sync().unwrap(), 2);
     }
 
-    let (wal, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let wal = SegmentedWal::open(directory.path(), config()).unwrap();
+    let recovered = wal
+        .entries(1..wal.durable_index().saturating_add(1))
+        .unwrap();
     assert_eq!(recovered, vec![entry(1, 100), entry(2, 200)]);
     assert_eq!(wal.last_index(), 2);
     assert_eq!(wal.durable_index(), 2);
@@ -40,13 +43,13 @@ fn recovers_synced_entries_in_order() {
 fn discards_written_but_unsynced_tail() {
     let directory = TempDir::new().unwrap();
     {
-        let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+        let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
         wal.append_batch(&[entry(1, 100), entry(2, 100)]).unwrap();
         assert_eq!(wal.durable_index(), 0);
     }
 
-    let (mut wal, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();
-    assert!(recovered.is_empty());
+    let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
+    assert_eq!(wal.durable_index(), 0);
     assert_eq!(wal.last_index(), 0);
     wal.append_batch(&[entry(1, 50)]).unwrap();
     wal.sync().unwrap();
@@ -57,7 +60,7 @@ fn synced_data_without_a_new_header_does_not_extend_the_recovered_prefix() {
     let directory = TempDir::new().unwrap();
     let published = vec![entry(1, 100), entry(2, 200)];
     {
-        let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+        let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
         wal.append_batch(&published).unwrap();
         assert_eq!(wal.sync().unwrap(), 2);
         wal.append_batch(&[entry(3, 150), entry(4, 250)]).unwrap();
@@ -71,7 +74,10 @@ fn synced_data_without_a_new_header_does_not_extend_the_recovered_prefix() {
             .unwrap();
     }
 
-    let (wal, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let wal = SegmentedWal::open(directory.path(), config()).unwrap();
+    let recovered = wal
+        .entries(1..wal.durable_index().saturating_add(1))
+        .unwrap();
     assert_eq!(recovered, published);
     assert_eq!(wal.durable_index(), 2);
 }
@@ -79,7 +85,7 @@ fn synced_data_without_a_new_header_does_not_extend_the_recovered_prefix() {
 #[test]
 fn segment_is_preallocated_to_configured_size() {
     let directory = TempDir::new().unwrap();
-    let (_wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let _wal = SegmentedWal::open(directory.path(), config()).unwrap();
     let path = directory.path().join("segment-00000000000000000000.wal");
 
     assert_eq!(path.metadata().unwrap().len(), config().segment_bytes);
@@ -90,7 +96,7 @@ fn rotates_small_segments_and_recovers_across_them() {
     let directory = TempDir::new().unwrap();
     let expected: Vec<_> = (1..=12).map(|index| entry(index, 1_500)).collect();
     {
-        let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+        let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
         wal.append_batch(&expected).unwrap();
         wal.sync().unwrap();
         assert!(
@@ -101,14 +107,17 @@ fn rotates_small_segments_and_recovers_across_them() {
         );
     }
 
-    let (_, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let wal = SegmentedWal::open(directory.path(), config()).unwrap();
+    let recovered = wal
+        .entries(1..wal.durable_index().saturating_add(1))
+        .unwrap();
     assert_eq!(recovered, expected);
 }
 
 #[test]
 fn rejects_non_contiguous_batches() {
     let directory = TempDir::new().unwrap();
-    let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
 
     let error = wal.append_batch(&[entry(2, 16)]).unwrap_err();
     let Error::NonContiguous {
@@ -123,7 +132,7 @@ fn rejects_non_contiguous_batches() {
 #[test]
 fn rejects_oversized_batch_before_appending_its_prefix() {
     let directory = TempDir::new().unwrap();
-    let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
 
     let error = wal
         .append_batch(&[entry(1, 16), entry(2, 20 * 1024)])
@@ -138,7 +147,7 @@ fn rejects_oversized_batch_before_appending_its_prefix() {
 #[test]
 fn rejects_a_second_writer_for_the_same_directory() {
     let directory = TempDir::new().unwrap();
-    let (_wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+    let _wal = SegmentedWal::open(directory.path(), config()).unwrap();
 
     let Err(Error::Locked) = SegmentedWal::open(directory.path(), config()) else {
         panic!("expected the WAL's writer lock to reject the second writer");
@@ -149,7 +158,7 @@ fn rejects_a_second_writer_for_the_same_directory() {
 fn detects_committed_record_corruption() {
     let directory = TempDir::new().unwrap();
     {
-        let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
+        let mut wal = SegmentedWal::open(directory.path(), config()).unwrap();
         wal.append_batch(&[entry(1, 100)]).unwrap();
         wal.sync().unwrap();
         // Make entry 1 part of both headers' prefixes. Corruption of that

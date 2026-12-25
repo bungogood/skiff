@@ -147,7 +147,7 @@ fn rejects_a_store_when_both_generations_are_corrupt() {
 #[test]
 fn rejects_a_second_hard_state_writer_but_can_share_the_wal_directory() {
     let directory = TempDir::new().unwrap();
-    let (_wal, _) = SegmentedWal::open(directory.path(), Config::default()).unwrap();
+    let _wal = SegmentedWal::open(directory.path(), Config::default()).unwrap();
     let _store = HardStateStore::open(directory.path()).unwrap();
 
     let Err(Error::Locked) = HardStateStore::open(directory.path()) else {
