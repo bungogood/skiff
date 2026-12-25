@@ -151,8 +151,8 @@ accepting it, without inflating the body. This assumes a trusted leader and
 crash faults: a successful durable ACK validates storage of the bytes, not
 LZ4 decodability. The built-in no-op application reads the headers to count
 commands and original bytes; it does not execute handlers or inflate payloads.
-The storage and transport crates still support their previous codec paths for
-standalone probes.
+The storage crate still supports its previous WAL codec. The transport crate
+retains a bounded decoder for legacy compressed batches; it emits plain frames.
 
 [MoldUDP64]: https://www.nasdaqtrader.com/content/technicalSupport/specifications/dataproducts/moldudp64.pdf
 

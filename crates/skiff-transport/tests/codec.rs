@@ -387,163 +387,123 @@ fn malformed_tail_rejects_the_whole_batch() {
     assert_eq!(decode_packet(overflow_index), Err(Error::InvalidEntries));
 }
 
-fn compression_commands(random_bytes: usize, count: u64) -> Vec<Message> {
-    let mut state = 0x16f6_6e8du32;
-    (1..=count)
-        .map(|index: u64| {
-            let mut command = [0x5a; 32];
-            command[..8].copy_from_slice(&index.to_be_bytes());
-            for byte in &mut command[32 - random_bytes..] {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                *byte = state.to_le_bytes()[0];
-            }
-            Message::AppendEntries {
-                term: 9,
-                prev_log_index: index - 1,
-                prev_log_term: if index == 1 { 0 } else { 9 },
-                leader_commit: 0,
-                entry: Some(entry(index, 9, &command)),
-            }
-        })
-        .collect()
-}
-
-fn compression_packets(messages: &[Message]) -> Vec<(Frame, usize)> {
-    let mut batch = AppendBatch::new(messages[0].clone())
-        .unwrap()
-        .with_compression();
-    for message in &messages[1..] {
-        assert!(batch.try_push(message));
-    }
-    batch.finish().collect()
-}
-
-fn assert_packets_round_trip(packets: &[(Frame, usize)], messages: &[Message]) {
-    let mut sent = 0;
-    for (frame, count) in packets {
-        assert!(frame.len() <= MAX_DATAGRAM_BYTES);
-        let (first, rest) = decode_packet(frame.clone()).unwrap();
-        assert!(
-            std::iter::once(first)
-                .chain(rest)
-                .eq(messages[sent..sent + count].iter().cloned())
-        );
-        sent += count;
-    }
-    assert_eq!(sent, messages.len());
-}
-
 #[test]
-fn compression_packs_multiple_mtus_and_splits_at_command_boundaries() {
-    let repetitive = compression_commands(0, 220);
-    let packets = compression_packets(&repetitive);
-    assert_eq!(packets.len(), 1);
-    assert_packets_round_trip(&packets, &repetitive);
-
-    let mixed = compression_commands(16, 220);
-    let packets = compression_packets(&mixed);
-    assert!(packets.len() < 5);
-    assert_packets_round_trip(&packets, &mixed);
-}
-
-#[test]
-fn incompressible_commands_fall_back_to_ordinary_mtu_frames() {
-    let commands = compression_commands(32, 220);
-    let packets = compression_packets(&commands);
-    assert!(
-        packets
-            .iter()
-            .map(|(frame, count)| (frame.len(), *count))
-            .eq([(1452, 44); 5])
-    );
-    assert_packets_round_trip(&packets, &commands);
-}
-
-#[test]
-fn smaller_frame_limit_applies_to_plain_compressed_and_fallback_packets() {
+fn smaller_frame_limit_bounds_plain_batches() {
     const LIMIT: usize = 1422;
-    for (compress, random_bytes, count, packet_count) in
-        [(false, 32, 43, 1), (true, 0, 215, 1), (true, 32, 215, 5)]
-    {
-        let commands = compression_commands(random_bytes, count);
-        let mut batch = AppendBatch::with_frame_limit(commands[0].clone(), LIMIT).unwrap();
-        if compress {
-            batch = batch.with_compression();
-        }
-        for command in &commands[1..] {
-            assert!(batch.try_push(command));
-        }
-        let packets = batch.finish().collect::<Vec<_>>();
-        assert_eq!(packets.len(), packet_count);
-        assert!(packets.iter().all(|(frame, _)| frame.len() <= LIMIT));
-        assert_packets_round_trip(&packets, &commands);
+    let append = |index| Message::AppendEntries {
+        term: 9,
+        prev_log_index: index - 1,
+        prev_log_term: 9,
+        leader_commit: 0,
+        entry: Some(entry(index, 9, &[0x5a; 32])),
+    };
+    let mut batch = AppendBatch::with_frame_limit(append(1), LIMIT).unwrap();
+    for index in 2..=43 {
+        assert!(batch.try_push(&append(index)));
+    }
+    assert!(!batch.try_push(&append(44)));
+    let (frame, count) = batch.finish().next().unwrap();
+    assert_eq!(count, 43);
+    assert_eq!(frame.len(), 44 + 43 * 32);
+    let (first, rest) = decode_packet(frame).unwrap();
+    assert!(std::iter::once(first).chain(rest).eq((1..=43).map(append)));
+}
+
+// A fixed v8 header followed by a test-supplied raw command block. This also
+// allows constructing compressed frames beyond the historical encoder's limits.
+fn legacy_batch(kind: u8, count: u16, commands: &[u8]) -> Frame {
+    let mut bytes = b"SKIF\x08".to_vec();
+    bytes.push(kind);
+    for field in [9u64, 3, 7, 2] {
+        bytes.extend_from_slice(&field.to_be_bytes());
+    }
+    bytes.extend_from_slice(&count.to_be_bytes());
+    if matches!(kind, 0x8c | 0x8d) {
+        bytes.extend_from_slice(&(1u64 << 40).to_be_bytes());
+    }
+    bytes.extend_from_slice(&u16::try_from(commands.len()).unwrap().to_be_bytes());
+    bytes.extend(lz4_flex::block::compress(commands));
+    bytes.extend([0; CHECKSUM_BYTES]);
+    rewrite_checksum(&mut bytes);
+    bytes.into()
+}
+
+#[test]
+fn legacy_compressed_batches_decode_only_through_the_legacy_path() {
+    for (kind, term, payload, second) in [
+        (0x8a, 9, b"firstnext!".as_slice(), b"next!".as_slice()),
+        (0x8b, 9, b"\0\x05first\0\x04next", b"next"),
+        (0x8c, 1 << 40, b"firstnext!", b"next!"),
+        (0x8d, 1 << 40, b"\0\x05first\0\x04next", b"next"),
+    ] {
+        let frame = legacy_batch(kind, 2, payload);
+        let (first, rest) = decode_packet(frame.clone()).unwrap();
+        let append = |index, prev_log_term, command| Message::AppendEntries {
+            term: 9,
+            prev_log_index: index - 1,
+            prev_log_term,
+            leader_commit: 2,
+            entry: Some(entry(index, term, command)),
+        };
+        assert_eq!(first, append(4, 7, b"first"));
+        assert_eq!(rest, [append(5, term, second)]);
+        let mut rest = std::collections::VecDeque::from([first]);
+        assert_eq!(
+            decode_plain_packet_in(frame, &mut rest, WireDomain::Disk),
+            Err(Error::InvalidFields)
+        );
+        assert!(rest.is_empty());
     }
 }
 
 #[test]
-fn compression_fallback_preserves_mixed_inherited_records_and_predecessors() {
-    let term = 1 << 40;
-    let mut random = 0x1859_aca1u32;
-    let commands = [
-        64,
-        MAX_COMMAND_BYTES,
-        0,
-        MAX_COMMAND_BYTES,
-        23,
-        MAX_COMMAND_BYTES,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(offset, len)| {
-        let command = (0..len)
-            .map(|_| {
-                random ^= random << 13;
-                random ^= random >> 17;
-                random ^= random << 5;
-                random.to_le_bytes()[0]
-            })
-            .collect::<Vec<_>>();
-        Message::AppendEntries {
-            term: term + 1,
-            prev_log_index: offset as u64,
-            prev_log_term: if offset == 0 { 0 } else { term },
-            leader_commit: 0,
-            entry: Some(entry(offset as u64 + 1, term, &command)),
-        }
-    })
-    .collect::<Vec<_>>();
-    let packets = compression_packets(&commands);
-    assert!(packets.len() >= 3);
-    assert_packets_round_trip(&packets, &commands);
-}
-
-#[test]
-fn compressed_expansion_is_bounded_and_checked() {
-    let frame = compression_packets(&compression_commands(0, 176))
-        .remove(0)
-        .0;
-    let oversized = edit(frame.clone(), |bytes| {
-        bytes[40..42].copy_from_slice(&u16::MAX.to_be_bytes());
-        rewrite_checksum(bytes);
-    });
-    assert_eq!(decode_packet(oversized), Err(Error::InvalidLength));
-    let oversized_command = edit(frame.clone(), |bytes| {
-        bytes.truncate(40);
-        bytes[38..40].copy_from_slice(&2u16.to_be_bytes());
-        let commands = vec![0; 2 * (MAX_COMMAND_BYTES + 1)];
-        bytes.extend_from_slice(&u16::try_from(commands.len()).unwrap().to_be_bytes());
-        bytes.extend_from_slice(&lz4_flex::block::compress(&commands));
-        bytes.extend_from_slice(&[0; CHECKSUM_BYTES]);
-        rewrite_checksum(bytes);
-    });
-    assert_eq!(decode_packet(oversized_command), Err(Error::InvalidLength));
+fn legacy_compressed_batches_reject_bad_lengths_and_truncated_blocks() {
+    let frame = legacy_batch(0x8a, 2, &[0x5a; 64]);
+    for length in [0u16, 65, u16::MAX] {
+        let invalid = edit(frame.clone(), |bytes| {
+            bytes[40..42].copy_from_slice(&length.to_be_bytes());
+            rewrite_checksum(bytes);
+        });
+        assert_eq!(decode_packet(invalid), Err(Error::InvalidLength));
+    }
     let truncated = edit(frame, |bytes| {
         bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
         rewrite_checksum(bytes);
     });
     assert!(decode_packet(truncated).is_err());
+}
+
+#[test]
+fn legacy_compressed_batches_bound_expansion_command_size_and_count() {
+    // 44-byte batch overhead plus nine length prefixes and commands uses 6 MTUs.
+    for last_len in [650u16, 651] {
+        let mut commands = Vec::new();
+        for len in [1000u16; 8].into_iter().chain([last_len]) {
+            commands.extend_from_slice(&len.to_be_bytes());
+            commands.resize(commands.len() + usize::from(len), 0x5a);
+        }
+        let decoded = decode_packet(legacy_batch(0x8b, 9, &commands));
+        if last_len == 650 {
+            assert_eq!(decoded.unwrap().1.len(), 8);
+        } else {
+            assert_eq!(decoded, Err(Error::InvalidLength));
+        }
+    }
+    assert_eq!(
+        decode_packet(legacy_batch(0x8a, 2, &vec![0; 2 * (MAX_COMMAND_BYTES + 1)])),
+        Err(Error::InvalidLength)
+    );
+    assert_eq!(
+        decode_packet(legacy_batch(0x8a, 256, &[0; 256]))
+            .unwrap()
+            .1
+            .len(),
+        255
+    );
+    for count in [1, 257] {
+        let frame = legacy_batch(0x8a, count, &vec![0; usize::from(count)]);
+        assert_eq!(decode_packet(frame), Err(Error::InvalidLength));
+    }
 }
 
 #[test]
