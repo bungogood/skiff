@@ -1,6 +1,6 @@
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 
-use crate::{Effect, HardState, LogIndex, Message, NodeId, Term, Timer};
+use crate::{Effect, HardState, LogIndex, Message, NodeId, Term, Timer, Write};
 
 use super::{Node, PendingWrite, RoleState};
 
@@ -167,7 +167,7 @@ impl Node {
         after: AfterHardStatePersisted,
     ) -> Vec<Effect> {
         self.pending_write = Some(PendingWrite::HardState(PendingHardState { state, after }));
-        vec![Effect::PersistHardState(state)]
+        vec![Effect::Persist(Write::HardState(state))]
     }
 
     fn vote_reply(&self, candidate: NodeId, granted: bool) -> Effect {

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError,
-    RecoveredState, Role, Timer,
+    RecoveredState, Role, Timer, Write,
 };
 
 fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
@@ -87,13 +87,8 @@ fn initial_durable(through: u64) -> Event {
 }
 
 fn propose_durable(node: &mut Node) {
-    let Effect::PersistLog {
-        revision: LogRevision::INITIAL,
-        entry,
-    } = node.propose(Bytes::from_static(b"command")).unwrap()
-    else {
-        panic!("expected the proposal to append to the initial log");
-    };
+    let (revision, entry) = node.propose(Bytes::from_static(b"command")).unwrap();
+    assert_eq!(revision, LogRevision::INITIAL);
     assert_eq!(entry.index, 1);
     let effects = node.step(initial_durable(1));
     assert_eq!(node.commit_index(), 0);
@@ -129,12 +124,9 @@ fn leader_commits_after_one_follower_acknowledges_durability() {
 #[test]
 fn duplicate_acks_and_receipts_cannot_replace_a_distinct_durable_voter() {
     let mut node = elect(Node::new(1, [2, 3, 4, 5]).unwrap().with_multicast_stream());
-    let Effect::PersistLog { revision, entry } = node
+    let (revision, entry) = node
         .propose(Bytes::from_static(b"one durable prefix"))
-        .unwrap()
-    else {
-        panic!("proposal did not produce a log write");
-    };
+        .unwrap();
     node.step(Event::LogDurable {
         revision,
         through: entry.index,
@@ -356,7 +348,7 @@ fn higher_term_steps_down_even_when_the_append_is_invalid() {
                 }),
             },
         }),
-        [Effect::PersistHardState(state)]
+        [Effect::Persist(Write::HardState(state))]
     );
     let command = Bytes::from_static(b"retry after barrier");
     assert_eq!(

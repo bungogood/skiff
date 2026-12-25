@@ -3,6 +3,7 @@ use bytes::Bytes;
 
 use crate::{
     Effect, Entry, HardState, LogIndex, LogRevision, Message, NodeId, ProposalError, Term, Timer,
+    Write,
 };
 
 use super::{
@@ -424,10 +425,10 @@ impl Node {
             }));
             return vec![
                 Effect::ResetTimer(Timer::Election),
-                Effect::ReplaceLogSuffix {
+                Effect::Persist(Write::ReplaceSuffix(
                     revision,
-                    entry: entry.expect("conflicting entry exists"),
-                },
+                    entry.expect("conflicting entry exists"),
+                )),
             ];
         }
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
@@ -521,10 +522,7 @@ impl Node {
             progress.stage_new_entry(&mut self.log, &entry, leader_commit);
             return vec![
                 Effect::ResetTimer(Timer::Election),
-                Effect::PersistLog {
-                    revision: self.log.revision,
-                    entry,
-                },
+                Effect::Persist(Write::Append(self.log.revision, entry)),
             ];
         }
         progress.note_match(through, leader_commit);
@@ -883,7 +881,7 @@ impl Node {
     ///
     /// Returns the command if the caller should retry it or forward it to a
     /// leader. A completely exhausted log index is a terminal failure.
-    pub fn propose(&mut self, command: Bytes) -> Result<Effect, ProposalError> {
+    pub fn propose(&mut self, command: Bytes) -> Result<(LogRevision, Entry), ProposalError> {
         if self.pending_write.is_some() {
             return Err(ProposalError::Retry(command));
         }
@@ -919,10 +917,7 @@ impl Node {
             return Err(ProposalError::Retry(entry.command));
         }
         self.log.push(entry.clone());
-        Ok(Effect::PersistLog {
-            revision: self.log.revision,
-            entry,
-        })
+        Ok((self.log.revision, entry))
     }
 
     pub(super) fn become_leader(&mut self) -> Vec<Effect> {

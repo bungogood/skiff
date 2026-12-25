@@ -176,19 +176,29 @@ pub enum ProposalError {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Write {
+    HardState(HardState),
+    Append(LogRevision, Entry),
+    /// Replace at this entry's index, after previous appends have completed.
+    ReplaceSuffix(LogRevision, Entry),
+}
+
+impl Write {
+    /// A barrier must complete before further appends may be submitted.
+    #[must_use]
+    pub const fn is_barrier(&self) -> bool {
+        match self {
+            Self::Append(..) => false,
+            Self::HardState(_) | Self::ReplaceSuffix(..) => true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Effect {
     /// Stop processing effects and fail the node after a durable log read error.
     HistoryReadFailed(alloc::string::String),
-    PersistHardState(HardState),
-    PersistLog {
-        revision: LogRevision,
-        entry: Entry,
-    },
-    /// Replace at this entry's index, after previous appends have completed.
-    ReplaceLogSuffix {
-        revision: LogRevision,
-        entry: Entry,
-    },
+    Persist(Write),
     Send {
         recipient: NodeId,
         message: Message,

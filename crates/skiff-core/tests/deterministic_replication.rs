@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, HardState, LogRevision, Message, Node, RecoveredState, Timer,
+    Effect, Entry, Event, HardState, LogRevision, Message, Node, RecoveredState, Timer, Write,
 };
 
 fn initial_durable(through: u64) -> Event {
@@ -36,10 +36,10 @@ fn follower() -> Node {
 fn receive(node: &mut Node, message: Message) -> Vec<Effect> {
     let effects = node.step(Event::Received { from: 1, message });
     if effects
-        == vec![Effect::PersistHardState(HardState {
+        == vec![Effect::Persist(Write::HardState(HardState {
             current_term: 1,
             voted_for: None,
-        })]
+        }))]
     {
         node.step(Event::HardStatePersisted(HardState {
             current_term: 1,
@@ -76,7 +76,7 @@ fn buffered_appends_do_not_cross_a_term_change() {
                 entry: Some(replacement.clone()),
             },
         }),
-        [Effect::PersistHardState(state)]
+        [Effect::Persist(Write::HardState(state))]
     );
     node.step(Event::HardStatePersisted(state));
     assert!(node.resume_append().is_none());
@@ -129,10 +129,7 @@ fn follower_never_acknowledges_before_durability() {
         effects,
         [
             Effect::ResetTimer(Timer::Election),
-            Effect::PersistLog {
-                revision: LogRevision::INITIAL,
-                entry: entry(1)
-            },
+            Effect::Persist(Write::Append(LogRevision::INITIAL, entry(1))),
         ]
     );
 
@@ -222,10 +219,7 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
     let effects = node.step(Event::HardStatePersisted(new_term));
     let [
         Effect::ResetTimer(Timer::Election),
-        Effect::ReplaceLogSuffix {
-            revision,
-            entry: persisted,
-        },
+        Effect::Persist(Write::ReplaceSuffix(revision, persisted)),
     ] = effects.as_slice()
     else {
         panic!("expected a replacement write");
@@ -272,10 +266,7 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
         ..entry(3)
     };
     let effects = append_from_new_leader(&mut node, new_tail.clone(), 2);
-    assert!(effects.contains(&Effect::PersistLog {
-        revision,
-        entry: new_tail
-    }));
+    assert!(effects.contains(&Effect::Persist(Write::Append(revision, new_tail))));
     assert!(node.step(initial_durable(3)).is_empty());
     assert_eq!(node.durable_index(), 2);
     assert!(
@@ -310,7 +301,7 @@ fn durability_after_a_term_change_only_acknowledges_new_matches() {
                     entry: None,
                 },
             }),
-            [Effect::PersistHardState(new_term)]
+            [Effect::Persist(Write::HardState(new_term))]
         );
         node.step(Event::HardStatePersisted(new_term));
         assert_eq!(node.leader_id(), Some(leader));
@@ -541,10 +532,10 @@ fn duplicate_before_durability_does_not_duplicate_pending_ack() {
     let mut node = follower();
     let request = append(Some(entry(1)), 0);
     assert!(
-        receive(&mut node, request.clone()).contains(&Effect::PersistLog {
-            revision: LogRevision::INITIAL,
-            entry: entry(1),
-        })
+        receive(&mut node, request.clone()).contains(&Effect::Persist(Write::Append(
+            LogRevision::INITIAL,
+            entry(1)
+        )))
     );
     assert_eq!(
         receive(&mut node, request),

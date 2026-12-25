@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_core::{Entry, Event, HardState, LogRevision};
+use skiff_core::{Entry, Event, LogRevision, Write};
 use skiff_storage::{Storage, wal_record_bytes};
 use skiff_transport::protocol::{MAX_COMMAND_BYTES, WireDomain};
 
@@ -27,27 +27,12 @@ pub(super) fn record_bytes(command_len: usize) -> usize {
     wal_record_bytes(command_len).expect("runtime command fits the WAL") as usize
 }
 
-pub(crate) enum Write {
-    HardState(HardState),
-    Append(LogRevision, Entry),
-    ReplaceSuffix(LogRevision, Entry),
-}
-
-impl Write {
-    pub(super) fn is_barrier(&self) -> bool {
-        match self {
-            Self::Append(..) => false,
-            Self::HardState(_) | Self::ReplaceSuffix(..) => true,
+fn write_bytes(write: &Write) -> usize {
+    match write {
+        Write::Append(_, entry) | Write::ReplaceSuffix(_, entry) => {
+            record_bytes(entry.command.len())
         }
-    }
-
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Append(_, entry) | Self::ReplaceSuffix(_, entry) => {
-                record_bytes(entry.command.len())
-            }
-            Self::HardState(_) => 0,
-        }
+        Write::HardState(_) => 0,
     }
 }
 
@@ -339,7 +324,7 @@ impl Persistence for Writer {
             )));
         }
         let barrier = write.is_barrier();
-        let bytes = write.bytes();
+        let bytes = write_bytes(&write);
         let queued = QueuedWrite { write, bytes };
         if barrier {
             self.flush()?;
@@ -416,7 +401,7 @@ impl Persistence for Writer {
 
 fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, RuntimeError> {
     let started = Instant::now();
-    let bytes = write.bytes();
+    let bytes = write_bytes(&write);
     let event = match write {
         Write::HardState(state) => {
             storage
@@ -472,6 +457,7 @@ fn persist_appends(
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use skiff_core::HardState;
     use skiff_storage::MemoryStorage;
 
     use super::*;

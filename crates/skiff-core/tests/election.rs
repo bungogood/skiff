@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, HardState, LogRevision, Message, Node, RecoveredState, Role, Timer,
+    Effect, Entry, Event, HardState, LogRevision, Message, Node, RecoveredState, Role, Timer, Write,
 };
 
 fn node(id: u32) -> Node {
@@ -21,7 +21,7 @@ fn campaign_persists_term_and_self_vote_before_requesting_votes() {
 
     assert_eq!(
         node.step(Event::Campaign),
-        vec![Effect::PersistHardState(state)]
+        vec![Effect::Persist(Write::HardState(state))]
     );
     assert_eq!(node.role(), Role::Follower);
     assert_eq!(node.hard_state(), HardState::default());
@@ -105,7 +105,7 @@ fn granted_vote_is_not_sent_before_hard_state_is_persisted() {
                 last_log_term: 0,
             },
         }),
-        vec![Effect::PersistHardState(state)]
+        vec![Effect::Persist(Write::HardState(state))]
     );
     assert_eq!(node.hard_state(), HardState::default());
     assert_eq!(
@@ -161,7 +161,7 @@ fn higher_term_vote_checks_appends_queued_ahead_of_the_vote() {
                 last_log_term: 0,
             },
         }),
-        vec![Effect::PersistHardState(term_two)]
+        vec![Effect::Persist(Write::HardState(term_two))]
     );
     assert!(
         node.step(Event::LogDurable {
@@ -222,7 +222,7 @@ fn recovered_voter_compares_log_term_before_length() {
                     last_log_index,
                 },
             }),
-            vec![Effect::PersistHardState(next_state)]
+            vec![Effect::Persist(Write::HardState(next_state))]
         );
         assert!(
             node.step(Event::HardStatePersisted(next_state))
@@ -267,7 +267,7 @@ fn higher_term_append_is_persisted_before_leader_is_accepted() {
             from: 3,
             message: append,
         }),
-        vec![Effect::PersistHardState(higher)]
+        vec![Effect::Persist(Write::HardState(higher))]
     );
     assert_eq!(node.role(), Role::Leader);
 
@@ -316,7 +316,7 @@ fn log_durability_completion_is_recorded_while_a_hard_state_write_is_pending() {
     };
     assert_eq!(
         node.step(Event::Campaign),
-        vec![Effect::PersistHardState(campaign)]
+        vec![Effect::Persist(Write::HardState(campaign))]
     );
     assert!(
         node.step(Event::LogDurable {

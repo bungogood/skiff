@@ -1,6 +1,6 @@
 use std::fs;
 
-use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState};
+use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState, Write};
 use skiff_storage::{Config, Error, FileStorage, Storage};
 use tempfile::TempDir;
 
@@ -283,7 +283,7 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
     let revision = effects
         .into_iter()
         .find_map(|effect| {
-            if let Effect::ReplaceLogSuffix { revision, entry } = effect {
+            if let Effect::Persist(Write::ReplaceSuffix(revision, entry)) = effect {
                 assert_eq!(entry, replacement);
                 Some(revision)
             } else {

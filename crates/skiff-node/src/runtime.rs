@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer,
+    Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer, Write,
 };
 use skiff_transport::protocol::{
     self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES, WireDomain,
@@ -17,7 +17,6 @@ use skiff_transport::{
 use crate::telemetry::Telemetry;
 
 mod persistence;
-use persistence::Write;
 pub(crate) use persistence::{
     LabPersistence, Persistence, Writer, WriterLimits, max_wal_record_bytes,
 };
@@ -697,7 +696,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(Some(command));
         }
         match self.node.propose(command) {
-            Ok(Effect::PersistLog { revision, entry }) => {
+            Ok((revision, entry)) => {
                 let through = entry.index;
                 if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
                     self.deliver(completion.report(&self.telemetry))?;
@@ -707,7 +706,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 Ok(None)
             }
-            Ok(_) => unreachable!("a proposal produces a log write"),
             Err(ProposalError::Retry(command)) => {
                 self.telemetry.proposal_deferred("raft_retry");
                 Ok(Some(command))
@@ -773,11 +771,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         "durable log read failed: {error}"
                     )));
                 }
-                Effect::PersistHardState(state) => Write::HardState(state),
-                Effect::PersistLog { revision, entry } => Write::Append(revision, entry),
-                Effect::ReplaceLogSuffix { revision, entry } => {
-                    Write::ReplaceSuffix(revision, entry)
-                }
+                Effect::Persist(write) => write,
                 Effect::Send { recipient, message } => {
                     if let Some(reply) = receive_reply.as_deref_mut()
                         && self.defer_append_reply(reply, recipient, &message)?
