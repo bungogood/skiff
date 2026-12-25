@@ -2430,6 +2430,17 @@ did not offset the longer collection and sync times.
 Grafana: [1.0 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157436-opaque-disk-wal-1-1000-3300000ps-60s-drain%2Fskiff-node&from=1798157436000&to=1798157500000),
 [1.5 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157501-opaque-disk-wal-2-1500-3300000ps-60s-drain%2Fskiff-node&from=1798157501000&to=1798157578000).
 
+At the same 844.8 MB/s offer, a 1.0 → 0.5 → 0.5 →
+1.0 ms comparison improved drain-inclusive goodput
+from 816.33–817.23 MB/s to 822.43–822.95 MB/s.
+Drain fell from 2.02–2.09 s to 1.59–1.63 s, but
+final-third apply remained below 94% of the offer.
+All four trials completed with zero UDP drops and
+identical WAL body byte totals. The smaller timeout
+modestly improved overloaded goodput, without
+demonstrating clean capacity at this offer.
+Grafana: [0.5 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157831-opaque-disk-wal-short-2-500-3300000ps-60s-drain%2Fskiff-node&from=1798157831000&to=1798157896000).
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
