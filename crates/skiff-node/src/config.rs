@@ -11,7 +11,7 @@ use skiff_transport::protocol::{
     APPEND_OVERHEAD_BYTES, MAX_DATAGRAM_BYTES, MIN_APPEND_FRAME_BYTES,
 };
 
-use crate::runtime::{DEFAULT_QUEUE_ENTRIES, MAX_QUEUE_ENTRIES, max_wal_record_bytes};
+use crate::runtime::max_wal_record_bytes;
 
 const MAX_REPLICATION_WINDOW: u32 = 524_288;
 const MAX_WAL_GROUP_DELAY_US: u64 = 250_000;
@@ -138,8 +138,6 @@ pub(crate) struct Performance {
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
     pub(crate) uncommitted_bytes: NonZeroU64,
-    pub(crate) wal_queue_entries: NonZeroUsize,
-    pub(crate) wal_group_entries: NonZeroUsize,
     pub(crate) wal_queue_bytes: NonZeroUsize,
     pub(crate) wal_group_bytes: NonZeroUsize,
     pub(crate) wal_group_delay_us: u64,
@@ -174,8 +172,6 @@ impl Default for Performance {
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
             uncommitted_bytes: NonZeroU64::new(256 * 1024).unwrap(),
-            wal_queue_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
-            wal_group_entries: NonZeroUsize::new(DEFAULT_QUEUE_ENTRIES).unwrap(),
             wal_queue_bytes: NonZeroUsize::new(256 * 1024).unwrap(),
             wal_group_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
             wal_group_delay_us: 0,
@@ -209,14 +205,6 @@ impl NodeConfig {
             return Err(format!(
                 "performance.replication_window must be at most {MAX_REPLICATION_WINDOW}"
             ));
-        }
-        if self.performance.wal_queue_entries.get() > MAX_QUEUE_ENTRIES {
-            return Err(format!(
-                "performance.wal_queue_entries must be at most {MAX_QUEUE_ENTRIES}"
-            ));
-        }
-        if self.performance.wal_group_entries > self.performance.wal_queue_entries {
-            return Err("performance.wal_group_entries must not exceed wal_queue_entries".into());
         }
         for (key, bytes, minimum) in [
             (
@@ -590,21 +578,17 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_entries = 524288\nwal_queue_bytes = 33556480\nwal_group_entries = 262144\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000\nwal_batch_submissions = true"
+            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_bytes = 33556480\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000\nwal_batch_submissions = true"
         ))
         .unwrap();
         config.validate().unwrap();
         assert!(config.performance.replicate_before_sync);
         assert!(config.performance.wal_batch_submissions);
         assert_eq!(config.performance.replication_window.get(), 524_288);
-        assert_eq!(config.performance.wal_queue_entries.get(), 524_288);
-        assert_eq!(config.performance.wal_group_entries.get(), 262_144);
         assert_eq!(config.performance.wal_group_delay_us, 250_000);
 
         for (key, invalid) in [
             ("replication_window", 524_289),
-            ("wal_queue_entries", 524_289),
-            ("wal_group_entries", super::DEFAULT_QUEUE_ENTRIES + 1),
             ("replication_window_bytes", 67_108_865),
             ("uncommitted_bytes", 67_108_865),
             ("wal_queue_bytes", 67_108_865),

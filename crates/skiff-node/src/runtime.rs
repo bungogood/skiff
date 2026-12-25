@@ -20,8 +20,7 @@ mod persistence;
 mod pipeline_trace;
 use persistence::Write;
 pub(crate) use persistence::{
-    DEFAULT_QUEUE_ENTRIES, LabPersistence, MAX_QUEUE_ENTRIES, Persistence, Writer, WriterLimits,
-    max_wal_record_bytes,
+    LabPersistence, Persistence, Writer, WriterLimits, max_wal_record_bytes,
 };
 use pipeline_trace::PipelineTrace;
 

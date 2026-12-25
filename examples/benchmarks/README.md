@@ -101,15 +101,14 @@ but cannot predict the combined pipeline's rate.
 ## Pressure-aware WAL grouping
 
 WAL grouping and client admission are two separate controls. The
-live WAL writer already uses a logical byte cap, an entry cap, and
-a collection timeout. Its timeout starts when the writer begins a
+live WAL writer uses encoded WAL byte caps and a collection timeout.
+Its timeout starts when the writer begins a
 group, not when the oldest append was queued.
 
 For a pressure-aware comparison, start with a short timeout and
 drain records already available up to the byte cap. At light load,
-flush the partial group at the age deadline. At high load, build the
-next group while the current sync is in flight where prepare-ahead
-is enabled. Keep barriers and revisions ordered. Measure the age of
+flush the partial group at the age deadline. Keep barriers and revisions
+ordered. Measure the age of
 the oldest queued append from its submission timestamp, including
 any wait before the collector starts the group. An expired deadline
 stops intentional collection wait; it does not interrupt an active

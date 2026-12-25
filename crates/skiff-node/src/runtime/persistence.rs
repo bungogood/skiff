@@ -1,5 +1,4 @@
-use std::num::NonZeroUsize;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,10 +9,6 @@ use skiff_transport::protocol::{MAX_COMMAND_BYTES, WireDomain};
 use super::RuntimeError;
 use crate::telemetry::Telemetry;
 
-// Bounds all submitted writes, including the batch being synced and
-// completions the runtime has not processed yet.
-pub(crate) const DEFAULT_QUEUE_ENTRIES: usize = 4096;
-pub(crate) const MAX_QUEUE_ENTRIES: usize = 524_288;
 const SUBMISSION_BATCH: usize = 64;
 // A volatile node has no archived log reader or snapshot path. Stop the lab
 // run before it can retain an unbounded log or discard entries needed for repair.
@@ -21,8 +16,6 @@ const LAB_LOG_ENTRIES: LogIndex = 262_144;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriterLimits {
-    pub(crate) queue_entries: NonZeroUsize,
-    pub(crate) group_entries: NonZeroUsize,
     pub(crate) queue_bytes: usize,
     pub(crate) group_bytes: usize,
     pub(crate) batch_submissions: bool,
@@ -32,7 +25,7 @@ pub(crate) fn max_wal_record_bytes() -> usize {
     record_bytes(MAX_COMMAND_BYTES)
 }
 
-fn record_bytes(command_len: usize) -> usize {
+pub(super) fn record_bytes(command_len: usize) -> usize {
     wal_record_bytes(command_len).expect("runtime command fits the WAL") as usize
 }
 
@@ -90,7 +83,6 @@ struct GroupCollector {
     incoming: Receiver<Request>,
     chunk: std::vec::IntoIter<QueuedWrite>,
     next: Option<QueuedWrite>,
-    entries: usize,
     bytes: usize,
     delay: Duration,
 }
@@ -126,9 +118,6 @@ impl GroupCollector {
         batch.push(entry);
         let min_record_bytes = record_bytes(0);
         let reason = loop {
-            if batch.len() >= self.entries {
-                break "entry_cap";
-            }
             if self.bytes.saturating_sub(bytes) < min_record_bytes {
                 break "byte_cap";
             }
@@ -327,12 +316,11 @@ impl Persistence for LabPersistence {
 }
 
 pub(crate) struct Writer {
-    requests: SyncSender<Request>,
+    requests: Sender<Request>,
     completions: Receiver<Result<Completion, RuntimeError>>,
     staged: Vec<QueuedWrite>,
     batch_submissions: bool,
     pending: usize,
-    queue_entries: usize,
     pending_bytes: usize,
     byte_headroom_limit: usize,
     barrier: bool,
@@ -344,7 +332,6 @@ impl Writer {
         limits: WriterLimits,
         group_delay: Duration,
     ) -> std::io::Result<Self> {
-        let queue_entries = limits.queue_entries.get();
         let byte_headroom_limit = limits
             .queue_bytes
             .checked_sub(max_wal_record_bytes())
@@ -354,20 +341,22 @@ impl Writer {
                     "WAL queue cannot hold one maximum record",
                 )
             })?;
-        let (requests, incoming) = mpsc::sync_channel(queue_entries);
-        let (outgoing, completions) = mpsc::sync_channel(queue_entries);
+        // Credits cover both channels, staged writes, and the in-flight group.
+        // Even an empty command consumes a WAL record; at most one hard-state
+        // barrier can be pending and it blocks further submissions.
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, completions) = mpsc::channel();
         let mut groups = GroupCollector {
             incoming,
             chunk: Vec::new().into_iter(),
             next: None,
-            entries: limits.group_entries.get().min(queue_entries),
             bytes: limits.group_bytes,
             delay: group_delay,
         };
         thread::Builder::new()
             .name("skiff-storage".into())
             .spawn(move || {
-                let mut batch = Vec::with_capacity(groups.entries);
+                let mut batch = Vec::new();
                 while let Some(group) = groups.next_group(&mut batch) {
                     let result = match group {
                         WriteGroup::Appends {
@@ -395,7 +384,6 @@ impl Writer {
             staged: Vec::new(),
             batch_submissions: limits.batch_submissions,
             pending: 0,
-            queue_entries,
             pending_bytes: 0,
             byte_headroom_limit,
             barrier: false,
@@ -403,22 +391,22 @@ impl Writer {
     }
 
     fn send_request(&self, request: Request) -> Result<(), RuntimeError> {
-        self.requests
-            .try_send(request)
-            .map_err(|error| match error {
-                TrySendError::Disconnected(_) => self
-                    .completions
-                    .try_iter()
-                    .find_map(Result::err)
-                    .unwrap_or_else(|| RuntimeError::new("storage writer stopped unexpectedly")),
-                TrySendError::Full(_) => RuntimeError::new("storage queue capacity exceeded"),
-            })
+        self.requests.send(request).map_err(|_| {
+            self.completions
+                .try_iter()
+                .find_map(Result::err)
+                .unwrap_or_else(|| RuntimeError::new("storage writer stopped unexpectedly"))
+        })
     }
 }
 
 impl Persistence for Writer {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
-        debug_assert!(self.ready());
+        if let Some(reason) = self.blocked_reason() {
+            return Err(RuntimeError::new(format!(
+                "storage writer blocked: {reason}"
+            )));
+        }
         let barrier = write.is_barrier();
         let bytes = write.bytes();
         let queued = QueuedWrite { write, bytes };
@@ -464,8 +452,6 @@ impl Persistence for Writer {
         // The next accepted core event may emit a maximum-sized record.
         if self.barrier {
             Some("barrier")
-        } else if self.pending >= self.queue_entries {
-            Some("entry_credit")
         } else if self.pending_bytes > self.byte_headroom_limit {
             Some("byte_credit")
         } else {
@@ -568,8 +554,6 @@ mod tests {
         let mut writer = Writer::spawn(
             MemoryStorage::default(),
             WriterLimits {
-                queue_entries: 16.try_into().unwrap(),
-                group_entries: 16.try_into().unwrap(),
                 queue_bytes: max_wal_record_bytes() + 128,
                 group_bytes: 112,
                 batch_submissions: true,
@@ -625,8 +609,6 @@ mod tests {
         let mut writer = Writer::spawn(
             MemoryStorage::default(),
             WriterLimits {
-                queue_entries: 16.try_into().unwrap(),
-                group_entries: 8.try_into().unwrap(),
                 queue_bytes: 4096,
                 group_bytes: 4096,
                 batch_submissions: true,

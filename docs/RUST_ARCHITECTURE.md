@@ -520,8 +520,8 @@ one entry larger than its byte budget.
 The WAL budgets count actual encoded record bytes, including alignment and
 checksums. `wal_queue_bytes` includes submitted records, the group being
 synced, and completions not yet drained. `wal_group_bytes` limits the record
-bytes accumulated for one ordinary sync; time and entry limits can close it
-earlier. Entry ceilings bound work even for empty records. Defaults:
+bytes accumulated for one ordinary sync. Even an empty command uses a
+nonempty WAL record. Defaults:
 
 ```toml
 [performance]
@@ -532,8 +532,6 @@ uncommitted_bytes = 262144
 wal_queue_bytes = 262144
 wal_group_bytes = 65536
 replication_window = 32768
-wal_queue_entries = 4096
-wal_group_entries = 4096
 wal_group_delay_us = 0
 wal_batch_submissions = false
 ```
@@ -558,8 +556,6 @@ uncommitted_bytes = 2752512
 wal_queue_bytes = 6291456
 wal_group_bytes = 2097152
 replication_window = 32768
-wal_queue_entries = 65536
-wal_group_entries = 32768
 wal_group_delay_us = 4000
 udp_socket_buffer_bytes = 4194304
 ```
@@ -568,8 +564,8 @@ Set `replicate_before_sync = true` to test overlapping network replication with
 the leader's local sync, using the same window, WAL groups, and commit contract.
 
 `wal_group_delay_us` bounds how long the writer waits for another entry after
-starting a group, up to 250 ms. For bulk profiles, the replication window and
-WAL queue allow up to 524,288 entries each; the group must fit in the queue.
+starting a group, up to 250 ms. The WAL group byte budget must fit in the
+queue byte budget.
 Large groups need enough replication and admission bytes to keep the writer
 fed, and a longer delay can increase commit latency when the group fills slowly.
 The optional socket buffer setting requests
@@ -577,8 +573,8 @@ that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
 
-The two-stage `wal_prepare_ahead` experiment was removed. Delete that setting
-from older configs to use the single ordered writer.
+Remove `wal_prepare_ahead`, `wal_queue_entries`, and `wal_group_entries` from
+older configs. The single ordered writer uses the WAL byte budgets.
 
 Set `wal_batch_submissions = true` to send up to 64 consecutive writes as one
 runtime-to-writer queue item. The runtime flushes partial submissions at the

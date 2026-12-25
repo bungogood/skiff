@@ -13,7 +13,7 @@ use skiff_transport::{
     Datagram, DatagramTransport, Frame, PendingDatagram, SimulatedNetwork, SimulatedTransport,
 };
 
-use super::persistence::Persistence;
+use super::persistence::{Persistence, max_wal_record_bytes, record_bytes};
 use super::{
     Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits,
 };
@@ -1083,10 +1083,8 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
         Writer::spawn(
             storage,
             WriterLimits {
-                queue_entries: 2_usize.try_into().unwrap(),
-                group_entries: 2_usize.try_into().unwrap(),
-                queue_bytes: 4096,
-                group_bytes: 4096,
+                queue_bytes: max_wal_record_bytes() + record_bytes(96),
+                group_bytes: max_wal_record_bytes(),
                 batch_submissions: true,
             },
             Duration::ZERO,
@@ -1170,6 +1168,8 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
 fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
     const GROUP_ENTRIES: usize = 8;
     const QUEUE_ENTRIES: usize = 128;
+    let command = Bytes::from_static(b"pending");
+    let record = record_bytes(command.len());
     for fail_sync in [false, true] {
         let network = SimulatedNetwork::default();
         let inline = failing_runtime(&network, false);
@@ -1186,10 +1186,8 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
             Writer::spawn(
                 storage,
                 WriterLimits {
-                    queue_entries: QUEUE_ENTRIES.try_into().unwrap(),
-                    group_entries: GROUP_ENTRIES.try_into().unwrap(),
-                    queue_bytes: 64 * 1024,
-                    group_bytes: 64 * 1024,
+                    queue_bytes: max_wal_record_bytes() + (QUEUE_ENTRIES - 1) * record,
+                    group_bytes: GROUP_ENTRIES * record,
                     batch_submissions: true,
                 },
                 Duration::ZERO,
@@ -1216,7 +1214,6 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
             network.drop_datagram(datagram.id).unwrap();
         }
 
-        let command = Bytes::from_static(b"pending");
         assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
         runtime.storage.flush().unwrap();
         started.recv_timeout(timeout).unwrap();
@@ -1225,7 +1222,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         }
         assert_eq!(
             runtime.submit_proposal(command.clone()).unwrap(),
-            Some(command)
+            Some(command.clone())
         );
         assert_eq!(runtime.node.log().len(), QUEUE_ENTRIES);
         assert_eq!(runtime.node.durable_index(), 0);

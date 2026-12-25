@@ -48,8 +48,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let writer = Writer::spawn(
                 storage,
                 WriterLimits {
-                    queue_entries: config.performance.wal_queue_entries,
-                    group_entries: config.performance.wal_group_entries,
                     queue_bytes: config.performance.wal_queue_bytes.get(),
                     group_bytes: config.performance.wal_group_bytes.get(),
                     batch_submissions: config.performance.wal_batch_submissions,
