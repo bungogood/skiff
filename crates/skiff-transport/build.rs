@@ -17,6 +17,11 @@ fn compile(name: &str, packages: &[&str]) {
     println!("cargo:rerun-if-changed=examples/bypass/probe.h");
     let mut build = cc::Build::new();
     build.file(source);
+    if name == "dpdk" && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        // DPDK's inline x86 helpers use SIMD intrinsics. The pkg-config crate
+        // exposes include paths and defines, but drops the SDK's ISA flags.
+        build.flag("-msse4.2");
+    }
     for package in packages {
         let lib = pkg_config::Config::new()
             .cargo_metadata(false)
