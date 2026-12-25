@@ -2565,6 +2565,24 @@ That points to the WAL cycle before durable quorum,
 with little evidence of admission retries or sender
 backlog as the primary limit in this run.
 
+At 6.8M 128-byte commands/s offered (870.4 MB/s),
+alternating serial → prepare-ahead → prepare-ahead
+→ serial WAL writes improved goodput from
+802.51–804.73 to 810.14–810.20 MB/s. Drain fell
+from 4.90–5.08 to 4.46 s. All four runs reached 408M
+commands applied per voter with identical WAL body
+byte totals and zero UDP drops.
+
+The leader kept about 1.04 ms of collection time,
+but overlap produced ~440 KiB groups instead of
+1,107–1,139 KiB. It completed about 897 groups/s
+instead of 344–355, with mean sync falling from
+1.41–1.49 ms to 0.32–0.33 ms. Despite shorter sync
+latency, the extra groups carried fewer bytes each,
+and throughput rose less than 1%. Neither profile
+kept up with the offer. Grafana:
+[prepare-ahead](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160804-opaque-command-width-128-wal-overlap-3-true-6800000ps-60s-drain%2Fskiff-node&from=1798160804000&to=1798160870000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
