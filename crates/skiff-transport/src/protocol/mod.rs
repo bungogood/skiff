@@ -55,6 +55,10 @@ const BATCH_OVERHEAD: usize = COMMON_BYTES + 3 * INDEX_BYTES + LENGTH_BYTES;
 // Equal-size empty commands take no payload bytes; bound decode work separately.
 const MAX_BATCH_ENTRIES: u16 = 256;
 
+fn batch_header_len(inherited: bool) -> usize {
+    BATCH_OVERHEAD - CRC_BYTES + usize::from(inherited) * INDEX_BYTES
+}
+
 const REQUEST_VOTE: u8 = 1;
 const VOTE_GRANTED: u8 = 2;
 const VOTE_DENIED: u8 = 3;
@@ -115,39 +119,58 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
 ///
 /// Returns the same errors as [`encode`].
 pub fn encode_in(message: &Message, domain: WireDomain) -> Result<Frame, Error> {
-    let (kind, term, command_len) = match message {
-        Message::RequestVote { term, .. } => (REQUEST_VOTE, *term, 0),
-        Message::VoteResponse { term, granted } => {
-            (if *granted { VOTE_GRANTED } else { VOTE_DENIED }, *term, 0)
-        }
+    let (kind, term, fields, command): (_, _, &[u64], &[u8]) = match message {
+        Message::RequestVote {
+            term,
+            last_log_index,
+            last_log_term,
+        } => (REQUEST_VOTE, *term, &[*last_log_index, *last_log_term], &[]),
+        Message::VoteResponse { term, granted } => (
+            if *granted { VOTE_GRANTED } else { VOTE_DENIED },
+            *term,
+            &[],
+            &[],
+        ),
         Message::AppendEntries {
             term,
             prev_log_index,
+            prev_log_term,
+            leader_commit,
             entry,
-            ..
         } => match entry {
             Some(entry) => {
-                if prev_log_index.checked_add(1) != Some(entry.index) {
-                    return Err(Error::InvalidEntries);
-                }
-                if entry.command.len() > MAX_COMMAND_BYTES {
-                    return Err(Error::InvalidLength);
-                }
-                (DATA_APPEND, *term, entry.command.len())
+                validate_append(*prev_log_index, entry, MAX_DATAGRAM_BYTES)?;
+                (
+                    DATA_APPEND,
+                    *term,
+                    &[*prev_log_index, *prev_log_term, *leader_commit, entry.term],
+                    &entry.command,
+                )
             }
-            None => (HEARTBEAT, *term, 0),
+            None => (
+                HEARTBEAT,
+                *term,
+                &[*prev_log_index, *prev_log_term, *leader_commit],
+                &[],
+            ),
         },
-        Message::AppendResponse { term, accepted, .. } => (
+        Message::AppendResponse {
+            term,
+            accepted,
+            match_index,
+            retry_index,
+        } => (
             if *accepted {
                 APPEND_ACCEPTED
             } else {
                 APPEND_REJECTED
             },
             *term,
-            0,
+            &[*match_index, *retry_index],
+            &[],
         ),
-        Message::AppendReceipt { term, .. } => (APPEND_RECEIPT, *term, 0),
-        Message::AppendProbe { term, .. } => (APPEND_PROBE, *term, 0),
+        Message::AppendReceipt { term, through } => (APPEND_RECEIPT, *term, &[*through], &[]),
+        Message::AppendProbe { term, through } => (APPEND_PROBE, *term, &[*through], &[]),
         Message::AppendGap {
             term,
             first,
@@ -156,13 +179,30 @@ pub fn encode_in(message: &Message, domain: WireDomain) -> Result<Frame, Error> 
             if *first == 0 || first > through {
                 return Err(Error::InvalidFields);
             }
-            (APPEND_GAP, *term, 0)
+            (APPEND_GAP, *term, &[*first, *through], &[])
         }
     };
-    let mut bytes = Vec::with_capacity(COMMON_BYTES + fixed_body_bytes(kind)? + command_len);
+    Ok(encode_fields(kind, term, fields, command, domain))
+}
+
+fn validate_append(previous: u64, entry: &Entry, frame_limit: usize) -> Result<(), Error> {
+    if previous.checked_add(1) != Some(entry.index) {
+        return Err(Error::InvalidEntries);
+    }
+    if entry.command.len() > frame_limit - APPEND_OVERHEAD_BYTES {
+        return Err(Error::InvalidLength);
+    }
+    Ok(())
+}
+
+fn encode_fields(kind: u8, term: u64, fields: &[u64], command: &[u8], domain: WireDomain) -> Frame {
+    let mut bytes = Vec::with_capacity(COMMON_BYTES + size_of_val(fields) + command.len());
     encode_header(&mut bytes, kind, term, domain);
-    encode_body(message, &mut bytes);
-    Ok(finish_frame(bytes))
+    for &field in fields {
+        bytes.put_u64(field);
+    }
+    bytes.extend_from_slice(command);
+    finish_frame(bytes)
 }
 
 fn encode_header(bytes: &mut Vec<u8>, kind: u8, term: u64, domain: WireDomain) {
@@ -177,53 +217,13 @@ fn finish_frame(mut bytes: Vec<u8>) -> Frame {
     bytes.into()
 }
 
-fn encode_body(message: &Message, bytes: &mut Vec<u8>) {
-    match message {
-        Message::RequestVote {
-            last_log_index,
-            last_log_term,
-            ..
-        } => {
-            bytes.put_u64(*last_log_index);
-            bytes.put_u64(*last_log_term);
-        }
-        Message::VoteResponse { .. } => {}
-        Message::AppendEntries {
-            prev_log_index,
-            prev_log_term,
-            leader_commit,
-            entry,
-            ..
-        } => {
-            bytes.put_u64(*prev_log_index);
-            bytes.put_u64(*prev_log_term);
-            bytes.put_u64(*leader_commit);
-            if let Some(entry) = entry {
-                bytes.put_u64(entry.term);
-                bytes.extend_from_slice(&entry.command);
-            }
-        }
-        Message::AppendResponse {
-            match_index,
-            retry_index,
-            ..
-        } => {
-            bytes.put_u64(*match_index);
-            bytes.put_u64(*retry_index);
-        }
-        Message::AppendReceipt { through, .. } | Message::AppendProbe { through, .. } => {
-            bytes.put_u64(*through);
-        }
-        Message::AppendGap { first, through, .. } => {
-            bytes.put_u64(*first);
-            bytes.put_u64(*through);
-        }
-    }
-}
-
 /// Packs a contiguous run of appends without waiting for additional entries.
 pub struct AppendBatch {
-    first: Message,
+    term: u64,
+    prev_log_index: u64,
+    prev_log_term: u64,
+    leader_commit: u64,
+    first: Entry,
     domain: WireDomain,
     last_index: u64,
     count: u16,
@@ -233,27 +233,11 @@ pub struct AppendBatch {
     bytes: Vec<u8>,
 }
 
-/// Reusable working memory for finishing compressed append batches.
-#[derive(Default)]
-pub struct AppendScratch {
-    output: Vec<u8>,
-    offsets: Vec<usize>,
-    table: Option<lz4_flex::block::CompressTable>,
-}
-
 impl AppendBatch {
     /// Returns the leader term and first log index covered by the batch.
     #[must_use]
     pub fn start_position(&self) -> (u64, u64) {
-        let Message::AppendEntries {
-            term,
-            prev_log_index,
-            ..
-        } = &self.first
-        else {
-            unreachable!("a batch starts with a data append");
-        };
-        (*term, *prev_log_index + 1)
+        (self.term, self.first.index)
     }
 
     /// Starts a packet with one data append.
@@ -289,21 +273,22 @@ impl AppendBatch {
             return Err(Error::InvalidLength);
         }
         let Message::AppendEntries {
+            term,
             prev_log_index,
-            entry: Some(entry),
-            ..
-        } = &first
+            prev_log_term,
+            leader_commit,
+            entry: Some(first),
+        } = first
         else {
             return Err(Error::InvalidFields);
         };
-        if prev_log_index.checked_add(1) != Some(entry.index) {
-            return Err(Error::InvalidEntries);
-        }
-        if entry.command.len() > frame_limit - APPEND_OVERHEAD_BYTES {
-            return Err(Error::InvalidLength);
-        }
+        validate_append(prev_log_index, &first, frame_limit)?;
         Ok(Self {
-            last_index: entry.index,
+            term,
+            prev_log_index,
+            prev_log_term,
+            leader_commit,
+            last_index: first.index,
             count: 1,
             variable_lengths: false,
             compress: false,
@@ -324,16 +309,6 @@ impl AppendBatch {
     /// Appends a complete record if its metadata matches and it fits the MTU.
     pub fn try_push(&mut self, next: &Message) -> bool {
         let Message::AppendEntries {
-            term,
-            prev_log_index,
-            prev_log_term,
-            leader_commit,
-            entry: Some(first),
-        } = &self.first
-        else {
-            unreachable!("a batch starts with a data append");
-        };
-        let Message::AppendEntries {
             term: next_term,
             prev_log_index: next_prev,
             prev_log_term: next_prev_term,
@@ -343,11 +318,12 @@ impl AppendBatch {
         else {
             return false;
         };
-        let inherited = first.term != *term;
-        let overhead = BATCH_OVERHEAD + usize::from(inherited) * INDEX_BYTES;
+        let first = &self.first;
+        let inherited = first.term != self.term;
+        let header_len = batch_header_len(inherited);
         let variable = self.variable_lengths || entry.command.len() != first.command.len();
         let used = if self.count == 1 {
-            overhead + first.command.len()
+            header_len + CRC_BYTES + first.command.len()
         } else {
             self.bytes.len() + CRC_BYTES
         };
@@ -361,16 +337,16 @@ impl AppendBatch {
                 // For incompressible fixed-size entries, end on an ordinary
                 // packet boundary so the fallback does not create a tiny tail.
                 let max_entries = usize::from(MAX_BATCH_ENTRIES);
-                let fit =
-                    ((self.frame_limit - overhead) / first.command.len()).clamp(1, max_entries);
+                let fit = ((self.frame_limit - header_len - CRC_BYTES) / first.command.len())
+                    .clamp(1, max_entries);
                 let packets = compressed::EXPANSION.min(max_entries / fit);
                 if packets > 1 && usize::from(self.count) >= packets * fit {
                     return false;
                 }
             }
         }
-        if term != next_term
-            || leader_commit != next_commit
+        if self.term != *next_term
+            || self.leader_commit != *next_commit
             || *next_prev != self.last_index
             || *next_prev_term != first.term
             || entry.term != first.term
@@ -391,22 +367,17 @@ impl AppendBatch {
         };
         if self.count == 1 {
             self.bytes = Vec::with_capacity(limit);
-            encode_header(&mut self.bytes, kind, *term, self.domain);
-            self.bytes.put_u64(*prev_log_index);
-            self.bytes.put_u64(*prev_log_term);
-            self.bytes.put_u64(*leader_commit);
+            encode_header(&mut self.bytes, kind, self.term, self.domain);
+            self.bytes.put_u64(self.prev_log_index);
+            self.bytes.put_u64(self.prev_log_term);
+            self.bytes.put_u64(self.leader_commit);
             self.bytes.put_u16(0); // Filled at finish.
             if inherited {
                 self.bytes.put_u64(first.term);
             }
             put_command(&mut self.bytes, &first.command, variable);
         } else if promote {
-            add_command_lengths(
-                &mut self.bytes,
-                overhead - CRC_BYTES,
-                first.command.len(),
-                self.count,
-            );
+            add_command_lengths(&mut self.bytes, header_len, first.command.len(), self.count);
             self.bytes[TAG_BYTES - 1] = kind;
         }
         put_command(&mut self.bytes, &entry.command, variable);
@@ -421,30 +392,17 @@ impl AppendBatch {
     /// # Panics
     ///
     /// Panics if the private builder state violates its validated packet layout.
-    pub fn finish(self) -> impl Iterator<Item = (Frame, usize)> {
-        self.finish_with_scratch(&mut AppendScratch::default())
-    }
-
-    /// Finishes a batch using reusable compression memory. Returned packets
-    /// own their bytes and can outlive or overlap subsequent uses of `scratch`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the private builder state violates its validated packet layout.
-    pub fn finish_with_scratch(
-        mut self,
-        scratch: &mut AppendScratch,
-    ) -> impl Iterator<Item = (Frame, usize)> + use<> {
+    pub fn finish(mut self) -> impl Iterator<Item = (Frame, usize)> {
         let (first, rest) = if self.count == 1 {
             (
                 Some((
-                    encode_in(&self.first, self.domain).expect("validated single append"),
+                    self.single_frame(self.prev_log_index, self.prev_log_term, &self.first.command),
                     1,
                 )),
                 Vec::new(),
             )
         } else if self.compress {
-            (None, compressed::pack(&self, scratch))
+            (None, compressed::pack(&self))
         } else {
             set_batch_count(&mut self.bytes, self.count);
             (
@@ -453,6 +411,16 @@ impl AppendBatch {
             )
         };
         first.into_iter().chain(rest)
+    }
+
+    fn single_frame(&self, previous: u64, previous_term: u64, command: &[u8]) -> Frame {
+        encode_fields(
+            DATA_APPEND,
+            self.term,
+            &[previous, previous_term, self.leader_commit, self.first.term],
+            command,
+            self.domain,
+        )
     }
 }
 
@@ -550,11 +518,7 @@ fn decode_packet_with(
     domain: WireDomain,
 ) -> Result<Message, Error> {
     rest.clear();
-    let result = decode_packet_inner(frame, rest, allow_compression, domain);
-    if result.is_err() {
-        rest.clear();
-    }
-    result
+    decode_packet_inner(frame, rest, allow_compression, domain).inspect_err(|_| rest.clear())
 }
 
 fn decode_packet_inner(
@@ -677,7 +641,7 @@ fn decode_batch(
     variable: bool,
     rest: &mut VecDeque<Message>,
 ) -> Result<Message, Error> {
-    if payload_end < BATCH_OVERHEAD - CRC_BYTES + usize::from(inherited) * INDEX_BYTES {
+    if payload_end < batch_header_len(inherited) {
         return Err(Error::InvalidLength);
     }
     let mut payload = &frame.as_ref()[TAG_BYTES..payload_end];

@@ -4,11 +4,10 @@ use bytes::{Buf, BufMut};
 use lz4_flex::block::{
     CompressTable, compress_into_with_table, decompress_into, get_maximum_output_size,
 };
-use skiff_core::Message;
 
 use super::{
-    AppendBatch, AppendScratch, BATCH_OVERHEAD, CRC_BYTES, DATA_APPEND, Error, INDEX_BYTES,
-    LENGTH_BYTES, MAX_DATAGRAM_BYTES, TAG_BYTES, encode_header, finish_frame, set_batch_count,
+    AppendBatch, CRC_BYTES, Error, INDEX_BYTES, LENGTH_BYTES, MAX_DATAGRAM_BYTES, TAG_BYTES,
+    batch_header_len, finish_frame, set_batch_count,
 };
 use crate::Frame;
 
@@ -24,51 +23,34 @@ enum Compression {
     Skip,
 }
 
-pub(super) fn pack(batch: &AppendBatch, scratch: &mut AppendScratch) -> Vec<(Frame, usize)> {
-    let Message::AppendEntries {
-        term,
-        prev_log_index,
-        prev_log_term,
-        leader_commit,
-        entry: Some(first),
-        ..
-    } = &batch.first
-    else {
-        unreachable!("an append batch contains data");
-    };
-    let header_len = BATCH_OVERHEAD - CRC_BYTES + usize::from(first.term != *term) * INDEX_BYTES;
+pub(super) fn pack(batch: &AppendBatch) -> Vec<(Frame, usize)> {
+    let first = &batch.first;
+    let header_len = batch_header_len(first.term != batch.term);
     let (header, commands) = batch.bytes.split_at(header_len);
-    let AppendScratch {
-        output,
-        offsets,
-        table,
-    } = scratch;
-    command_offsets(batch, commands, first.command.len(), offsets);
+    let offsets = command_offsets(batch, commands);
     let count = usize::from(batch.count);
     let plain_room = batch.frame_limit - CRC_BYTES - header_len;
     let compress_room = plain_room - LENGTH_BYTES;
-    let mut compression = if commands.len() >= MIN_SAVINGS + LENGTH_BYTES {
-        Compression::Probe
+    let (mut output, mut compression) = if commands.len() >= MIN_SAVINGS + LENGTH_BYTES {
+        (
+            vec![0; get_maximum_output_size(commands.len())],
+            Compression::Probe,
+        )
     } else {
-        Compression::Skip
+        (Vec::new(), Compression::Skip)
     };
-    if compression != Compression::Skip {
-        let required = get_maximum_output_size(commands.len());
-        if output.len() < required {
-            output.resize(required, 0);
-        }
-    }
+    let mut table = None;
     let mut packets = Vec::new();
     let mut start = 0;
     while start < count {
-        let plain_end = fitting_end(offsets, start, count, plain_room).max(start + 1);
+        let plain_end = fitting_end(&offsets, start, count, plain_room).max(start + 1);
         let encoded = if compression != Compression::Skip && count - start >= 2 {
             compressed_prefix(
                 commands,
-                offsets,
+                &offsets,
                 start..count,
                 compress_room,
-                output,
+                &mut output,
                 table.get_or_insert_with(CompressTable::default),
                 &mut compression,
             )
@@ -79,23 +61,19 @@ pub(super) fn pack(batch: &AppendBatch, scratch: &mut AppendScratch) -> Vec<(Fra
             (plain_end, &commands[offsets[start]..offsets[plain_end]]),
             |(end, size)| (end, &output[..size]),
         );
-        let previous = prev_log_index + start as u64;
+        let previous = batch.prev_log_index + start as u64;
         let previous_term = if start == 0 {
-            *prev_log_term
+            batch.prev_log_term
         } else {
             first.term
         };
         let size = end - start;
-        let mut bytes = Vec::with_capacity(header_len + payload.len() + LENGTH_BYTES + CRC_BYTES);
-        if size == 1 {
-            encode_header(&mut bytes, DATA_APPEND, *term, batch.domain);
-            bytes.put_u64(previous);
-            bytes.put_u64(previous_term);
-            bytes.put_u64(*leader_commit);
-            bytes.put_u64(first.term);
+        let frame = if size == 1 {
             let length_prefix = usize::from(batch.variable_lengths) * LENGTH_BYTES;
-            bytes.extend_from_slice(&payload[length_prefix..]);
+            batch.single_frame(previous, previous_term, &payload[length_prefix..])
         } else {
+            let mut bytes =
+                Vec::with_capacity(header_len + payload.len() + LENGTH_BYTES + CRC_BYTES);
             bytes.extend_from_slice(header);
             bytes[TAG_BYTES + INDEX_BYTES..TAG_BYTES + 2 * INDEX_BYTES]
                 .copy_from_slice(&previous.to_be_bytes());
@@ -112,27 +90,23 @@ pub(super) fn pack(batch: &AppendBatch, scratch: &mut AppendScratch) -> Vec<(Fra
                 );
             }
             bytes.extend_from_slice(payload);
-        }
-        debug_assert!(bytes.len() + CRC_BYTES <= batch.frame_limit);
-        packets.push((finish_frame(bytes), size));
+            finish_frame(bytes)
+        };
+        debug_assert!(frame.len() <= batch.frame_limit);
+        packets.push((frame, size));
         start = end;
     }
     packets
 }
 
-fn command_offsets(
-    batch: &AppendBatch,
-    commands: &[u8],
-    fixed_len: usize,
-    offsets: &mut Vec<usize>,
-) {
+fn command_offsets(batch: &AppendBatch, commands: &[u8]) -> Vec<usize> {
     let count = usize::from(batch.count);
-    offsets.clear();
     if !batch.variable_lengths {
-        offsets.extend((0..=count).map(|index| index * fixed_len));
-        return;
+        return (0..=count)
+            .map(|index| index * batch.first.command.len())
+            .collect();
     }
-    offsets.reserve(count + 1);
+    let mut offsets = Vec::with_capacity(count + 1);
     let mut remaining = commands;
     offsets.push(0);
     for _ in 0..count {
@@ -140,6 +114,7 @@ fn command_offsets(
         remaining.advance(len);
         offsets.push(commands.len() - remaining.len());
     }
+    offsets
 }
 
 fn fitting_end(offsets: &[usize], start: usize, end: usize, room: usize) -> usize {
@@ -186,7 +161,7 @@ fn compressed_prefix(
 }
 
 pub(super) fn unpack(bytes: &[u8], inherited: bool) -> Result<Frame, Error> {
-    let header_len = BATCH_OVERHEAD - CRC_BYTES + usize::from(inherited) * INDEX_BYTES;
+    let header_len = batch_header_len(inherited);
     if bytes.len() < header_len + LENGTH_BYTES {
         return Err(Error::InvalidLength);
     }
