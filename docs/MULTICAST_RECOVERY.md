@@ -2642,6 +2642,17 @@ away from packing, not with a smaller encoded WAL.
 Grafana: [fixed width](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162479-opaque-fixed32-3-true-22400000ps-60s-drain%2Fskiff-node&from=1798162479000&to=1798162541000),
 [length-prefixed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162541-opaque-fixed32-4-false-22400000ps-60s-drain%2Fskiff-node&from=1798162541000&to=1798162606000).
 
+The fixed-width capacity search confirmed 22.4M
+commands/s over 180 s. Each voter applied 4.032B
+commands with no UDP drops; drain was 6 ms and
+goodput through the last voter was 22.399M
+commands/s (716.78 MB/s), 4.3% above the prefixed
+three-minute result. At 23.2M commands/s offered,
+98.6% of the final third's offer was applied during
+that window, but only 97.2% of the total offer was
+applied by 60 s, missing the capacity criterion.
+Grafana: [fixed-width 180 s confirmation](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162924-opaque-fixed32-capacity-1798162659674383558-5-22400000ps-180s-drain%2Fskiff-node&from=1798162924000&to=1798163106000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
