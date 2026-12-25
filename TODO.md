@@ -10,10 +10,10 @@ under the same quorum and durability rules.
   Raft recovery must leave the checkpoint bytes unchanged.
 - [x] Reject decreasing entry terms in both recovery paths. Check the
   invariant in the extracted scan proof and in public recovery tests.
-- [ ] Make Lean results importable from a separate module. Distinguish
-  extracted Rust contracts, abstract models, and proofs connecting them.
-  Pin and verify the extraction tools in CI, check axiom dependencies, and
-  automate mutations that exercise callers as well as predicates.
+- [x] Make the main Lean results importable and check their axiom dependencies
+  from a separate module. Label extracted contracts and abstract models.
+- [ ] Pin and verify the extraction tools in CI. Automate mutations that
+  exercise callers as well as predicates.
 - [ ] Connect deferred ACKs to exact log-prefix evidence across stale
   completions, suffix replacement, and restart. Construct a certificate from
   the leader's actual quorum selection, then prove election preservation.

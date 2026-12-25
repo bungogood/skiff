@@ -1569,12 +1569,19 @@ to the deterministic tests.
 ## Lean Verification
 
 `./verification/verify.sh` regenerates the Lean translation from the current
-Rust checkout, checks the proofs, then runs the workspace tests. It checks
-[`Recovery.lean`](../verification/Recovery.lean),
-[`Election.lean`](../verification/Election.lean),
-[`Progress.lean`](../verification/Progress.lean), and
-[`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
-storage proof in [`WalPublication.lean`](../verification/WalPublication.lean).
+Rust checkout, checks the proofs, then runs the workspace tests.
+
+| Relationship to Rust | Modules |
+| --- | --- |
+| Extracted contracts | [`Recovery`](../verification/Recovery.lean), [`Election`](../verification/Election.lean), [`Progress`](../verification/Progress.lean), [`DtlsAdmission`](../verification/DtlsAdmission.lean) |
+| Abstract models | [`WalPublication`](../verification/WalPublication.lean), [`StorageContract`](../verification/StorageContract.lean) |
+| Extracted helper and separate model | [`AppendAck`](../verification/AppendAck.lean), [`ReceiptRepair`](../verification/ReceiptRepair.lean) |
+
+[`ProofAudit.lean`](../verification/ProofAudit.lean) imports the public
+contracts from a separate module and checks the axiom dependencies of the
+main results. It permits the standard Lean axioms and, for the ACK theorem,
+the opaque Rust `Bytes` type introduced by extraction.
+
 [`DtlsAdmission.lean`](../verification/DtlsAdmission.lean) checks the extracted
 Rust decisions for certificate-gated pairwise data, first installation of a
 group key from the configured distributor, and data-only multicast. These

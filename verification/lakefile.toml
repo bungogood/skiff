@@ -1,5 +1,5 @@
 name = "skiff-verification"
-defaultTargets = ["Recovery", "Election", "Progress", "AppendAck", "WalPublication", "ReceiptRepair", "StorageContract", "DtlsAdmission"]
+defaultTargets = ["ProofAudit"]
 
 [[require]]
 name = "aeneas"
@@ -36,3 +36,6 @@ name = "GeneratedDtls"
 
 [[lean_lib]]
 name = "DtlsAdmission"
+
+[[lean_lib]]
+name = "ProofAudit"

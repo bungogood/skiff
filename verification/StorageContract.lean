@@ -1,7 +1,9 @@
 module
 
-import Mathlib.Data.Finset.Card
+public import Mathlib.Data.Finset.Card
 import Mathlib.Util.AssertNoSorry
+
+@[expose] public section
 
 namespace Skiff.StorageContract
 
