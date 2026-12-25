@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+af-xdp = ["dep:cc", "dep:pkg-config"]
+dpdk = ["dep:cc", "dep:pkg-config"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
 crc32c.workspace = true

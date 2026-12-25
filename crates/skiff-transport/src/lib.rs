@@ -6,6 +6,8 @@
 //! UDP receives into batches of reusable buffer space. Each [`Frame`] owns
 //! its slice without another payload copy, and frame clones share that memory.
 
+#[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+pub mod bypass;
 pub mod protocol;
 mod simulated;
 mod tcp;
