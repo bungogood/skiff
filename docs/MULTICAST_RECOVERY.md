@@ -2600,6 +2600,25 @@ and throughput rose less than 1%. Neither profile
 kept up with the offer. Grafana:
 [prepare-ahead](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160804-opaque-command-width-128-wal-overlap-3-true-6800000ps-60s-drain%2Fskiff-node&from=1798160804000&to=1798160870000).
 
+### Chicago: 32-byte command capacity
+
+The length-prefixed block profile confirmed a 21.6M
+commands/s offer (691.2 MB/s) with 60 s and 180 s
+runs on the isolated bridge. The three-minute run
+applied 3.888B commands per voter without UDP drops,
+draining in 0.985 s. Through the last voter, it
+delivered 21.48M commands/s including drain
+(687.44 MB/s), with 98.9% of the final minute's
+offer applied during that minute. The one-minute
+22.4M commands/s offer fell behind and drained in
+2.46 s.
+
+The WAL body stayed at about 17.05 bytes per user
+command in both passing runs. This workload uses
+synthetic rotated counters, not a replay of ITCH
+feed messages. Grafana:
+[21.6M commands/s, 180 s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162061-opaque-command-width-32-capacity-1798161731178674519-6-21600000ps-180s-drain%2Fskiff-node&from=1798162061000&to=1798162245000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
