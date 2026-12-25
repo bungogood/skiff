@@ -20,6 +20,10 @@ const MAX_SELECTIVE_REPAIR_BYTES: u64 = 192 * 1024;
 const RECOVERY_LEASE_TICKS: u8 = 4;
 const MAX_UNCOMMITTED_ENTRIES: LogIndex = 1_048_576;
 
+fn valid_entry_term(entry: &Entry, leader_term: Term) -> bool {
+    entry.term != 0 && entry.term <= leader_term
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
     pub(super) match_index: LogIndex,
@@ -206,6 +210,14 @@ impl FollowerProgress {
         }
     }
 
+    fn stage_new_entry(&mut self, log: &mut LogState, entry: &Entry, leader_commit: LogIndex) {
+        // An entry beyond the accepted tail cannot already be durable.
+        debug_assert!(entry.index > log.durable_index);
+        self.note_match(entry.index, leader_commit);
+        self.wait_for_ack(entry.index);
+        log.push(entry.clone());
+    }
+
     fn defer_append(&mut self, append: DeferredAppend) {
         let bytes = append.entry.command.len();
         if self.reordered.len() < usize::from(MAX_REORDER_ENTRIES)
@@ -257,8 +269,7 @@ impl Node {
             || *prev_log_index != self.last_log_index()
             || self.log.term_at(*prev_log_index) != Some(*prev_log_term)
             || prev_log_index.checked_add(1) != Some(entry.index)
-            || entry.term == 0
-            || entry.term > *term
+            || !valid_entry_term(entry, *term)
         {
             return Err(message);
         }
@@ -268,10 +279,7 @@ impl Node {
         if progress.leader != from {
             return Err(message);
         }
-        progress.note_match(entry.index, *leader_commit);
-        // The new index is beyond the log tail, so it cannot already be durable.
-        progress.wait_for_ack(entry.index);
-        self.log.push(entry.clone());
+        progress.stage_new_entry(&mut self.log, entry, *leader_commit);
         let Message::AppendEntries {
             entry: Some(entry), ..
         } = message
@@ -348,7 +356,7 @@ impl Node {
         debug_assert_eq!(term, self.hard_state.current_term);
         if entry
             .as_ref()
-            .is_some_and(|entry| entry.term == 0 || entry.term > term)
+            .is_some_and(|entry| !valid_entry_term(entry, term))
         {
             return vec![self.append_rejection(leader, self.last_log_index() + 1)];
         }
@@ -431,11 +439,11 @@ impl Node {
             // previous request or repair was lost.
             progress.reported_gap = 0;
         }
-        let new_entry = entry.filter(|entry| entry.index > self.last_log_index());
-        if let Some(entry) = &new_entry {
-            self.log.push(entry.clone());
-        }
-        self.finish_append(through, leader_commit, new_entry)
+        self.finish_append(
+            through,
+            leader_commit,
+            entry.filter(|entry| entry.index > last),
+        )
     }
 
     /// Processes one buffered append whose predecessor is now present.
@@ -509,6 +517,16 @@ impl Node {
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             unreachable!("append accepted without an active leader");
         };
+        if let Some(entry) = new_entry {
+            progress.stage_new_entry(&mut self.log, &entry, leader_commit);
+            return vec![
+                Effect::ResetTimer(Timer::Election),
+                Effect::PersistLog {
+                    revision: self.log.revision,
+                    entry,
+                },
+            ];
+        }
         progress.note_match(through, leader_commit);
         let mut effects = vec![Effect::ResetTimer(Timer::Election)];
         let matched = MatchedAppend {
@@ -521,15 +539,7 @@ impl Node {
                 effects.push(effect);
                 effects.extend(self.advance_follower_commit());
             }
-            AppendAck::Wait => {
-                progress.wait_for_ack(through);
-                if let Some(entry) = new_entry {
-                    effects.push(Effect::PersistLog {
-                        revision: self.log.revision,
-                        entry,
-                    });
-                }
-            }
+            AppendAck::Wait => progress.wait_for_ack(through),
             AppendAck::Discard => {}
         }
         effects
