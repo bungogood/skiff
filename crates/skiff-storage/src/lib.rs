@@ -14,7 +14,7 @@ mod wal;
 pub use file_storage::FileStorage;
 pub use hard_state::HardStateStore;
 pub use memory::MemoryStorage;
-pub use wal::{PreparedLog, SegmentedWal, wal_record_bytes};
+pub use wal::{SegmentedWal, wal_record_bytes};
 
 use wal::format::{MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES};
 
@@ -45,14 +45,6 @@ pub trait Storage {
     ///
     /// Returns an implementation-specific validation or storage error.
     fn append_log(&mut self, entries: &[Entry]) -> Result<(), Self::Error>;
-    /// Appends a group encoded independently of the storage writer.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::append_log`].
-    fn append_prepared_log(&mut self, batch: &PreparedLog) -> Result<(), Self::Error> {
-        self.append_log(batch.entries())
-    }
     /// Makes all appended entries durable and returns the durable index.
     ///
     /// # Errors

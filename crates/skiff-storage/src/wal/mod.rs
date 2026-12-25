@@ -1,12 +1,10 @@
 mod block;
 pub(crate) mod format;
 pub(crate) mod history;
-mod prepared;
 mod segment;
 mod truncate;
 
 pub use format::wal_record_bytes;
-pub use prepared::PreparedLog;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -174,42 +172,6 @@ impl SegmentedWal {
         result
     }
 
-    pub(crate) fn append_prepared(&mut self, batch: &PreparedLog) -> Result<(), Error> {
-        if self.poisoned {
-            return Err(Error::Poisoned);
-        }
-        let Some(first) = batch.entries().first() else {
-            return Ok(());
-        };
-        let expected = self.last_index + 1;
-        if first.index != expected {
-            return Err(Error::NonContiguous {
-                expected,
-                actual: first.index,
-            });
-        }
-        if self.blocks.is_some() {
-            for entry in batch.entries() {
-                self.checked_record_len(entry)?;
-            }
-            let result = self.append_blocks(batch.entries(), Some(batch));
-            self.poisoned = result.is_err();
-            return result;
-        }
-        let written = batch.records.len() as u64;
-        if written > self.config.segment_bytes - self.active.write_offset {
-            // Rotation must checkpoint only the records in each segment.
-            return self.append_batch(batch.entries());
-        }
-        if let Err(error) = self.active.write_records(&batch.records) {
-            self.poisoned = true;
-            return Err(error.into());
-        }
-        self.batch_crc = crc32c_append(self.batch_crc, &batch.checksums);
-        self.record_append(written, batch.entries())?;
-        Ok(())
-    }
-
     fn checked_record_len(&self, entry: &Entry) -> Result<u32, Error> {
         let length = record_len(entry)?;
         if format::SEGMENT_HEADER_BYTES + u64::from(length) > self.config.segment_bytes {
@@ -288,7 +250,7 @@ impl SegmentedWal {
 
     fn append_validated(&mut self, entries: &[Entry], mut bytes: u64) -> Result<(), Error> {
         if self.blocks.is_some() {
-            return self.append_blocks(entries, None);
+            return self.append_blocks(entries);
         }
         let mut position = 0;
         while position < entries.len() {
@@ -325,13 +287,8 @@ impl SegmentedWal {
         Ok(())
     }
 
-    fn append_blocks(
-        &mut self,
-        entries: &[Entry],
-        prepared: Option<&PreparedLog>,
-    ) -> Result<(), Error> {
+    fn append_blocks(&mut self, entries: &[Entry]) -> Result<(), Error> {
         let mut next = 0;
-        let mut plain_offset = 0;
         while next < entries.len() {
             if !self.active.blocks {
                 self.rotate(entries[next].index)?;
@@ -351,10 +308,9 @@ impl SegmentedWal {
                 let room = available - output_offset;
                 buffers.plain.clear();
                 let mut batch_logical_bytes = 0;
-                let mut plain_len = 0_usize;
                 for entry in entries[next..].iter().take(stride_left) {
                     let length = record_len(entry).expect("validated record");
-                    let Some(bytes) = plain_len.checked_add(length as usize) else {
+                    let Some(bytes) = buffers.plain.len().checked_add(length as usize) else {
                         break;
                     };
                     if bytes as u64 > room
@@ -362,11 +318,8 @@ impl SegmentedWal {
                     {
                         break;
                     }
-                    if prepared.is_none() {
-                        let checksum = encode_record(entry, length, &mut buffers.plain);
-                        self.batch_crc = crc32c_append(self.batch_crc, &checksum.to_be_bytes());
-                    }
-                    plain_len = bytes;
+                    let checksum = encode_record(entry, length, &mut buffers.plain);
+                    self.batch_crc = crc32c_append(self.batch_crc, &checksum.to_be_bytes());
                     batch_logical_bytes += entry.replication_bytes();
                     next += 1;
                 }
@@ -376,20 +329,8 @@ impl SegmentedWal {
                 if index.is_multiple_of(INDEX_STRIDE) {
                     buffers.marks.push((index, output_offset, logical_bytes));
                 }
-                let plain = if let Some(batch) = prepared {
-                    let checksum_bytes = size_of::<u32>();
-                    self.batch_crc = crc32c_append(
-                        self.batch_crc,
-                        &batch.checksums[block_start * checksum_bytes..next * checksum_bytes],
-                    );
-                    let start = plain_offset;
-                    plain_offset += plain_len;
-                    &batch.records[start..plain_offset]
-                } else {
-                    &buffers.plain
-                };
                 block::append(
-                    plain,
+                    &buffers.plain,
                     u32::try_from(next - block_start).expect("bounded block"),
                     &mut self.write_buffer,
                     &mut buffers.scratch,
@@ -728,11 +669,7 @@ mod tests {
         {
             let mut wal =
                 SegmentedWal::open_indexed(directory.path(), config, WalCompression::Lz4).unwrap();
-            let mut prepared = PreparedLog::default();
-            for entry in &entries[41..] {
-                prepared.push(entry.clone()).unwrap();
-            }
-            wal.append_prepared(&prepared).unwrap();
+            wal.append_batch(&entries[41..]).unwrap();
             assert!(wal.stats().rotations > 1);
             assert!(wal.stats().appended_bytes < 1459 * 64 / 2);
             assert_eq!(wal.entries(253..519).unwrap(), entries[252..518]);

@@ -6,7 +6,7 @@ use std::path::Path;
 use skiff_core::{Entry, HardState, LogIndex, Node, NodeId, RecoveredState, RecoveryError};
 
 use crate::fs::sync_directory;
-use crate::{Config, Error, HardStateStore, PreparedLog, SegmentedWal, Storage, WalCompression};
+use crate::{Config, Error, HardStateStore, SegmentedWal, Storage, WalCompression};
 
 const MANIFEST_FILE_NAME: &str = "storage.manifest";
 const MANIFEST_PREP_FILE_NAME: &str = "storage.manifest.prep";
@@ -128,10 +128,6 @@ impl Storage for FileStorage {
 
     fn append_log(&mut self, entries: &[Entry]) -> Result<(), Self::Error> {
         self.wal.append_batch(entries)
-    }
-
-    fn append_prepared_log(&mut self, batch: &PreparedLog) -> Result<(), Self::Error> {
-        self.wal.append_prepared(batch)
     }
 
     fn sync_log(&mut self) -> Result<LogIndex, Self::Error> {
