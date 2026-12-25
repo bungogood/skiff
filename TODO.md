@@ -43,9 +43,9 @@ under the same quorum and durability rules.
   backpressure. Bound work per turn, reserve control capacity, and make a
   full outbound queue nonfatal. Make deferred replication retryable and
   retire stale queued sends after a term change.
-- [ ] Bound admitted-but-uncommitted work by entries and bytes, separately from
-  writer capacity and the per-peer replication window. Report admitted,
-  committed, and applied work at timed shutdown.
+- [ ] Add an entry-count limit for admitted-but-uncommitted work alongside
+  the existing byte limit. Report admitted, committed, and applied work at
+  timed shutdown.
 - [ ] Add a current-term no-op on leadership acquisition so an idle cluster can
   relearn commit progress after restart. Test idle restart and writer ordering
   across leader changes and suffix replacement.
@@ -107,16 +107,16 @@ under the same quorum and durability rules.
   and snapshot installation for followers behind the retained prefix.
   Handle membership changes separately.
 - [ ] Validate constructible messages against codec limits at the input
-  boundary. Document the trusted-network assumption: source endpoint checks
-  are in place; peer authentication is not.
+  boundary. Plain transports require a trusted network; authenticated TCP
+  TLS and UDP DTLS pin directed traffic to configured peers.
 - [ ] Keep consensus transition rules in core and defensive checks at
   storage entry points. Narrow the public storage API around `FileStorage`
   while retaining memory and fault-injection backends for tests.
-- [ ] Read retry and catch-up entries from storage when the runtime starts
-  evicting in-memory log entries.
+- [x] Read retry and catch-up entries on demand from sparse WAL history after
+  the runtime evicts in-memory log entries.
 - [ ] Automate formatting, strict Clippy, workspace tests, Lean verification,
   and AArch64 Linux builds. Keep macOS as the portable baseline.
-- [ ] Add a concise root README describing what runs today and the scope of the
+- [x] Add a concise root README describing what runs today and the scope of the
   Lean proofs.
 
 ## Wire and disk format experiments

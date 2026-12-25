@@ -1,5 +1,26 @@
 # Chicago bare-metal runbook
 
+## Preflight audit
+
+| Area | Finding |
+| --- | --- |
+| Raft core and verification | The deterministic `no_std` core still owns election, commit, and repair decisions. Lean checks extracted transitions; the proof that later leaders retain the exact committed prefix is still open. |
+| Runtime | Unicast and multicast now share append-packet rollover. An unpaced outbound queue at capacity can still stop the process, so treat a queue-cap error as an incomplete trial. Preserve pacing and queue settings across comparisons. |
+| Storage | Production recovery streams the WAL and retains the tail. The public `Storage::recovered_state` convenience method can still materialize the full log; its file-backed callers in this repo are tests. The cold catch-up regression sends the same first three entries with one history page load instead of four on `42087a8`. |
+| Transport | DTLS now refreshes its library clock on each receive turn. The encrypted multicast smoke exercised the real group socket and directed repair. TCP, TLS, and UDP use the same disk/runtime path; XDP and DPDK remain receive-only probes. |
+| Benchmarks | The fixed-offer feeder is in the node and uses raw user bytes. The runner checks exact disk-voter apply and distinguishes feeder lag from full-apply drain. CPU and on-interface accounting come from host measurements. |
+
+On the isolated Linux ARM64 VM, DTLS multicast offered 24,000,000 user
+bytes in three seconds at a 256-byte command width. All three disk voters
+fully applied both runs: clean drain was 0.17 s, and drain after 10,533
+induced multicast drops at one voter was 1.18 s. Loopback TCP also
+verified exact apply for both command widths at 1.024 MB/s. Repeated
+8 MB/s loopback TCP offers on the VM fully drained but fell behind during
+the offer. These were preflight checks; the bare-metal host has not been
+provisioned.
+
+## Topology
+
 Use a single bare-metal host with three real disk voters and fresh WALs
 for each trial. Use loopback for TCP or an isolated on-box bridge and
 three network namespaces for multicast. Bind voter ports to those
