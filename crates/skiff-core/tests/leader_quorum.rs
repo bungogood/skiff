@@ -6,15 +6,19 @@ use skiff_core::{
 
 fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
     effects.iter().filter_map(|effect| {
-        let Effect::Send {
-            recipient,
-            message:
-                Message::AppendEntries {
-                    leader_commit,
-                    entry,
-                    ..
-                },
-        } = effect
+        let (Effect::Send { recipient, message }
+        | Effect::Repair {
+            recipient: Some(recipient),
+            message,
+        }) = effect
+        else {
+            return None;
+        };
+        let Message::AppendEntries {
+            leader_commit,
+            entry,
+            ..
+        } = message
         else {
             return None;
         };
@@ -36,7 +40,22 @@ fn live_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
 
 fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
     effects.iter().filter_map(|effect| {
-        let Effect::MulticastRepair(Message::AppendEntries {
+        let Effect::Repair {
+            recipient: None,
+            message: Message::AppendEntries {
+                entry: Some(entry), ..
+            },
+        } = effect
+        else {
+            return None;
+        };
+        Some(entry.index)
+    })
+}
+
+fn replay_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
+    effects.iter().filter_map(|effect| {
+        let Effect::MulticastReplay(Message::AppendEntries {
             entry: Some(entry), ..
         }) = effect
         else {
@@ -492,7 +511,7 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(live_indexes(&retry).next().is_none());
     assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|entry| entry.index <= 6)));
-    assert!(repair_indexes(&retry).all(|index| index <= 6));
+    assert!(replay_indexes(&retry).all(|index| index <= 6));
     assert_eq!(node.commit_index(), 4);
 
     // Now the slower follower finishes one entry at a time. The leader
@@ -662,7 +681,7 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
         if multicast {
             assert!(live_indexes(&live).eq(1..=4));
             assert!(repair_indexes(&repairs).eq(2..=3));
-            assert!(repair_indexes(&fallback).next().is_none());
+            assert!(replay_indexes(&fallback).next().is_none());
             assert_eq!(
                 fallback
                     .iter()
@@ -1003,7 +1022,7 @@ fn selective_repair_keeps_raft_prefix_search_after_election() {
             retry_index: 2,
         },
     });
-    assert!(repair_indexes(&reject).eq([2]));
+    assert!(replay_indexes(&reject).eq([2]));
     node.step(Event::Received {
         from: 2,
         message: Message::AppendResponse {

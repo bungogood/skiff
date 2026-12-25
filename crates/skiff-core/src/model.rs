@@ -217,8 +217,14 @@ pub enum Effect {
     },
     /// Publish one new append to the multicast group.
     MulticastAppend(Message),
-    /// Send one repair append to the group, independently of the live stream.
-    MulticastRepair(Message),
+    /// Replay an existing append on the group during retry or prefix search.
+    MulticastReplay(Message),
+    /// Fill a requested gap. Share the append on the group when the gap
+    /// overlaps across voters; otherwise send to the requesting voter.
+    Repair {
+        recipient: Option<NodeId>,
+        message: Message,
+    },
     ResetTimer(Timer),
     Apply(Vec<Entry>),
 }

@@ -658,7 +658,10 @@ impl Node {
             .log
             .window_tip(first - 1, through, MAX_GAP_REPAIR_BYTES);
         (first..=capped)
-            .map(|index| Self::append_effect(&self.log, term, follower, index - 1, Some(index)))
+            .map(|index| Effect::Repair {
+                recipient: Some(follower),
+                message: Self::append_message(&self.log, term, index - 1, Some(index)),
+            })
             .collect()
     }
 
@@ -753,10 +756,17 @@ impl Node {
             let Some(&(_, _, peer)) = demand.next() else {
                 continue;
             };
-            if demand.next().is_some() {
-                Self::emit_multicast_ranges(log, term, live, &mut [(after, through)], effects);
+            let recipient = if demand.next().is_some() {
+                live.repaired_through = live.repaired_through.max(through);
+                None
             } else {
-                Self::emit_appends(log, term, peer, after, through, effects);
+                Some(peer)
+            };
+            for index in (after + 1)..=through {
+                effects.push(Effect::Repair {
+                    recipient,
+                    message: Self::append_message(log, term, index - 1, Some(index)),
+                });
             }
         }
     }
@@ -1135,7 +1145,7 @@ impl Node {
             let after = after.max(emitted);
             if after < through {
                 for index in (after + 1)..=through {
-                    effects.push(Effect::MulticastRepair(Self::append_message(
+                    effects.push(Effect::MulticastReplay(Self::append_message(
                         log,
                         term,
                         index - 1,

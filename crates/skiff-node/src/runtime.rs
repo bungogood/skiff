@@ -202,8 +202,7 @@ impl Outbound {
     }
 
     fn directed_repair(&self) -> bool {
-        (self.kind == OutboundKind::GapRepair || self.kind == OutboundKind::Append)
-            && !self.destination.ip().is_multicast()
+        self.kind == OutboundKind::GapRepair && !self.destination.ip().is_multicast()
     }
 }
 
@@ -247,6 +246,7 @@ impl UdpPacing {
 #[derive(PartialEq)]
 enum AppendRoute {
     Peers(Vec<NodeId>),
+    Repair(NodeId),
     Group(SocketAddr, OutboundKind),
 }
 
@@ -618,7 +618,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         if saw_gap {
             let effects = self.node.step(Event::FlushRepairs);
-            self.queue_effects(effects.into(), Some(&mut reply), OutboundKind::GapRepair)?;
+            self.execute_receive_effects(effects, &mut reply)?;
         }
         self.flush_append_reply(&mut reply)?;
         self.flush_outbound()?;
@@ -665,13 +665,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 Ok(())
             }
             Err(message) => {
-                let kind = if let Message::AppendGap { .. } = message {
-                    OutboundKind::GapRepair
-                } else {
-                    OutboundKind::Append
-                };
                 let effects = self.node.step(Event::Received { from, message });
-                self.queue_effects(effects.into(), Some(reply), kind)
+                self.execute_receive_effects(effects, reply)
             }
         }
     }
@@ -681,7 +676,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         effects: Vec<Effect>,
         reply: &mut Option<AppendReply>,
     ) -> Result<(), RuntimeError> {
-        self.queue_effects(effects.into(), Some(reply), OutboundKind::Append)
+        self.queue_effects(effects.into(), Some(reply))
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
@@ -743,7 +738,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn execute_effects(&mut self, effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
-        self.queue_effects(effects, None, OutboundKind::Append)?;
+        self.queue_effects(effects, None)?;
         self.flush_outbound()
     }
 
@@ -751,7 +746,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         &mut self,
         mut effects: VecDeque<Effect>,
         mut receive_reply: Option<&mut Option<AppendReply>>,
-        append_kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
         let mut pending = None;
         let mut recipients = Vec::new();
@@ -762,8 +756,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     ..
                 }
                 | Effect::MulticastAppend(_)
-                | Effect::MulticastRepair(_) => {}
-                _ => self.finish_append_packet(pending.take(), append_kind)?,
+                | Effect::MulticastReplay(_)
+                | Effect::Repair { .. } => {}
+                _ => self.finish_append_packet(pending.take())?,
             }
             let write = match effect {
                 Effect::HistoryReadFailed(error) => {
@@ -784,7 +779,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         &mut effects,
                         &mut recipients,
                         &mut pending,
-                        append_kind,
                     )?;
                     continue;
                 }
@@ -792,11 +786,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.queue_control(recipient, &message, OutboundKind::Keepalive)?;
                     continue;
                 }
-                Effect::MulticastAppend(_) | Effect::MulticastRepair(_) => {
+                Effect::MulticastAppend(_) | Effect::MulticastReplay(_) | Effect::Repair { .. } => {
                     if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
                     }
-                    self.queue_multicast(effect, &mut pending, append_kind)?;
+                    self.queue_planned_append(effect, &mut pending)?;
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -825,7 +819,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 effects.extend(self.node.step(completion.report(&self.telemetry)));
             }
         }
-        self.finish_append_packet(pending, append_kind)
+        self.finish_append_packet(pending)
     }
 
     fn defer_append_reply(
@@ -900,7 +894,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         effects: &mut VecDeque<Effect>,
         recipients: &mut Vec<NodeId>,
         pending: &mut Option<(AppendRoute, AppendBatch)>,
-        append_kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
         let Message::AppendEntries { entry, .. } = &message else {
             return self.queue_control(recipient, &message, OutboundKind::Control);
@@ -935,7 +928,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             recipients.clear();
             return Ok(());
         }
-        self.finish_append_packet(pending.take(), append_kind)?;
+        self.finish_append_packet(pending.take())?;
         *pending = Some((
             AppendRoute::Peers(std::mem::take(recipients)),
             start_append_packet(message, self.append_frame_bytes, self.wire_domain)?,
@@ -946,7 +939,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn finish_append_packet(
         &mut self,
         pending: Option<(AppendRoute, AppendBatch)>,
-        kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
         let Some((route, batch)) = pending else {
             return Ok(());
@@ -963,13 +955,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             None
         };
         match route {
-            AppendRoute::Peers(peers) => self.route_unicast(
-                &peers,
-                frame,
-                kind,
-                entries,
-                range.filter(|_| kind == OutboundKind::GapRepair),
-            ),
+            AppendRoute::Peers(peers) => {
+                self.route_unicast(&peers, frame, OutboundKind::Append, entries, None)
+            }
+            AppendRoute::Repair(peer) => {
+                self.route_unicast(&[peer], frame, OutboundKind::GapRepair, entries, range)
+            }
             AppendRoute::Group(group, kind) => self.enqueue_packet_with_range(
                 group,
                 frame,
@@ -1000,38 +991,42 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.enqueue_packet_with_range(self.peer_address(last)?, frame, kind, entries, repair)
     }
 
-    fn queue_multicast(
+    fn queue_planned_append(
         &mut self,
         effect: Effect,
         pending: &mut Option<(AppendRoute, AppendBatch)>,
-        append_kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
-        let TransportProfile::UdpMulticast { group } = self.profile else {
-            return Err(RuntimeError::new(
-                "multicast append requires a multicast group",
-            ));
+        let group_route = |kind| {
+            let TransportProfile::UdpMulticast { group } = self.profile else {
+                return Err(RuntimeError::new(
+                    "multicast append requires a multicast group",
+                ));
+            };
+            Ok(AppendRoute::Group(group, kind))
         };
-        let (kind, message) = match effect {
-            Effect::MulticastAppend(message) => (OutboundKind::MulticastLive, message),
-            Effect::MulticastRepair(message) => (
-                if append_kind == OutboundKind::GapRepair {
-                    OutboundKind::GapRepair
-                } else {
-                    // Raft prefix search can also send data on the group.
-                    OutboundKind::MulticastReplay
-                },
-                message,
-            ),
-            _ => unreachable!("matched a multicast effect"),
+        let (route, message) = match effect {
+            Effect::MulticastAppend(message) => {
+                (group_route(OutboundKind::MulticastLive)?, message)
+            }
+            Effect::MulticastReplay(message) => {
+                (group_route(OutboundKind::MulticastReplay)?, message)
+            }
+            Effect::Repair { recipient, message } => {
+                let route = match recipient {
+                    Some(peer) => AppendRoute::Repair(peer),
+                    None => group_route(OutboundKind::GapRepair)?,
+                };
+                (route, message)
+            }
+            _ => unreachable!("matched a planned append"),
         };
-        let route = AppendRoute::Group(group, kind);
         if let Some((current, batch)) = pending
             && *current == route
             && batch.try_push(&message)
         {
             return Ok(());
         }
-        self.finish_append_packet(pending.take(), append_kind)?;
+        self.finish_append_packet(pending.take())?;
         *pending = Some((
             route,
             start_append_packet(message, self.append_frame_bytes, self.wire_domain)?,
@@ -1919,26 +1914,35 @@ mod tests {
         let item = runtime.outbound.front().unwrap();
         assert_eq!(item.destination, group);
         assert_eq!(item.logical_deliveries, 3);
-        assert_eq!(runtime.outbound[0].logical_deliveries, 3);
     }
 
     #[test]
-    fn udp_multicast_queues_shared_gap_repair_on_the_live_group() {
+    fn udp_multicast_routes_shared_and_directed_gap_repairs() {
         let group = "239.192.0.1:9100".parse().unwrap();
         let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
         runtime
-            .queue_effects(
-                VecDeque::from([Effect::MulticastRepair(append(1))]),
-                None,
-                OutboundKind::GapRepair,
-            )
+            .execute_effects(VecDeque::from([
+                Effect::Repair {
+                    recipient: None,
+                    message: append(1),
+                },
+                Effect::Repair {
+                    recipient: Some(2),
+                    message: append(2),
+                },
+            ]))
             .unwrap();
-        assert_eq!(runtime.outbound.len(), 1);
+        assert_eq!(runtime.outbound.len(), 2);
         let repair = runtime.outbound.front().unwrap();
         assert_eq!(repair.destination, group);
         assert!(repair.kind == OutboundKind::GapRepair);
         assert_eq!(repair.logical_deliveries, 3);
         assert!(repair.append_range.is_some());
+        let directed = &runtime.outbound[1];
+        assert_eq!(directed.destination, runtime.peers[&2]);
+        assert!(directed.directed_repair());
+        assert_eq!(directed.logical_deliveries, 1);
+        assert!(directed.append_range.is_some());
     }
 
     #[test]
@@ -1948,7 +1952,7 @@ mod tests {
         runtime
             .execute_effects(VecDeque::from([
                 Effect::MulticastAppend(append(1)),
-                Effect::MulticastRepair(append(2)),
+                Effect::MulticastReplay(append(2)),
             ]))
             .unwrap();
         assert!(
