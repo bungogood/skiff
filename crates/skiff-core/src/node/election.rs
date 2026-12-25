@@ -52,7 +52,8 @@ impl Node {
         // persists this vote. Include those entries in the freshness check.
         let local_index = self.last_log_index();
         let local_term = self.log.term_at(local_index).unwrap_or(0);
-        let up_to_date = (last_log_term, last_log_index) >= (local_term, local_index);
+        let up_to_date =
+            candidate_log_is_up_to_date(last_log_term, last_log_index, local_term, local_index);
         if term > self.hard_state.current_term {
             return self.persist_hard_state(
                 HardState {
@@ -178,4 +179,14 @@ impl Node {
             },
         }
     }
+}
+
+// Raft compares the last entry's term first, then its index within that term.
+fn candidate_log_is_up_to_date(
+    candidate_term: Term,
+    candidate_index: LogIndex,
+    local_term: Term,
+    local_index: LogIndex,
+) -> bool {
+    candidate_term > local_term || (candidate_term == local_term && candidate_index >= local_index)
 }

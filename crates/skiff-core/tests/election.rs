@@ -1,5 +1,7 @@
 use bytes::Bytes;
-use skiff_core::{Effect, Entry, Event, HardState, LogRevision, Message, Node, Role, Timer};
+use skiff_core::{
+    Effect, Entry, Event, HardState, LogRevision, Message, Node, RecoveredState, Role, Timer,
+};
 
 fn node(id: u32) -> Node {
     Node::new(id, [1, 2, 3].into_iter().filter(|peer| *peer != id)).unwrap()
@@ -182,6 +184,54 @@ fn higher_term_vote_checks_appends_queued_ahead_of_the_vote() {
             Effect::ResetTimer(Timer::Election),
         ]
     );
+}
+
+#[test]
+fn recovered_voter_compares_log_term_before_length() {
+    for (last_log_term, last_log_index, granted) in
+        [(1, 3, false), (3, 1, true), (2, 1, false), (2, 2, true)]
+    {
+        let mut node = Node::recover(
+            1,
+            [2, 3],
+            RecoveredState {
+                hard_state: HardState {
+                    current_term: 3,
+                    voted_for: None,
+                },
+                log: (1..=2)
+                    .map(|index| Entry {
+                        term: 2,
+                        index,
+                        command: Bytes::new(),
+                    })
+                    .collect(),
+            },
+        )
+        .unwrap();
+        let next_state = HardState {
+            current_term: 4,
+            voted_for: granted.then_some(2),
+        };
+        assert_eq!(
+            node.step(Event::Received {
+                from: 2,
+                message: Message::RequestVote {
+                    term: 4,
+                    last_log_term,
+                    last_log_index,
+                },
+            }),
+            vec![Effect::PersistHardState(next_state)]
+        );
+        assert!(
+            node.step(Event::HardStatePersisted(next_state))
+                .contains(&Effect::Send {
+                    recipient: 2,
+                    message: Message::VoteResponse { term: 4, granted },
+                })
+        );
+    }
 }
 
 #[test]

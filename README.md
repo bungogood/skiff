@@ -15,8 +15,8 @@ candidate is the smaller of its own durable index and the quorum's durable
 index. Even if a remote quorum syncs first, the leader cannot commit past
 its own synced prefix.
 
-Lean checks the Rust commit calculation, including the leader's current-term
-rule, the follower's ACK gate, and the gate for replacing a log suffix.
+Lean checks the Rust commit calculation, the follower's ACK gate, the vote
+freshness rule, and the gate for replacing a log suffix.
 Run `./verification/verify.sh` to regenerate the Lean translation from Rust
 and run the workspace tests. The full failover proof is still open: we need
 to connect quorum selection to the exact stored entries and show that every

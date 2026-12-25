@@ -1,5 +1,5 @@
 name = "skiff-verification"
-defaultTargets = ["Recovery", "Progress", "AppendAck", "WalPublication", "ReceiptRepair", "StorageContract"]
+defaultTargets = ["Recovery", "Election", "Progress", "AppendAck", "WalPublication", "ReceiptRepair", "StorageContract"]
 
 [[require]]
 name = "aeneas"
@@ -12,6 +12,9 @@ name = "Generated"
 
 [[lean_lib]]
 name = "Recovery"
+
+[[lean_lib]]
+name = "Election"
 
 [[lean_lib]]
 name = "Progress"

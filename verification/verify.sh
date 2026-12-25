@@ -11,6 +11,7 @@ roots='crate::node::recovery::validate_recovered_entry,crate::node::recovery::va
 roots+=',crate::node::commit::follower_commit_index'
 roots+=',crate::node::commit::leader_commit_candidate,crate::node::commit::leader_commit_index'
 roots+=',crate::node::log::can_replace_suffix'
+roots+=',crate::node::election::candidate_log_is_up_to_date'
 roots+=',crate::node::append_ack::append_ack'
 roots+=',crate::node::receipt::advance_received,crate::node::receipt::retry_after'
 "$CHARON" cargo --preset=aeneas \
