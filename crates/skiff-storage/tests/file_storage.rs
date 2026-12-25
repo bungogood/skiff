@@ -33,7 +33,7 @@ fn facade_persists_and_recovers_both_stores() {
         );
         storage.persist_hard_state(state).unwrap();
         storage.append_log(&[entry(1), entry(2)]).unwrap();
-        assert!(storage.recovered_state().unwrap().log.is_empty());
+        assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
         assert!(storage.last_checkpoint_sync_ns().is_none());
         assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
         assert_eq!(storage.sync_log().unwrap(), 2);
@@ -82,9 +82,8 @@ fn initialized_facade_rejects_deleted_wal_segments() {
         }
     }
 
-    let error = match FileStorage::open(directory.path(), SMALL_WAL) {
-        Ok(_) => panic!("deleted WAL was silently recreated"),
-        Err(error) => error,
+    let Err(error) = FileStorage::open(directory.path(), SMALL_WAL) else {
+        panic!("deleted WAL was silently recreated");
     };
     let Error::MissingWalSegments { directory: path } = error else {
         panic!("expected missing WAL segments, got {error}");
@@ -111,7 +110,7 @@ fn log_batches_recover_with_one_checkpoint_and_across_rotation() {
         let mut storage = FileStorage::open(directory.path(), config).unwrap();
         storage.append_log(&entries[..1]).unwrap();
         storage.append_log(&entries[1..3]).unwrap();
-        assert!(storage.recovered_state().unwrap().log.is_empty());
+        assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
         assert_eq!(storage.sync_log().unwrap(), 3);
     }
     {
@@ -302,7 +301,7 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
         assert_eq!(node.applied_index(), start as u64);
         effects = node.step(Event::ApplicationCompleted(end as u64));
     }
-    assert!(effects.is_empty());
+    assert_eq!(effects, [] as [Effect; 0]);
     assert!(node.take_history_read_stats().pages_loaded > 0);
 
     let replacement = Entry {

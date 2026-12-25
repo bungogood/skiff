@@ -14,7 +14,7 @@ fn append_and_sync_have_distinct_durability() {
     let mut storage = MemoryStorage::default();
     storage.append_log(&[entry(1), entry(2)]).unwrap();
 
-    assert!(storage.recovered_state().unwrap().log.is_empty());
+    assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
     assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
     assert_eq!(storage.term(2).unwrap(), Some(1));
     assert_eq!(storage.sync_log().unwrap(), 2);
@@ -31,12 +31,12 @@ fn restart_discards_only_the_unsynced_suffix() {
     storage.sync_log().unwrap();
     storage.append_log(&[entry(2)]).unwrap();
     assert_eq!(storage.entries(1..3).unwrap(), [entry(1), entry(2)]);
-    assert!(storage.entries(3..3).unwrap().is_empty());
+    assert_eq!(storage.entries(3..3).unwrap(), [] as [Entry; 0]);
 
     let storage = storage.restart();
     assert_eq!(storage.recovered_state().unwrap().log, vec![entry(1)]);
     assert_eq!(storage.entries(1..2).unwrap(), vec![entry(1)]);
-    assert!(storage.entries(2..2).unwrap().is_empty());
+    assert_eq!(storage.entries(2..2).unwrap(), [] as [Entry; 0]);
     assert!(storage.entries(2..3).is_err());
 }
 
@@ -50,7 +50,7 @@ fn invalid_batch_is_rejected_without_appending_its_prefix() {
     else {
         panic!("expected a gap at index 2");
     };
-    assert!(storage.recovered_state().unwrap().log.is_empty());
+    assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
     assert_eq!(storage.entry(1).unwrap(), None);
 }
 

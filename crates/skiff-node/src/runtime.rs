@@ -348,7 +348,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             TransportProfile::UdpUnicast | TransportProfile::Tcp | TransportProfile::TcpTls => node,
         };
         let now = Instant::now();
-        let election_span_ms = (election_max - election_min).as_millis().saturating_add(1);
+        let election_span_ms = election_max
+            .saturating_sub(election_min)
+            .as_millis()
+            .saturating_add(1);
         let mut runtime = Self {
             node,
             transport,
@@ -1625,7 +1628,7 @@ mod tests {
         pacing.sent(long_after_due, 32 * 1024, 32);
         assert_eq!(
             pacing.next_send.duration_since(long_after_due),
-            interval - interval / 2
+            interval.checked_sub(interval / 2).unwrap()
         );
     }
 

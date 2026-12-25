@@ -160,7 +160,7 @@ fn tls_rejects_a_ca_valid_certificate_for_the_wrong_endpoint() {
 
     let deadline = Instant::now() + TIMEOUT;
     while !client.is_finished() {
-        assert!(receive(&mut receiver, claimed).is_empty());
+        assert_eq!(receive(&mut receiver, claimed), Vec::<Frame>::new());
         assert!(
             Instant::now() < deadline,
             "receiver did not close the unauthorized connection"
@@ -168,7 +168,7 @@ fn tls_rejects_a_ca_valid_certificate_for_the_wrong_endpoint() {
         thread::sleep(Duration::from_millis(1));
     }
     client.join().unwrap();
-    assert!(receive(&mut receiver, claimed).is_empty());
+    assert_eq!(receive(&mut receiver, claimed), Vec::<Frame>::new());
 }
 
 fn receive(transport: &mut TcpTransport, peer: SocketAddr) -> Vec<Frame> {

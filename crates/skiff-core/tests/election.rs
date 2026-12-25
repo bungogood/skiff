@@ -25,7 +25,7 @@ fn campaign_persists_term_and_self_vote_before_requesting_votes() {
     );
     assert_eq!(node.role(), Role::Follower);
     assert_eq!(node.hard_state(), HardState::default());
-    assert!(
+    assert_eq!(
         node.step(Event::Received {
             from: 2,
             message: Message::AppendEntries {
@@ -35,8 +35,8 @@ fn campaign_persists_term_and_self_vote_before_requesting_votes() {
                 leader_commit: 0,
                 entry: None,
             },
-        })
-        .is_empty()
+        }),
+        [] as [Effect; 0]
     );
 
     let effects = persist_campaign(&mut node, state);
@@ -163,12 +163,12 @@ fn higher_term_vote_checks_appends_queued_ahead_of_the_vote() {
         }),
         vec![Effect::Persist(Write::HardState(term_two))]
     );
-    assert!(
+    assert_eq!(
         node.step(Event::LogDurable {
             revision: LogRevision::INITIAL,
             through: 1,
-        })
-        .is_empty()
+        }),
+        [] as [Effect; 0]
     );
     assert_eq!(node.durable_index(), 1);
     assert_eq!(
@@ -318,12 +318,12 @@ fn log_durability_completion_is_recorded_while_a_hard_state_write_is_pending() {
         node.step(Event::Campaign),
         vec![Effect::Persist(Write::HardState(campaign))]
     );
-    assert!(
+    assert_eq!(
         node.step(Event::LogDurable {
             revision: LogRevision::INITIAL,
             through: 1,
-        })
-        .is_empty()
+        }),
+        [] as [Effect; 0]
     );
     assert_eq!(node.durable_index(), 1);
 

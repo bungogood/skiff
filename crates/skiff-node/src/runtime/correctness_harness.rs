@@ -813,7 +813,7 @@ fn minority_partition_allows_majority_commit_and_healed_catch_up() {
     harness.drain_partitioned(3).unwrap();
     assert_eq!(harness.nodes[&1].node.commit_index(), 1);
     assert_eq!(harness.nodes[&2].node.commit_index(), 1);
-    assert!(harness.nodes[&3].node.log().is_empty());
+    assert_eq!(harness.nodes[&3].node.log(), []);
 
     harness.heartbeat(1).unwrap();
     harness.drain().unwrap();
@@ -992,7 +992,7 @@ fn hard_state_failure_prevents_dependent_vote_requests() {
     let error = runtime.deliver(Event::Campaign).unwrap_err();
 
     assert!(error.to_string().contains("hard-state persistence failed"));
-    assert!(network.pending().is_empty());
+    assert_eq!(network.pending(), [] as [PendingDatagram; 0]);
     assert_eq!(
         runtime.storage.recovered_state().unwrap().hard_state,
         HardState::default()
@@ -1027,7 +1027,7 @@ fn log_sync_failure_prevents_dependent_append_messages() {
         .unwrap_err();
 
     assert!(error.to_string().contains("log synchronization failed"));
-    assert!(network.pending().is_empty());
+    assert_eq!(network.pending(), [] as [PendingDatagram; 0]);
     assert_eq!(runtime.node.durable_index(), 0);
     assert_eq!(runtime.node.log().len(), 1);
 }
@@ -1221,7 +1221,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
             .unwrap_err();
         assert!(error.to_string().contains("pending storage write(s)"));
         let heartbeats = network.pending();
-        assert!(!heartbeats.is_empty());
+        assert_ne!(heartbeats, [] as [PendingDatagram; 0]);
         for datagram in heartbeats {
             let Message::AppendEntries {
                 entry: None,
@@ -1243,7 +1243,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
                     .is::<InjectedStorageError>()
             );
             assert_eq!(runtime.node.durable_index(), 0);
-            assert!(network.pending().is_empty());
+            assert_eq!(network.pending(), [] as [PendingDatagram; 0]);
         } else {
             assert!(runtime.poll_storage(timeout).unwrap());
             assert_eq!(runtime.node.durable_index(), 1);

@@ -54,7 +54,7 @@ fn receive(node: &mut Node, message: Message) -> Vec<Effect> {
 fn buffered_appends_do_not_cross_a_term_change() {
     let mut node = follower();
     receive(&mut node, append(Some(entry(2)), 0));
-    assert!(node.log().is_empty());
+    assert_eq!(node.log(), []);
     assert!(node.resume_append().is_none());
 
     let state = HardState {
@@ -92,7 +92,7 @@ fn a_discarded_out_of_order_append_still_reveals_a_gap() {
         command: Bytes::from_static(b"ahead"),
     };
     receive(&mut node, append(Some(ahead), 0));
-    assert!(node.log().is_empty());
+    assert_eq!(node.log(), []);
     assert!(node.resume_append().is_none());
     assert_eq!(node.durable_index(), 0);
     assert_eq!(node.take_beyond_reorder_horizon(), 1);
@@ -108,7 +108,7 @@ fn a_discarded_out_of_order_append_still_reveals_a_gap() {
             },
         }]
     );
-    assert!(node.step(Event::ReportAppendProgress).is_empty());
+    assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
     receive(&mut node, append(None, 0));
     let refreshed = node.step(Event::ReportAppendProgress);
     assert!(refreshed.contains(&Effect::Send {
@@ -227,10 +227,10 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
     let revision = *revision;
     assert_eq!(persisted, &replacement);
     assert_ne!(revision, LogRevision::INITIAL);
-    assert!(node.step(initial_durable(3)).is_empty());
-    assert!(
-        node.step(Event::LogSuffixReplaced(LogRevision::INITIAL))
-            .is_empty()
+    assert_eq!(node.step(initial_durable(3)), [] as [Effect; 0]);
+    assert_eq!(
+        node.step(Event::LogSuffixReplaced(LogRevision::INITIAL)),
+        [] as [Effect; 0]
     );
     assert_eq!(node.log(), &[entry(1), entry(2), entry(3)]);
     assert_eq!(node.commit_index(), 1);
@@ -267,15 +267,14 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
     };
     let effects = append_from_new_leader(&mut node, new_tail.clone(), 2);
     assert!(effects.contains(&Effect::Persist(Write::Append(revision, new_tail))));
-    assert!(node.step(initial_durable(3)).is_empty());
+    assert_eq!(node.step(initial_durable(3)), [] as [Effect; 0]);
     assert_eq!(node.durable_index(), 2);
-    assert!(
-        !node
-            .step(Event::LogDurable {
-                revision,
-                through: 3
-            })
-            .is_empty()
+    assert_ne!(
+        node.step(Event::LogDurable {
+            revision,
+            through: 3
+        }),
+        [] as [Effect; 0]
     );
     assert_eq!(node.durable_index(), 3);
 }
@@ -305,7 +304,7 @@ fn durability_after_a_term_change_only_acknowledges_new_matches() {
         );
         node.step(Event::HardStatePersisted(new_term));
         assert_eq!(node.leader_id(), Some(leader));
-        assert!(node.step(initial_durable(1)).is_empty());
+        assert_eq!(node.step(initial_durable(1)), [] as [Effect; 0]);
 
         let effects = node.step(Event::Received {
             from: leader,
@@ -351,7 +350,7 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
             },
         }]
     );
-    assert!(node.step(Event::ReportAppendProgress).is_empty());
+    assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
     assert_eq!(node.durable_index(), 0);
     assert_eq!(
         node.step(initial_durable(2)),
@@ -365,7 +364,7 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
             },
         }]
     );
-    assert!(node.step(Event::ReportAppendProgress).is_empty());
+    assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
 }
 
 #[test]
@@ -394,13 +393,13 @@ fn durable_commit_requests_apply_without_advancing_applied_index() {
     assert_eq!(node.commit_index(), 3);
     assert_eq!(node.apply_requested_index(), 3);
     assert_eq!(node.applied_index(), 0);
-    assert!(node.step(initial_durable(3)).is_empty());
+    assert_eq!(node.step(initial_durable(3)), [] as [Effect; 0]);
 
-    assert!(node.step(Event::ApplicationCompleted(2)).is_empty());
+    assert_eq!(node.step(Event::ApplicationCompleted(2)), [] as [Effect; 0]);
     assert_eq!(node.applied_index(), 2);
-    assert!(node.step(Event::ApplicationCompleted(3)).is_empty());
+    assert_eq!(node.step(Event::ApplicationCompleted(3)), [] as [Effect; 0]);
     assert_eq!(node.applied_index(), 3);
-    assert!(node.step(Event::ApplicationCompleted(3)).is_empty());
+    assert_eq!(node.step(Event::ApplicationCompleted(3)), [] as [Effect; 0]);
 }
 
 #[test]
@@ -485,7 +484,7 @@ fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
             message: append(Some(invalid), 0),
         });
 
-        assert!(node.log().is_empty());
+        assert_eq!(node.log(), []);
         assert_eq!(node.durable_index(), 0);
         assert_eq!(
             effects,

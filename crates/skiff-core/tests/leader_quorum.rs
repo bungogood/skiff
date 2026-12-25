@@ -206,15 +206,15 @@ fn byte_window_blocks_large_entries_until_durable_progress() {
             node.propose(vec![0; len].into()).unwrap();
         }
         assert_eq!(sent(&node.step(initial_durable(4))), [1, 2]);
-        assert!(
+        assert_eq!(
             node.step(Event::Received {
                 from: 2,
                 message: Message::AppendReceipt {
                     term: 1,
                     through: 2
                 },
-            })
-            .is_empty()
+            }),
+            [] as [Effect; 0]
         );
         assert_eq!(node.commit_index(), 0);
         for (matched, next) in [(2, 3), (3, 4)] {
@@ -296,7 +296,7 @@ fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
         },
     };
     // A response for data we have not sent cannot advance peer progress.
-    assert!(node.step(ack(2)).is_empty());
+    assert_eq!(node.step(ack(2)), [] as [Effect; 0]);
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 
@@ -313,7 +313,7 @@ fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
 
     for from in [2, 3] {
         let effects = node.step(ack(from));
-        assert!(effects.is_empty());
+        assert_eq!(effects, [] as [Effect; 0]);
         assert_eq!(node.peer_match_index(from), Some(2));
         assert_eq!(node.commit_index(), 0);
         assert_eq!(node.apply_requested_index(), 0);
@@ -360,7 +360,7 @@ fn higher_term_steps_down_even_when_the_append_is_invalid() {
         node.propose(command.clone()),
         Err(ProposalError::Retry(command.clone()))
     );
-    assert!(node.log().is_empty());
+    assert_eq!(node.log(), []);
     node.step(Event::HardStatePersisted(state));
     assert_eq!(node.role(), Role::Follower);
     assert_eq!(node.leader_id(), None);
@@ -428,7 +428,7 @@ fn stale_and_unknown_responses_cannot_advance_progress() {
     let mut node = leader();
     propose_durable(&mut node);
     for (from, term) in [(2, 0), (4, 1)] {
-        assert!(
+        assert_eq!(
             node.step(Event::Received {
                 from,
                 message: Message::AppendResponse {
@@ -437,8 +437,8 @@ fn stale_and_unknown_responses_cannot_advance_progress() {
                     match_index: 1,
                     retry_index: 2,
                 },
-            })
-            .is_empty()
+            }),
+            [] as [Effect; 0]
         );
     }
     assert_eq!(node.commit_index(), 0);
@@ -497,17 +497,17 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
 
     // The fast follower goes silent. A receipt and a durable ACK below
     // commit cannot free any space, and repair cannot send beyond the tip.
-    assert!(
+    assert_eq!(
         node.step(Event::Received {
             from: 3,
             message: Message::AppendReceipt {
                 term: 1,
                 through: 6
             },
-        })
-        .is_empty()
+        }),
+        [] as [Effect; 0]
     );
-    assert!(node.step(reply(3, 4)).is_empty());
+    assert_eq!(node.step(reply(3, 4)), [] as [Effect; 0]);
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(live_indexes(&retry).next().is_none());
     assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|entry| entry.index <= 6)));
@@ -541,16 +541,16 @@ fn unicast_gap_repair_is_bounded_and_does_not_advance_commit() {
             through,
         },
     };
-    assert!(node.step(gap(2, 1, 32)).is_empty());
-    assert!(node.step(gap(1, 0, 32)).is_empty());
-    assert!(node.step(gap(1, 2, 33)).is_empty());
+    assert_eq!(node.step(gap(2, 1, 32)), [] as [Effect; 0]);
+    assert_eq!(node.step(gap(1, 0, 32)), [] as [Effect; 0]);
+    assert_eq!(node.step(gap(1, 2, 33)), [] as [Effect; 0]);
     let repair = node.step(gap(1, 2, 32));
     assert!(
         appends(&repair)
             .map(|(peer, _, entry)| (peer, entry.unwrap().index))
             .eq((2..=17).map(|index| (2, index)))
     );
-    assert!(node.step(gap(1, 18, 32)).is_empty());
+    assert_eq!(node.step(gap(1, 18, 32)), [] as [Effect; 0]);
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 
@@ -631,10 +631,10 @@ fn gap_repair_keeps_the_missing_suffix_after_a_durable_ack() {
                 through,
             },
         };
-        assert!(node.step(gap(1, 3)).is_empty());
+        assert_eq!(node.step(gap(1, 3)), [] as [Effect; 0]);
         let effects = node.step(gap(2, 6));
         let repairs = if multicast {
-            assert!(effects.is_empty());
+            assert_eq!(effects, [] as [Effect; 0]);
             node.step(Event::FlushRepairs)
         } else {
             effects
@@ -750,7 +750,7 @@ fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request()
             .eq([(2, 2), (2, 3), (3, 5), (3, 6)])
     );
     node.step(gap(2, 2, 4));
-    assert!(node.step(Event::FlushRepairs).is_empty());
+    assert_eq!(node.step(Event::FlushRepairs), [] as [Effect; 0]);
     node.step(gap(2, 5, 6));
     assert_eq!(appends(&node.step(Event::FlushRepairs)).count(), 2);
     assert_eq!(node.commit_index(), 0);
@@ -872,7 +872,7 @@ fn recovery_probe_advertises_only_resolved_live_sends() {
             })
             .collect::<Vec<_>>()
     };
-    assert!(watermarks(&mut node).is_empty());
+    assert_eq!(watermarks(&mut node), [] as [u64; 0]);
     node.live_send_resolved(1, 4);
     node.live_send_resolved(2, 8);
     assert_eq!(watermarks(&mut node), [4, 4]);
@@ -936,7 +936,7 @@ fn multicast_gap_repair_shares_only_overlaps_without_filling_unrequested_ranges(
     assert!(live_indexes(&live).eq(1..=10));
 
     for (from, first, through) in [(2, 1, 4), (3, 2, 3), (4, 4, 5), (5, 8, 9)] {
-        assert!(
+        assert_eq!(
             node.step(Event::Received {
                 from,
                 message: Message::AppendGap {
@@ -944,8 +944,8 @@ fn multicast_gap_repair_shares_only_overlaps_without_filling_unrequested_ranges(
                     first,
                     through,
                 },
-            })
-            .is_empty()
+            }),
+            [] as [Effect; 0]
         );
     }
     let repairs = node.step(Event::FlushRepairs);
@@ -1148,12 +1148,12 @@ fn a_receipt_only_skips_a_prefix_for_one_retry() {
     node.step(initial_durable(3));
 
     for (term, through) in [(1, 2), (1, 4), (2, 3)] {
-        assert!(
+        assert_eq!(
             node.step(Event::Received {
                 from: 2,
                 message: Message::AppendReceipt { term, through },
-            })
-            .is_empty()
+            }),
+            [] as [Effect; 0]
         );
     }
     assert_eq!(node.role(), Role::Leader);
@@ -1232,8 +1232,8 @@ fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
             },
         })
     };
-    assert!(reply(&mut node, true, 9, 10).is_empty());
-    assert!(reply(&mut node, false, 0, 1).is_empty());
+    assert_eq!(reply(&mut node, true, 9, 10), [] as [Effect; 0]);
+    assert_eq!(reply(&mut node, false, 0, 1), [] as [Effect; 0]);
     assert_eq!(node.peer_match_index(2), Some(0));
 
     let effects = reply(&mut node, true, 3, 4);
@@ -1243,8 +1243,8 @@ fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
             .eq([(2, 9), (2, 10), (2, 11)])
     );
     assert_eq!(node.commit_index(), 3);
-    assert!(reply(&mut node, true, 2, 3).is_empty());
-    assert!(reply(&mut node, false, 0, 1).is_empty());
+    assert_eq!(reply(&mut node, true, 2, 3), [] as [Effect; 0]);
+    assert_eq!(reply(&mut node, false, 0, 1), [] as [Effect; 0]);
 
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(
