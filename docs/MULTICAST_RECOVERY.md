@@ -2619,6 +2619,29 @@ synthetic rotated counters, not a replay of ITCH
 feed messages. Grafana:
 [21.6M commands/s, 180 s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162061-opaque-command-width-32-capacity-1798161731178674519-6-21600000ps-180s-drain%2Fskiff-node&from=1798162061000&to=1798162245000).
 
+A benchmark-only fixed-width block removed the
+2-byte length from each command. At the same
+22.4M commands/s offer, an alternating prefixed
+→ fixed → fixed → prefixed comparison gave:
+
+| Framing | Goodput including drain (MB/s) | Drain | WAL body GB per voter | Follower UDP datagrams per run |
+| --- | ---: | ---: | ---: | ---: |
+| Per-command length | 677.29–679.14 | 3.33–3.50 s | 22.90 | 17.12M |
+| Fixed width | 716.73 | 5.5–5.8 ms | 23.06 | 21.04M |
+
+All four runs applied 1.344B commands per voter
+without UDP drops. Fixed width kept up twice even
+though it generated 23% more datagrams and 0.7%
+more WAL body bytes. The median sender queue was
+empty in both profiles; mean leader sync increased
+from ~0.72 to ~1.26 ms. The leader process spent
+nearly the same total CPU on both paths, but the
+fixed path finished sooner and used more runtime CPU.
+The measurements are consistent with shifting work
+away from packing, not with a smaller encoded WAL.
+Grafana: [fixed width](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162479-opaque-fixed32-3-true-22400000ps-60s-drain%2Fskiff-node&from=1798162479000&to=1798162541000),
+[length-prefixed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162541-opaque-fixed32-4-false-22400000ps-60s-drain%2Fskiff-node&from=1798162541000&to=1798162606000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
