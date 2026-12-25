@@ -11,13 +11,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{NodeConfig, StorageMode, Transport};
+use config::{NodeConfig, Transport};
 use payload::BlockApplication;
-use runtime::{
-    LabPersistence, Persistence, Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits,
-};
-use skiff_core::{Node, NodeId};
-use skiff_storage::{Config, FileStorage, MemoryStorage};
+use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
+use skiff_storage::{Config, FileStorage};
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
@@ -43,9 +40,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let config = NodeConfig::load(&cli.config)
         .unwrap_or_else(|err| Cli::command().error(ErrorKind::ValueValidation, err).exit());
-    if (cli.saturate_seconds.is_some() || cli.benchmark_progress)
-        && (config.storage != StorageMode::Disk
-            || !config.proposals.is_empty()
+    let benchmark = cli.saturate_seconds.is_some() || cli.benchmark_progress;
+    if benchmark
+        && (!config.proposals.is_empty()
             || config.run_duration().is_none()
             || config.peers.len() != 2)
     {
@@ -61,55 +58,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
-    match config.storage {
-        StorageMode::Disk => {
-            let data_dir = config.data_dir.as_ref().expect("validated disk data_dir");
-            let storage = FileStorage::open(data_dir.join("payload-v1"), Config::default())?;
-            let node = storage.recover_node(config.node_id, peers.keys().copied())?;
-            let writer = Writer::spawn(
-                storage,
-                WriterLimits {
-                    queue_bytes: config.performance.wal_queue_bytes.get(),
-                    group_bytes: config.performance.wal_group_bytes.get(),
-                },
-                Duration::from_micros(config.performance.wal_group_delay_us),
-            )?;
-            run_node(config, peers, profile, transport, node, writer, &cli)
-        }
-        StorageMode::Memory | StorageMode::None => {
-            let node = Node::new(config.node_id, peers.keys().copied()).expect("validated voters");
-            let lab = match config.storage {
-                StorageMode::Memory => LabPersistence::Memory(MemoryStorage::default()),
-                _ => LabPersistence::None,
-            };
-            run_node(config, peers, profile, transport, node, lab, &cli)
-        }
-    }
-}
-
-fn run_node(
-    config: NodeConfig,
-    peers: BTreeMap<NodeId, SocketAddr>,
-    profile: TransportProfile,
-    transport: Box<dyn DatagramTransport>,
-    node: Node,
-    storage: impl Persistence,
-    cli: &Cli,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if (cli.saturate_seconds.is_some() || cli.benchmark_progress) && node.last_log_index() != 0 {
+    let storage = FileStorage::open(config.data_dir.join("payload-v1"), Config::default())?;
+    let node = storage.recover_node(config.node_id, peers.keys().copied())?;
+    if benchmark && node.last_log_index() != 0 {
         return Err("benchmark mode requires a fresh WAL".into());
     }
+    let writer = Writer::spawn(
+        storage,
+        WriterLimits {
+            queue_bytes: config.performance.wal_queue_bytes.get(),
+            group_bytes: config.performance.wal_group_bytes.get(),
+        },
+        Duration::from_micros(config.performance.wal_group_delay_us),
+    )?;
     let node = node
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    let storage_mode = config.storage.as_str();
-    let telemetry = Telemetry::from_env(config.node_id, profile.as_str(), storage_mode)?;
+    let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::with_application(
         node,
         transport,
-        storage,
+        writer,
         peers,
         RuntimeConfig {
             election_timeout: (election_min, election_max),
@@ -146,7 +117,7 @@ fn run_node(
     runtime.observe_metrics();
     let (applied_commands, applied_command_bytes) = runtime.application().applied_totals();
     println!(
-        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes} storage={storage_mode} complete={}",
+        "node_id={} role={:?} term={} commit_index={} applied_index={} applied_commands={applied_commands} applied_command_bytes={applied_command_bytes} storage=disk complete={}",
         runtime.node().id(),
         runtime.node().role(),
         runtime.node().hard_state().current_term,

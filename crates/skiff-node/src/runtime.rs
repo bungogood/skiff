@@ -7,9 +7,7 @@ use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer, Write,
 };
-use skiff_transport::protocol::{
-    self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES, WireDomain,
-};
+use skiff_transport::protocol::{self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
@@ -17,9 +15,7 @@ use skiff_transport::{
 use crate::telemetry::Telemetry;
 
 mod persistence;
-pub(crate) use persistence::{
-    LabPersistence, Persistence, Writer, WriterLimits, max_wal_record_bytes,
-};
+pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_bytes};
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
@@ -260,7 +256,6 @@ pub(crate) struct Runtime<
     node: Node,
     transport: T,
     storage: S,
-    wire_domain: WireDomain,
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
@@ -349,12 +344,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         let now = Instant::now();
         let election_span_ms = (election_max - election_min).as_millis().saturating_add(1);
-        let wire_domain = storage.wire_domain();
         let mut runtime = Self {
             node,
             transport,
             storage,
-            wire_domain,
             peers,
             sources,
             application,
@@ -589,11 +582,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.unknown_source_datagram();
                 continue;
             };
-            let Ok(message) = protocol::decode_packet_in(
-                datagram.bytes,
-                &mut self.inbound_appends,
-                self.wire_domain,
-            ) else {
+            let Ok(message) =
+                protocol::decode_packet_into(datagram.bytes, &mut self.inbound_appends)
+            else {
                 self.telemetry.malformed_datagram();
                 continue;
             };
@@ -879,12 +870,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         message: &Message,
         kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
-        self.enqueue_packet(
-            self.peer_address(recipient)?,
-            encode(message, self.wire_domain)?,
-            kind,
-            1,
-        )
+        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind, 1)
     }
 
     fn queue_unicast(
@@ -911,7 +897,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if entry.is_none() {
             self.route_unicast(
                 recipients,
-                encode(&message, self.wire_domain)?,
+                encode(&message)?,
                 OutboundKind::Heartbeat,
                 1,
                 None,
@@ -931,7 +917,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take())?;
         *pending = Some((
             AppendRoute::Peers(std::mem::take(recipients)),
-            start_append_packet(message, self.append_frame_bytes, self.wire_domain)?,
+            start_append_packet(message, self.append_frame_bytes)?,
         ));
         Ok(())
     }
@@ -1029,7 +1015,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.finish_append_packet(pending.take())?;
         *pending = Some((
             route,
-            start_append_packet(message, self.append_frame_bytes, self.wire_domain)?,
+            start_append_packet(message, self.append_frame_bytes)?,
         ));
         Ok(())
     }
@@ -1347,17 +1333,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 }
 
-fn encode(message: &Message, domain: WireDomain) -> Result<Frame, RuntimeError> {
-    protocol::encode_in(message, domain)
+fn encode(message: &Message) -> Result<Frame, RuntimeError> {
+    protocol::encode(message)
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
-fn start_append_packet(
-    message: Message,
-    frame_limit: usize,
-    domain: WireDomain,
-) -> Result<AppendBatch, RuntimeError> {
-    AppendBatch::with_frame_limit_in(message, frame_limit, domain)
+fn start_append_packet(message: Message, frame_limit: usize) -> Result<AppendBatch, RuntimeError> {
+    AppendBatch::with_frame_limit(message, frame_limit)
         .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
@@ -1372,7 +1354,7 @@ mod tests {
 
     use skiff_core::{Effect, Entry, Event, HardState, Message, Node};
     use skiff_storage::{MemoryStorage, Storage};
-    use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, WireDomain};
+    use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
     use skiff_transport::{
         Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
         SimulatedNetwork,
@@ -1499,42 +1481,6 @@ mod tests {
         else {
             panic!("expected the empty transport to block");
         };
-    }
-
-    #[test]
-    fn disk_leader_does_not_count_a_volatile_ack() {
-        // The test driver models disk publication using the in-memory fixture.
-        let mut runtime = runtime(WouldBlockTransport);
-        runtime.deliver(Event::ElectionTimeout).unwrap();
-        runtime
-            .deliver(Event::Received {
-                from: 2,
-                message: Message::VoteResponse {
-                    term: 1,
-                    granted: true,
-                },
-            })
-            .unwrap();
-        assert!(runtime.submit_proposal(vec![1].into()).unwrap().is_none());
-        let ack = Message::AppendResponse {
-            term: 1,
-            accepted: true,
-            match_index: 1,
-            retry_index: 2,
-        };
-        for (domain, expected_commit) in [
-            (WireDomain::Memory, 0),
-            (WireDomain::NoStorage, 0),
-            (WireDomain::Disk, 1),
-        ] {
-            runtime.inbound.push_back(ReceivedDatagram {
-                source: "127.0.0.1:9102".parse().unwrap(),
-                bytes: protocol::encode_in(&ack, domain).unwrap(),
-                truncated: false,
-            });
-            runtime.receive().unwrap();
-            assert_eq!(runtime.node().commit_index(), expected_commit);
-        }
     }
 
     #[test]

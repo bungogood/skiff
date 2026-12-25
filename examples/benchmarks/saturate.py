@@ -76,7 +76,7 @@ def run(binary, directory, seconds, command_bytes, base_port, performance):
                 config = directory / f"{voter}.toml"
                 config.write_text(
                     f'node_id = {voter}\nbind = "127.0.0.1:{base_port + voter}"\n'
-                    f'data_dir = "data-{voter}"\nstorage = "disk"\n'
+                    f'data_dir = "data-{voter}"\n'
                     f'run_duration_ms = {duration_ms}\n'
                     '[transport]\nmode = "tcp"\n'
                     f'[timing]\nelection_min_ms = {election_ms}\n'

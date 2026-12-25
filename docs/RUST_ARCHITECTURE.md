@@ -1463,26 +1463,12 @@ socket. The loopback example defaults to UDP unicast. The former `udp-multicast-
 experiment is available in commit `d091bed`.
 QUIC is not implemented.
 
-Set `storage` at the top level of each node's TOML:
-
-| `storage` | State | Intended use |
-| --- | --- | --- |
-| `"disk"` (default) | `data_dir` is required. Term, vote, and log effects complete after their existing disk publication barriers. | Restartable cluster |
-| `"memory"` | The memory backend retains a simulated persisted prefix; all state disappears when the process exits. Omit `data_dir`. | Storage and correctness controls |
-| `"none"` | The core keeps its log and term/vote state; the runtime completes persistence effects in place without a second log or disk writes. Omit `data_dir`. | Transport and protocol controls |
-
-Use one storage mode per cluster. Votes, appends, and ACKs carry distinct
-wire identities across the modes. A listener drops a different identity
-before handing anything to Raft. Existing disk wire bytes and on-disk
-format are unchanged. This check relies on the existing trusted-peer
-assumption and does not authenticate packets.
-
-Both lab modes start empty and stop if the log would exceed 262,144
-entries. Run them on isolated endpoints and restart them as a fresh cluster;
-restarting a single volatile voter in a running cluster is unsupported.
-In a lab run, commit and apply are volatile quorum progress. The node
-prints the storage mode and reports it as the `skiff.storage.mode` OTLP
-resource attribute; lab completions do not emit WAL write or sync samples.
+Set `data_dir` in each node's TOML. The CLI always uses disk storage;
+term, vote, and log completions follow the disk publication barriers.
+Remove the old `storage` key from existing disk configs. The deployed
+disk wire and WAL formats are unchanged, and packets using either retired
+volatile identity are rejected. The in-memory backend remains available
+to the deterministic tests.
 
 ## Lean Verification
 

@@ -3,8 +3,8 @@ use crc32c::crc32c;
 use skiff_core::{Entry, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
-    APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, WireDomain,
-    decode, decode_packet, decode_packet_in, encode, encode_in,
+    APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode,
+    decode_packet, decode_packet_into, encode,
 };
 
 const CHECKSUM_BYTES: usize = 4;
@@ -49,49 +49,21 @@ fn vote_responses_round_trip() {
 }
 
 #[test]
-fn storage_domains_isolate_control_and_data_frames() {
-    let vote = Message::VoteResponse {
-        term: 1,
-        granted: true,
-    };
+fn retired_volatile_wire_identities_are_rejected() {
     let ack = Message::AppendResponse {
         term: 1,
         accepted: true,
         match_index: 2,
         retry_index: 3,
     };
-    let append = |previous| Message::AppendEntries {
-        term: 1,
-        prev_log_index: previous,
-        prev_log_term: u64::from(previous > 0),
-        leader_commit: 0,
-        entry: Some(entry(previous + 1, 1, b"data")),
-    };
-    let domains = [WireDomain::Disk, WireDomain::Memory, WireDomain::NoStorage];
-    for sender in domains {
-        let mut batch =
-            AppendBatch::with_frame_limit_in(append(0), MAX_DATAGRAM_BYTES, sender).unwrap();
-        assert!(batch.try_push(&append(1)));
-        let (packet, count) = batch.finish();
-        assert_eq!(count, 2);
-        for receiver in domains {
-            for (packet, expected, tail) in [
-                (encode_in(&vote, sender).unwrap(), vote.clone(), None),
-                (encode_in(&ack, sender).unwrap(), ack.clone(), None),
-                (encode_in(&append(0), sender).unwrap(), append(0), None),
-                (packet.clone(), append(0), Some(append(1))),
-            ] {
-                let mut rest = std::collections::VecDeque::from([vote.clone()]);
-                let decoded = decode_packet_in(packet, &mut rest, receiver);
-                if sender == receiver {
-                    assert_eq!(decoded.unwrap(), expected);
-                    assert_eq!(rest.pop_front(), tail);
-                } else {
-                    assert_eq!(decoded, Err(Error::InvalidIdentity));
-                }
-                assert!(rest.is_empty());
-            }
-        }
+    let frame = encode(&ack).unwrap();
+    assert_eq!(&frame[..4], b"SKIF");
+    for magic in [b"SKIM", b"SKIN"] {
+        let packet = edit(frame.clone(), |bytes| {
+            bytes[..4].copy_from_slice(magic);
+            rewrite_checksum(bytes);
+        });
+        assert_eq!(decode(packet), Err(Error::InvalidIdentity));
     }
 }
 
@@ -299,11 +271,11 @@ fn switching_to_variable_lengths_keeps_every_command() {
         rewrite_checksum(bytes);
     });
     assert_eq!(
-        decode_packet_in(late_error, &mut reuse, WireDomain::Disk),
+        decode_packet_into(late_error, &mut reuse),
         Err(Error::InvalidLength)
     );
     assert!(reuse.is_empty());
-    let first = decode_packet_in(frame, &mut reuse, WireDomain::Disk).unwrap();
+    let first = decode_packet_into(frame, &mut reuse).unwrap();
     assert_eq!(reuse.capacity(), capacity);
     let rest = reuse.into_iter();
     assert!(std::iter::once(first).chain(rest).eq(messages));

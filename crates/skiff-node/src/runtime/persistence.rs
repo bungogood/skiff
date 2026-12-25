@@ -1,17 +1,13 @@
-mod lab;
-
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use skiff_core::{Entry, Event, LogRevision, Write};
 use skiff_storage::{Storage, wal_record_bytes};
-use skiff_transport::protocol::{MAX_COMMAND_BYTES, WireDomain};
+use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 use super::RuntimeError;
 use crate::telemetry::Telemetry;
-
-pub(crate) use lab::LabPersistence;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriterLimits {
@@ -193,10 +189,6 @@ impl Completion {
 
 pub(crate) trait Persistence {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError>;
-
-    fn wire_domain(&self) -> WireDomain {
-        WireDomain::Disk
-    }
 
     fn flush(&mut self) -> Result<(), RuntimeError> {
         Ok(())

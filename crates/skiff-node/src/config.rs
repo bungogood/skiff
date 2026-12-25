@@ -22,9 +22,7 @@ const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) struct NodeConfig {
     pub(crate) node_id: NodeId,
     pub(crate) bind: SocketAddr,
-    pub(crate) data_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) storage: StorageMode,
+    pub(crate) data_dir: PathBuf,
     pub(crate) peers: Vec<Peer>,
     #[serde(default)]
     pub(crate) transport: Transport,
@@ -35,25 +33,6 @@ pub(crate) struct NodeConfig {
     run_duration_ms: Option<u64>,
     #[serde(default)]
     pub(crate) proposals: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum StorageMode {
-    #[default]
-    Disk,
-    Memory,
-    None,
-}
-
-impl StorageMode {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Disk => "disk",
-            Self::Memory => "memory",
-            Self::None => "none",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -143,10 +122,8 @@ impl NodeConfig {
         config
             .validate()
             .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
-        if let Some(parent) = path.parent()
-            && let Some(data_dir) = &mut config.data_dir
-        {
-            *data_dir = parent.join(&*data_dir);
+        if let Some(parent) = path.parent() {
+            config.data_dir = parent.join(&config.data_dir);
         }
         Ok(config)
     }
@@ -206,7 +183,9 @@ impl NodeConfig {
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
         }
-        self.validate_storage()?;
+        if self.data_dir.as_os_str().is_empty() {
+            return Err("data_dir must not be empty".into());
+        }
         if self.peers.is_empty() {
             return Err("at least one peer is required".into());
         }
@@ -253,17 +232,6 @@ impl NodeConfig {
             ));
         }
         Ok(())
-    }
-
-    fn validate_storage(&self) -> Result<(), String> {
-        match (self.storage, self.data_dir.as_deref()) {
-            (StorageMode::Disk, Some(path)) if !path.as_os_str().is_empty() => Ok(()),
-            (StorageMode::Disk, _) => Err("disk storage requires a nonempty data_dir".into()),
-            (StorageMode::Memory | StorageMode::None, None) => Ok(()),
-            (StorageMode::Memory | StorageMode::None, Some(_)) => {
-                Err("data_dir is only valid with disk storage".into())
-            }
-        }
     }
 
     fn validate_network(&self) -> Result<(), String> {
@@ -345,7 +313,7 @@ fn is_unicast(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{NodeConfig, StorageMode, Transport};
+    use super::{NodeConfig, Transport};
     use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
     const UNICAST: &str = r#"
@@ -377,9 +345,6 @@ mod tests {
     fn defaults_to_unicast_and_default_timing() {
         let config: NodeConfig = toml::from_str(UNICAST).unwrap();
         config.validate().unwrap();
-        let StorageMode::Disk = config.storage else {
-            panic!("expected the default disk storage profile");
-        };
         let Transport::UdpUnicast {} = config.transport else {
             panic!("expected the default unicast profile");
         };
@@ -389,28 +354,13 @@ mod tests {
     }
 
     #[test]
-    fn volatile_modes_require_no_disk_directory() {
+    fn requires_a_nonempty_data_directory() {
         let no_directory = UNICAST.replace("data_dir = \"data\"", "");
-        let disk: NodeConfig = toml::from_str(&no_directory).unwrap();
-        assert!(
-            disk.validate()
-                .unwrap_err()
-                .contains("requires a nonempty data_dir")
-        );
-        for mode in ["memory", "none"] {
-            let config: NodeConfig =
-                toml::from_str(&format!("{no_directory}\nstorage = \"{mode}\"")).unwrap();
-            config.validate().unwrap();
-            assert_eq!(config.storage.as_str(), mode);
-            let with_directory: NodeConfig =
-                toml::from_str(&format!("{UNICAST}\nstorage = \"{mode}\"")).unwrap();
-            assert!(
-                with_directory
-                    .validate()
-                    .unwrap_err()
-                    .contains("only valid with disk")
-            );
-        }
+        assert!(toml::from_str::<NodeConfig>(&no_directory).is_err());
+        let empty_directory = UNICAST.replace("data_dir = \"data\"", "data_dir = \"\"");
+        let config: NodeConfig = toml::from_str(&empty_directory).unwrap();
+        assert_eq!(config.validate().unwrap_err(), "data_dir must not be empty");
+        assert!(toml::from_str::<NodeConfig>(&format!("{UNICAST}\nstorage = \"memory\"")).is_err());
     }
 
     #[test]

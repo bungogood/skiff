@@ -241,9 +241,7 @@ mod tests {
     use bytes::Buf;
     use lz4_flex::block::decompress;
     use skiff_core::Message;
-    use skiff_transport::protocol::{
-        APPEND_OVERHEAD_BYTES, AppendBatch, WireDomain, decode_packet_in,
-    };
+    use skiff_transport::protocol::{APPEND_OVERHEAD_BYTES, AppendBatch, decode_packet_into};
 
     use super::*;
 
@@ -290,7 +288,7 @@ mod tests {
             assert!(frame.len() <= frame_limit);
             let Message::AppendEntries {
                 entry: Some(entry), ..
-            } = decode_packet_in(frame, &mut VecDeque::new(), WireDomain::Disk).unwrap()
+            } = decode_packet_into(frame, &mut VecDeque::new()).unwrap()
             else {
                 panic!("expected one append");
             };
