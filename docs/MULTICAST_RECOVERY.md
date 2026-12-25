@@ -2528,6 +2528,29 @@ multicast data before packet overhead. The median
 sender queue was empty even at 6.4M commands/s.
 Grafana: [6.2M commands/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160052-opaque-command-width-128-capacity-1798159780600296835-5-6200000ps-60s-drain%2Fskiff-node&from=1798160052000&to=1798160115000).
 
+### Chicago: independent synced file writes
+
+A storage-only 1 → 3 → 3 → 1 writer comparison used
+the same ext4 filesystem on `nvme1n1`. Each writer
+appended 1 MiB to its own regular file and called
+`fdatasync` after each write for 60 s. It did not
+run the WAL, Raft, or network path.
+
+| Writers | Aggregate file GB/s | Block-device GB/s | Per-writer `fdatasync` p99 (ms) |
+| --- | ---: | ---: | ---: |
+| 1 | 1.464–1.468 | 1.498–1.502 | 0.84–0.85 |
+| 3 | 1.474–1.475 | 1.510–1.511 | 2.83 |
+
+Three writers each averaged about 491–492 MB/s of
+synced file data. They shared nearly the same
+aggregate bandwidth as one writer, with higher sync
+tail latency. The live 128-byte run's 1.23 GB/s
+block-device rate was about 81% of this control's
+three-writer device rate. The remaining gap is not
+attributed by this comparison: fixed-size appends do
+not reproduce the WAL's batching, checkpoints, or
+coordination with durable Raft progress.
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
