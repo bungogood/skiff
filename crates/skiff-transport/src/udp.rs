@@ -58,19 +58,10 @@ impl UdpTransport {
         socket.set_multicast_ttl_v4(1)?;
         socket.set_multicast_loop_v4(false)?;
         socket.join_multicast_v4(group.ip(), &interface)?;
-        socket.set_nonblocking(true)?;
-        Ok(Self {
-            socket: socket.into(),
-            receive_buffer: BytesMut::new(),
-        })
+        Self::from_socket(socket.into())
     }
 
-    /// Wraps an existing socket and configures it as nonblocking.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when nonblocking mode cannot be enabled.
-    pub fn from_socket(socket: UdpSocket) -> Result<Self, Error> {
+    fn from_socket(socket: UdpSocket) -> Result<Self, Error> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
@@ -93,26 +84,6 @@ impl UdpTransport {
         let socket = SockRef::from(&self.socket);
         socket.set_send_buffer_size(bytes)?;
         socket.set_recv_buffer_size(bytes)?;
-        Ok(())
-    }
-
-    /// Joins an IPv4 multicast group.
-    ///
-    /// # Errors
-    ///
-    /// Returns an operating-system socket error when the group cannot be joined.
-    pub fn join_multicast_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<(), Error> {
-        self.socket.join_multicast_v4(&group, &interface)?;
-        Ok(())
-    }
-
-    /// Leaves an IPv4 multicast group.
-    ///
-    /// # Errors
-    ///
-    /// Returns an operating-system socket error when the group cannot be left.
-    pub fn leave_multicast_v4(&self, group: Ipv4Addr, interface: Ipv4Addr) -> Result<(), Error> {
-        self.socket.leave_multicast_v4(&group, &interface)?;
         Ok(())
     }
 }

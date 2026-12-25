@@ -311,7 +311,8 @@ fn multicast_transport_configures_local_scope_without_loopback() {
     assert_eq!(transport.socket().multicast_ttl_v4().unwrap(), 1);
     assert!(!transport.socket().multicast_loop_v4().unwrap());
     transport
-        .leave_multicast_v4(*group.ip(), Ipv4Addr::LOCALHOST)
+        .socket()
+        .leave_multicast_v4(group.ip(), &Ipv4Addr::LOCALHOST)
         .unwrap();
 }
 

@@ -131,8 +131,8 @@ impl SimulatedNetwork {
             .ok_or(Error::InvalidInput("unknown simulated datagram"))?;
         state.next_id += 1;
         duplicate.id = state.next_id;
-        state.pending.insert(duplicate.id, duplicate.clone());
-        Ok(duplicate.id)
+        state.pending.insert(duplicate.id, duplicate);
+        Ok(state.next_id)
     }
 }
 
@@ -143,12 +143,6 @@ pub struct SimulatedTransport {
 }
 
 impl SimulatedTransport {
-    #[must_use]
-    /// Returns this endpoint's bound address.
-    pub fn local_addr(&self) -> SocketAddr {
-        self.address
-    }
-
     /// Joins a simulated IPv4 multicast group.
     ///
     /// # Errors
