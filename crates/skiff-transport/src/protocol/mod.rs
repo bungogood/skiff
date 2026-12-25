@@ -53,6 +53,20 @@ const DATA_BATCH_INHERITED_FIXED: u8 = 12;
 const DATA_BATCH_INHERITED_VARIABLE: u8 = 13;
 const APPEND_PROBE: u8 = 14;
 
+pub(crate) fn multicast_data_kind(kind: u8) -> bool {
+    kind == DATA_APPEND
+        || kind == DATA_BATCH_CURRENT_FIXED
+        || kind == DATA_BATCH_CURRENT_VARIABLE
+        || kind == DATA_BATCH_INHERITED_FIXED
+        || kind == DATA_BATCH_INHERITED_VARIABLE
+}
+
+pub(crate) fn multicast_data_frame(frame: &[u8]) -> bool {
+    frame.starts_with(MAGIC)
+        && frame.get(4) == Some(&VERSION)
+        && frame.get(5).is_some_and(|&kind| multicast_data_kind(kind))
+}
+
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 /// A protocol encoding or validation error.
 pub enum Error {

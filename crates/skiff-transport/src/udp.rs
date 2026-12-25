@@ -1,7 +1,9 @@
 //! Portable nonblocking UDP transport.
 
+mod dtls;
 mod security;
-pub use security::{EncryptedUdp, UDP_ENCRYPTION_OVERHEAD};
+pub use dtls::{DtlsGroup, DtlsUdp};
+pub use security::UDP_ENCRYPTION_OVERHEAD;
 
 use std::collections::VecDeque;
 use std::io;

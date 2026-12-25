@@ -40,7 +40,7 @@ pub(crate) struct NodeConfig {
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Transport {
     UdpUnicast {
-        key_file: Option<PathBuf>,
+        dtls: Option<DtlsConfig>,
     },
     Tcp {},
     TcpTls {
@@ -51,13 +51,22 @@ pub(crate) enum Transport {
     UdpMulticast {
         group: SocketAddrV4,
         interface: Ipv4Addr,
-        key_file: Option<PathBuf>,
+        dtls: Option<DtlsConfig>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DtlsConfig {
+    pub(crate) cert_file: PathBuf,
+    pub(crate) key_file: PathBuf,
+    pub(crate) key_distributor: Option<NodeId>,
+    pub(crate) group_key_file: Option<PathBuf>,
 }
 
 impl Default for Transport {
     fn default() -> Self {
-        Self::UdpUnicast { key_file: None }
+        Self::UdpUnicast { dtls: None }
     }
 }
 
@@ -134,16 +143,6 @@ impl NodeConfig {
             .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
         if let Some(parent) = path.parent() {
             config.data_dir = parent.join(&config.data_dir);
-            if let Transport::UdpUnicast {
-                key_file: Some(key),
-            }
-            | Transport::UdpMulticast {
-                key_file: Some(key),
-                ..
-            } = &mut config.transport
-            {
-                *key = parent.join(&*key);
-            }
             if let Transport::TcpTls {
                 ca_file,
                 cert_file,
@@ -153,10 +152,36 @@ impl NodeConfig {
                 *ca_file = parent.join(&*ca_file);
                 *cert_file = parent.join(&*cert_file);
                 *key_file = parent.join(&*key_file);
-                for peer in &mut config.peers {
-                    if let Some(pin) = &mut peer.tls_cert_file {
-                        *pin = parent.join(&*pin);
-                    }
+            }
+            if let Transport::UdpUnicast {
+                dtls:
+                    Some(DtlsConfig {
+                        cert_file,
+                        key_file,
+                        group_key_file,
+                        ..
+                    }),
+            }
+            | Transport::UdpMulticast {
+                dtls:
+                    Some(DtlsConfig {
+                        cert_file,
+                        key_file,
+                        group_key_file,
+                        ..
+                    }),
+                ..
+            } = &mut config.transport
+            {
+                *cert_file = parent.join(&*cert_file);
+                *key_file = parent.join(&*key_file);
+                if let Some(key) = group_key_file {
+                    *key = parent.join(&*key);
+                }
+            }
+            for peer in &mut config.peers {
+                if let Some(pin) = &mut peer.tls_cert_file {
+                    *pin = parent.join(&*pin);
                 }
             }
         }
@@ -269,17 +294,15 @@ impl NodeConfig {
         Ok(())
     }
 
-    pub(crate) fn udp_key_file(&self) -> Option<&Path> {
+    pub(crate) fn dtls(&self) -> Option<&DtlsConfig> {
         match &self.transport {
-            Transport::UdpUnicast { key_file } | Transport::UdpMulticast { key_file, .. } => {
-                key_file.as_deref()
-            }
+            Transport::UdpUnicast { dtls } | Transport::UdpMulticast { dtls, .. } => dtls.as_ref(),
             Transport::Tcp {} | Transport::TcpTls { .. } => None,
         }
     }
 
     pub(crate) fn append_frame_bytes(&self) -> usize {
-        let maximum = if self.udp_key_file().is_some() {
+        let maximum = if self.dtls().is_some() {
             MAX_DATAGRAM_BYTES - UDP_ENCRYPTION_OVERHEAD
         } else {
             MAX_DATAGRAM_BYTES
@@ -309,14 +332,34 @@ impl NodeConfig {
                 }
                 SocketAddrV4::new(*interface, group.port()).into()
             }
-            Transport::UdpUnicast { key_file } => {
-                if key_file.is_some() && !is_unicast(self.bind.ip()) {
+            Transport::UdpUnicast { dtls } => {
+                if dtls.is_some() && !is_unicast(self.bind.ip()) {
                     return Err("encrypted UDP unicast requires a concrete bind IP".into());
                 }
                 self.bind
             }
             Transport::Tcp {} | Transport::TcpTls { .. } => self.bind,
         };
+        if let Transport::UdpMulticast {
+            dtls: Some(dtls), ..
+        } = &self.transport
+        {
+            let distributor = dtls
+                .key_distributor
+                .ok_or("DTLS multicast requires key_distributor")?;
+            if distributor != self.node_id && !self.peers.iter().any(|peer| peer.id == distributor)
+            {
+                return Err("DTLS key_distributor must name a voter".into());
+            }
+            if (distributor == self.node_id) != dtls.group_key_file.is_some() {
+                return Err("only the DTLS key_distributor must specify group_key_file".into());
+            }
+        }
+        if let Transport::UdpUnicast { dtls: Some(dtls) } = &self.transport
+            && (dtls.key_distributor.is_some() || dtls.group_key_file.is_some())
+        {
+            return Err("DTLS group key settings require multicast".into());
+        }
         let mut ids = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         for peer in &self.peers {
@@ -334,15 +377,15 @@ impl NodeConfig {
                     peer.id
                 ));
             }
-            match (&self.transport, &peer.tls_cert_file) {
-                (Transport::TcpTls { .. }, Some(_)) => {}
-                (Transport::TcpTls { .. }, None) | (_, Some(_)) => {
-                    return Err(format!(
-                        "peer {} must specify tls_cert_file exactly when using tcp-tls",
-                        peer.id
-                    ));
-                }
-                (_, None) => {}
+            let mut needs_pin = self.dtls().is_some();
+            if let Transport::TcpTls { .. } = self.transport {
+                needs_pin = true;
+            }
+            if needs_pin != peer.tls_cert_file.is_some() {
+                return Err(format!(
+                    "peer {} must specify tls_cert_file exactly when using tcp-tls or DTLS",
+                    peer.id
+                ));
             }
             if let Transport::UdpMulticast { group, .. } = self.transport
                 && (!peer.address.is_ipv4() || peer.address.port() != group.port())
@@ -415,8 +458,10 @@ mod tests {
 
     #[test]
     fn encrypted_udp_reserves_envelope_bytes_and_requires_a_source_ip() {
-        let encrypted =
-            format!("{UNICAST}\n[transport]\nmode = \"udp-unicast\"\nkey_file = \"udp.key\"");
+        let pinned = UNICAST.replace("9401\" }", "9401\", tls_cert_file = \"peer.pem\" }");
+        let encrypted = format!(
+            "{pinned}\n[transport]\nmode = \"udp-unicast\"\n[transport.dtls]\ncert_file = \"local.pem\"\nkey_file = \"local.key\""
+        );
         let config: NodeConfig = toml::from_str(&encrypted).unwrap();
         config.validate().unwrap();
         assert_eq!(
@@ -432,7 +477,7 @@ mod tests {
     fn defaults_to_unicast_and_default_timing() {
         let config: NodeConfig = toml::from_str(UNICAST).unwrap();
         config.validate().unwrap();
-        let Transport::UdpUnicast { key_file: None } = config.transport else {
+        let Transport::UdpUnicast { dtls: None } = config.transport else {
             panic!("expected the default unicast profile");
         };
         let (min, max) = config.election_timeout_range();

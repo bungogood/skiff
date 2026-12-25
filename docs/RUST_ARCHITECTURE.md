@@ -160,9 +160,9 @@ inside the `SP1` command payload.
 Frames are capped at 1,452 bytes across transports for the shared IPv6 MTU
 budget; the node's raw user-command limit is 1,392 bytes. All voters in a
 cluster must use the same payload format. The runtime maps configured source
-addresses to voters. The `tcp-tls` transport authenticates the certificate
-assigned to each endpoint. UDP can authenticate packets using a shared
-cluster key.
+addresses to voters. TCP TLS and UDP DTLS authenticate the certificate
+assigned to each endpoint for directed traffic. Encrypted multicast data
+uses a shared cluster key.
 
 `Frame` is an alias for `Bytes`. Core log entries, messages, and received
 frames can share backing allocations. UDP receives into a reusable slab;
@@ -1508,57 +1508,55 @@ experiment is available in commit `d091bed`. QUIC is not implemented.
 
 ### Encrypted UDP
 
-Set `key_file = "pki/udp.key"` in `[transport]` for either `udp-multicast` or
-`udp-unicast`. Generate one fresh key per cluster with `openssl rand -out
-pki/udp.key 32`, restrict file access, and provision that same file securely
-on every voter. The file must contain exactly 32 raw bytes; relative paths
-are resolved from the TOML file. Encrypted unicast needs a concrete bind IP.
-Use the configured peer endpoints directly, without address translation.
+Add `[transport.dtls]` to either UDP mode. No build flag is needed. This
+replaces the old `[transport] key_file` option for a cluster-wide UDP key.
+Every voter needs a separate ECDSA P-256 or P-384 certificate and private
+key, and a securely provisioned copy of each peer's leaf certificate.
+Skiff pins the exact leaf PEM per configured endpoint and requires proof
+of key possession on both sides of the DTLS 1.3 handshake.
 
-With a key configured, the single UDP socket encrypts **all** Raft traffic,
-including multicast replication and unicast control and repairs. There is
-no plaintext fallback. This uses XChaCha20-Poly1305 with a random per-process
-nonce prefix and a checked packet counter. The HChaCha20 subkey is cached
-and `ring` handles per-packet AEAD using CPU SIMD where supported. Fresh
-repairs and retry attempts get new counters. The 53-byte envelope reduces
-the maximum inner frame from 1,452 to 1,399 bytes, and pacing includes that
-overhead. Transport handoff counters still report inner frame bytes. Use the
-reduced frame budget for entries before migrating an existing
-log, since oversized entries cannot be sent through this profile.
+For multicast, voter 1 might use:
 
-Voters must keep their wall clocks synchronized within one second and avoid
-backward clock steps across restarts. The receiver rejects stale packets and
-duplicates using a bounded per-sender replay window. A restarted receiver
-waits for packet timestamps beyond the startup clock-skew allowance, so it
-can discard initial traffic for up to three seconds with synchronized clocks
-within that bound. Raft retries that traffic.
+```toml
+[transport]
+mode = "udp-multicast"
+group = "239.192.0.1:9000"
+interface = "192.0.2.1"
 
-This protects against parties without the group key. Every member can
-authenticate packets as any other member; use `tcp-tls` if you need separate
-voter identities today. Key rotation requires provisioning a new key and
-coordinating restarts. Unencrypted UDP still requires a trusted private
-network.
+[transport.dtls]
+cert_file = "pki/node-1.pem"
+key_file = "pki/node-1.key"
+key_distributor = 1
+group_key_file = "pki/group.key"
 
-### Future multicast key distribution
+[[peers]]
+id = 2
+address = "192.0.2.2:9000"
+tls_cert_file = "pki/node-2.pem"
+```
 
-DTLS sessions are point-to-point. A session can deliver a group key, but it
-does not make one DTLS record decryptable by every receiver. Skiff already
-has a mutually authenticated TCP channel to build on, so adding DTLS solely
-for key delivery would duplicate that work.
+All voters name the same `key_distributor`. Only that voter has
+`group_key_file`, containing 32 raw random bytes (e.g.
+`openssl rand -out pki/group.key 32`). It sends the key over authenticated
+DTLS. Receivers install it once per process; rotating it requires replacing
+the distributor's file and coordinating voter restarts. The distributor role
+is independent of Raft leadership. Unicast-only configurations omit both
+group key settings and use a concrete bind IP. Paths are relative to the
+TOML file; peer endpoints must be reachable without address translation.
 
-A candidate design is to carry votes, ACKs, gap requests, directed repairs,
-and group key distribution over mutually authenticated TLS. Use multicast
-only for live data and shared repairs. An authorized distributor can issue a
-key for each group epoch over TLS and rotate it when the authorized set
-changes. Use a standard AEAD through an established library and authenticate
-the cluster, epoch, sender, and packet sequence with the data. All receivers
-holding the group key could produce valid AEAD tags, so use independent sender
-signatures if multicast packets must prove who sent them. This authenticates
-sender identity; it does not change Raft's crash-fault model.
+Votes, ACKs, heartbeats, gap requests, and directed repair use pairwise
+DTLS. Live multicast and shared repairs use one XChaCha20-Poly1305 packet
+for the group. The group channel admits only data-bearing append frames:
+members can still impersonate each other on that channel, so this is a
+crash-fault deployment with trusted voters. Neither encrypted path falls
+back to plaintext. The inner frame limit is 1,399 bytes. Use that budget
+before migrating a WAL that might contain larger entries.
 
-Before adding dynamic distribution, specify how receivers learn and retire
-epochs and how a rolling rotation interacts with membership and repair.
-The provisioned-key mode does not establish TLS sessions or distribute keys.
+The multicast cipher uses restart-random nonce prefixes, checked counters,
+and a bounded replay window. For multicast, synchronize voter clocks within
+one second and avoid backward clock steps across restarts. A newly opened
+multicast cipher can discard data during its initial clock-skew allowance;
+the normal Raft repair path handles it.
 
 Set `data_dir` in each node's TOML. The CLI always uses disk storage;
 term, vote, and log completions follow the disk publication barriers.
@@ -1576,6 +1574,11 @@ Rust checkout, checks the proofs, then runs the workspace tests. It checks
 [`Progress.lean`](../verification/Progress.lean), and
 [`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
 storage proof in [`WalPublication.lean`](../verification/WalPublication.lean).
+[`DtlsAdmission.lean`](../verification/DtlsAdmission.lean) checks the extracted
+Rust decisions for certificate-gated pairwise data, first installation of a
+group key from the configured distributor, and data-only multicast. These
+checks assume the DTLS and AEAD libraries correctly report handshake and
+packet authentication.
 [`StorageContract.lean`](../verification/StorageContract.lean) models the
 disk wire identity check and the evidence contributed by the storage adapter.
 Given distinct accepted disk ACKs for the same prefix and the disk

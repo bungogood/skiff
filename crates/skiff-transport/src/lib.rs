@@ -21,7 +21,7 @@ use bytes::Bytes;
 
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 pub use tcp::TcpTransport;
-pub use udp::{EncryptedUdp, UDP_ENCRYPTION_OVERHEAD, UdpTransport};
+pub use udp::{DtlsGroup, DtlsUdp, UDP_ENCRYPTION_OVERHEAD, UdpTransport};
 
 /// An immutable, cheaply cloned datagram frame.
 pub type Frame = Bytes;

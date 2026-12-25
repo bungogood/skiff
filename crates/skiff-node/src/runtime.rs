@@ -51,9 +51,9 @@ impl TransportProfile {
     pub(crate) const fn as_str(self, encrypted_udp: bool) -> &'static str {
         match (self, encrypted_udp) {
             (Self::UdpUnicast, false) => "udp-unicast",
-            (Self::UdpUnicast, true) => "udp-unicast-encrypted",
+            (Self::UdpUnicast, true) => "udp-unicast-dtls",
             (Self::UdpMulticast { .. }, false) => "udp-multicast",
-            (Self::UdpMulticast { .. }, true) => "udp-multicast-encrypted",
+            (Self::UdpMulticast { .. }, true) => "udp-multicast-dtls",
             (Self::Tcp, _) => "tcp",
             (Self::TcpTls, _) => "tcp-tls",
         }

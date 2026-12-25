@@ -20,5 +20,14 @@ roots+=',crate::node::receipt::advance_received,crate::node::receipt::retry_afte
     --dest-file "$PWD/target/generated.llbc" -- --locked -p skiff-core --lib
 "$AENEAS" -backend lean -abort-on-error -no-progress-bar \
     -namespace Skiff -dest verification target/generated.llbc
+
+dtls_roots='crate::udp::dtls::admit_pairwise,crate::udp::dtls::install_group_key'
+dtls_roots+=',crate::protocol::multicast_data_kind'
+"$CHARON" cargo --preset=aeneas \
+    --start-from "$dtls_roots" \
+    --dest-file "$PWD/target/GeneratedDtls.llbc" -- --locked -p skiff-transport --lib
+"$AENEAS" -backend lean -abort-on-error -no-progress-bar \
+    -namespace SkiffDtls -dest verification target/GeneratedDtls.llbc
+
 (cd verification && lake build)
 cargo test --locked --workspace

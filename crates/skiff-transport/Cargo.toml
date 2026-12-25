@@ -17,6 +17,7 @@ pkg-config = { version = "0.3", optional = true }
 bytes = { workspace = true, features = ["std"] }
 chacha20 = { version = "0.9", features = ["zeroize"] }
 crc32c.workspace = true
+dimpl = { version = "0.10", default-features = false, features = ["rust-crypto"] }
 getrandom = "0.3"
 libc.workspace = true
 ring = "0.17"

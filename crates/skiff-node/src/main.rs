@@ -5,8 +5,8 @@ mod saturation;
 mod telemetry;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
-use std::path::PathBuf;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -16,7 +16,7 @@ use payload::BlockApplication;
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
 use skiff_storage::{Config, FileStorage};
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
-use skiff_transport::{DatagramTransport, EncryptedUdp, TcpTransport, UdpTransport};
+use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
 
 #[derive(Parser)]
@@ -79,10 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    let telemetry = Telemetry::from_env(
-        config.node_id,
-        profile.as_str(config.udp_key_file().is_some()),
-    )?;
+    let telemetry = Telemetry::from_env(config.node_id, profile.as_str(config.dtls().is_some()))?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::with_application(
         node,
@@ -156,16 +153,6 @@ fn open_transport(
             cert_file,
             key_file,
         } => {
-            let pins = config
-                .peers
-                .iter()
-                .map(|peer| {
-                    let pin = peer.tls_cert_file.as_deref().ok_or(
-                        skiff_transport::Error::InvalidInput("TCP TLS peer has no certificate"),
-                    )?;
-                    Ok((peer.address, pin))
-                })
-                .collect::<Result<Vec<_>, skiff_transport::Error>>()?;
             return Ok((
                 TransportProfile::TcpTls,
                 Box::new(TcpTransport::bind_tls(
@@ -173,7 +160,7 @@ fn open_transport(
                     ca_file,
                     cert_file,
                     key_file,
-                    pins,
+                    peer_pins(config)?,
                 )?),
             ));
         }
@@ -197,17 +184,54 @@ fn open_transport(
     if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
         transport.set_buffer_sizes(bytes.get())?;
     }
-    if let Some(key_file) = config.udp_key_file() {
+    if let Some(dtls) = config.dtls() {
+        let group = group
+            .map(|address| {
+                let distributor = if dtls.key_distributor == Some(config.node_id) {
+                    local
+                } else {
+                    config
+                        .peers
+                        .iter()
+                        .find(|peer| Some(peer.id) == dtls.key_distributor)
+                        .ok_or(skiff_transport::Error::InvalidInput(
+                            "unknown DTLS key distributor",
+                        ))?
+                        .address
+                };
+                Ok::<_, skiff_transport::Error>(DtlsGroup {
+                    address,
+                    distributor,
+                    key_file: dtls.group_key_file.as_deref(),
+                })
+            })
+            .transpose()?;
         return Ok((
             profile,
-            Box::new(EncryptedUdp::new(
+            Box::new(DtlsUdp::new(
                 transport,
                 local,
+                &dtls.cert_file,
+                &dtls.key_file,
+                peer_pins(config)?,
                 group,
-                config.peers.iter().map(|peer| peer.address),
-                key_file,
             )?),
         ));
     }
     Ok((profile, Box::new(transport)))
+}
+
+fn peer_pins(config: &NodeConfig) -> Result<Vec<(SocketAddr, &Path)>, skiff_transport::Error> {
+    config
+        .peers
+        .iter()
+        .map(|peer| {
+            peer.tls_cert_file
+                .as_deref()
+                .map(|pin| (peer.address, pin))
+                .ok_or(skiff_transport::Error::InvalidInput(
+                    "peer has no certificate pin",
+                ))
+        })
+        .collect()
 }
