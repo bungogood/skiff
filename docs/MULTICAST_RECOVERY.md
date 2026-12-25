@@ -2411,6 +2411,25 @@ establish the drive's standalone write limit.
 Grafana: [793.6 MB/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157188-opaque-capacity-1798156865602044394-6-3100000ps-60s-drain%2Fskiff-node&from=1798157188000&to=1798157250000),
 [819.2 MB/s overload](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157124-opaque-capacity-1798156865602044394-5-3200000ps-60s-drain%2Fskiff-node&from=1798157124000&to=1798157187000).
 
+At 844.8 MB/s offered, changing only the WAL group
+collection timeout in a 1.0 → 1.5 → 1.5 → 1.0 ms
+comparison made larger groups but reduced goodput.
+All four trials reached 198M commands applied per
+voter, with identical WAL body byte totals and zero
+UDP drops. WAL measurements below are per voter
+over the final 37 s of the offer.
+
+| WAL wait | Goodput including drain (MB/s) | Drain (s) | Mean group (KiB) | Mean sync (ms) | Groups/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.0 ms | 817.60–817.61 | 2.00 | 1,065–1,088 | 1.34–1.38 | 354–362 |
+| 1.5 ms | 673.69–674.23 | 15.18–15.24 | 1,315–1,321 | 2.19–2.22 | 238–239 |
+
+Final-third apply fell from 92.7% to 78.0–78.1% of
+the offer. Saving about one third of syncs per second
+did not offset the longer collection and sync times.
+Grafana: [1.0 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157436-opaque-disk-wal-1-1000-3300000ps-60s-drain%2Fskiff-node&from=1798157436000&to=1798157500000),
+[1.5 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157501-opaque-disk-wal-2-1500-3300000ps-60s-drain%2Fskiff-node&from=1798157501000&to=1798157578000).
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
