@@ -22,8 +22,9 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 
 /// Durable state used to execute [`skiff_core::Node`] persistence effects.
 ///
-/// Log appends are contiguous and become part of recovery only after
-/// [`Storage::sync_log`]. Suffix replacement is a separate durable operation.
+/// Log appends are contiguous. [`Storage::sync_log`] confirms the durable
+/// frontier; segment rotation can publish an earlier prefix during append.
+/// Suffix replacement is a separate durable operation.
 pub trait Storage {
     type Error: std::error::Error + Send + Sync + 'static;
 
@@ -39,7 +40,7 @@ pub trait Storage {
     ///
     /// Returns an error for an invalid transition or storage failure.
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error>;
-    /// Appends a complete contiguous batch without making it durable.
+    /// Appends a complete contiguous batch without confirming durability.
     ///
     /// # Errors
     ///
@@ -170,35 +171,4 @@ impl Error {
             detail,
         }
     }
-}
-
-fn suffix_start(index: LogIndex, len: usize) -> Result<usize, Error> {
-    index
-        .checked_sub(1)
-        .and_then(|keep| usize::try_from(keep).ok())
-        .filter(|&keep| keep < len)
-        .ok_or(Error::InvalidSuffixReplacement(index))
-}
-
-fn read_range(entries: &[Entry], range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
-    let last_index = entries.last().map_or(0, |entry| entry.index);
-    let valid_end = last_index.saturating_add(1);
-    if range.start == 0 || range.start > range.end || range.end > valid_end {
-        return Err(Error::InvalidRange {
-            start: range.start,
-            end: range.end,
-            last_index,
-        });
-    }
-    let start = usize::try_from(range.start - 1).map_err(|_| Error::InvalidRange {
-        start: range.start,
-        end: range.end,
-        last_index,
-    })?;
-    let end = usize::try_from(range.end - 1).map_err(|_| Error::InvalidRange {
-        start: range.start,
-        end: range.end,
-        last_index,
-    })?;
-    Ok(entries[start..end].to_vec())
 }

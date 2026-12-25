@@ -3,7 +3,7 @@ use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
 
@@ -303,7 +303,7 @@ struct Incoming {
     source: SocketAddr,
     peer: Option<SocketAddr>,
     header: [u8; HELLO_BYTES],
-    frame: Vec<u8>,
+    frame: Option<Vec<u8>>,
     offset: usize,
     deadline: Instant,
 }
@@ -315,7 +315,7 @@ impl Incoming {
             source,
             peer: None,
             header: [0; HELLO_BYTES],
-            frame: Vec::new(),
+            frame: None,
             offset: 0,
             deadline: now + HANDSHAKE_TIMEOUT,
         }
@@ -338,7 +338,7 @@ impl Incoming {
             self.peer = Some(peer);
             self.offset = 0;
         }
-        if self.frame.is_empty() {
+        if self.frame.is_none() {
             if !read_available(&mut self.stream, &mut self.header[..2], &mut self.offset)? {
                 return Ok(None);
             }
@@ -346,16 +346,26 @@ impl Incoming {
             if length == 0 || length > max_bytes {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
-            self.frame.resize(length, 0);
+            self.frame = Some(Vec::with_capacity(length));
             self.offset = 0;
         }
-        if !read_available(&mut self.stream, &mut self.frame, &mut self.offset)? {
-            return Ok(None);
+        let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
+        let frame = self.frame.as_mut().expect("read the frame length");
+        let socket = SockRef::from(&self.stream);
+        while frame.len() < length {
+            let filled = frame.len();
+            let received =
+                read_some(|| socket.recv(&mut frame.spare_capacity_mut()[..length - filled]))?;
+            if received == 0 {
+                return Ok(None);
+            }
+            // SAFETY: recv initialized this many bytes in the supplied spare
+            // capacity, bounded by the remaining length of this frame.
+            unsafe { frame.set_len(filled + received) };
         }
-        self.offset = 0;
         Ok(Some(ReceivedDatagram {
             source: self.peer.expect("handshake completed"),
-            bytes: std::mem::take(&mut self.frame).into(),
+            bytes: self.frame.take().expect("complete frame").into(),
             truncated: false,
         }))
     }
@@ -367,13 +377,22 @@ fn read_available(
     offset: &mut usize,
 ) -> io::Result<bool> {
     while *offset < target.len() {
-        match stream.read(&mut target[*offset..]) {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-            Ok(bytes) => *offset += bytes,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-            Err(error) => return Err(error),
+        let received = read_some(|| stream.read(&mut target[*offset..]))?;
+        if received == 0 {
+            return Ok(false);
         }
+        *offset += received;
     }
     Ok(true)
+}
+
+fn read_some(mut read: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
+    loop {
+        match read() {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+            result => return result,
+        }
+    }
 }

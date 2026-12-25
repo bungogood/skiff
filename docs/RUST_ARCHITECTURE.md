@@ -165,17 +165,23 @@ authentication is not implemented.
 
 `Frame` is an alias for `Bytes`. Core log entries, messages, and received
 frames can share backing allocations. UDP receives into a reusable slab;
-TCP transfers its completed frame buffer to the decoder. In both cases
-decoding slices command bodies without another payload copy. The normal
+TCP receives straight into spare frame capacity and transfers the completed
+buffer to the decoder. In both cases decoding slices command bodies without
+another payload copy. The normal
 socket path still copies data from the kernel. A retained UDP payload can
 keep a slab alive, so profile retained bytes as well as allocation counts.
 
 Encoding copies command bodies into a contiguous frame. WAL append copies
-them into a reusable segment write buffer. Startup WAL validation scans
-with a reusable record buffer and keeps only sparse positions. A history
-lookup transfers buffers for the records it returns into `Bytes` and
-slices out the command. Fixed-size headers are decoded into scalar fields;
-they do not need a shared allocation or a borrowed struct overlay.
+them into a reusable segment write buffer. These are separate copies of
+the same opaque payload; wire and WAL framing have different jobs.
+Bounded vectored WAL writes could remove the WAL staging copy without
+changing the format or publication order.
+
+Startup WAL validation scans with a reusable record buffer and keeps
+sparse positions. Core recovery then walks that history to validate Raft
+metadata. This is a second scan today. A history lookup transfers buffers
+for the records it returns into `Bytes` and slices out the command.
+Fixed-size headers are decoded into scalar fields without shared backing.
 
 An immutable entry record is a candidate for sharing across the wire and WAL.
 It would carry the index, entry term, length, payload, and record checksum. A
@@ -1480,7 +1486,7 @@ Rust checkout, checks the proofs, then runs the workspace tests. It checks
 [`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
 storage proof in [`WalPublication.lean`](../verification/WalPublication.lean).
 [`StorageContract.lean`](../verification/StorageContract.lean) models the
-wire-domain check and the evidence contributed by the storage adapter.
+disk wire identity check and the evidence contributed by the storage adapter.
 Given distinct accepted disk ACKs for the same prefix and the disk
 publication contract, the model proves that a copy survives fewer disk
 losses than there are certified copies. This is a statement about the

@@ -30,10 +30,14 @@ fn restart_discards_only_the_unsynced_suffix() {
     storage.append_log(&[entry(1)]).unwrap();
     storage.sync_log().unwrap();
     storage.append_log(&[entry(2)]).unwrap();
+    assert_eq!(storage.entries(1..3).unwrap(), [entry(1), entry(2)]);
+    assert!(storage.entries(3..3).unwrap().is_empty());
 
     let storage = storage.restart();
     assert_eq!(storage.recovered_state().unwrap().log, vec![entry(1)]);
     assert_eq!(storage.entries(1..2).unwrap(), vec![entry(1)]);
+    assert!(storage.entries(2..2).unwrap().is_empty());
+    assert!(storage.entries(2..3).is_err());
 }
 
 #[test]

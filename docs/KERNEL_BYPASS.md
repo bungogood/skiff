@@ -31,7 +31,7 @@ durable goodput if replication credit, persistence, or apply is limiting.
    recycle path: a clone held by Raft, the WAL writer, or apply must
    prevent the chunk from being reused. Keep control and repair on the
    kernel path until RX proves worthwhile. Zero-copy RX eliminates the
-   packet-buffer copy; LZ4 decompression and WAL encoding still run.
+   packet-buffer copy; wire validation and WAL encoding still run.
 4. **DPDK.** Add a separate experimental backend behind the same trait,
    using a small C shim for EAL, mempool and port setup, and inline
    `rte_eth_rx_burst`/`rte_eth_tx_burst`. Keep unsafe FFI and mbuf lifetime

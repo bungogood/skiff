@@ -203,9 +203,12 @@ pub(super) fn read_record(
     limit: u64,
     buffer: &mut Vec<u8>,
 ) -> Result<Record, Error> {
-    let mut prefix = [0; 8];
-    file.read_exact(&mut prefix)?;
-    let total = decode_record_len(prefix)
+    if buffer.len() < 8 {
+        buffer.resize(8, 0);
+    }
+    let prefix = buffer.first_chunk_mut::<8>().expect("record prefix space");
+    file.read_exact(prefix)?;
+    let total = decode_record_len(*prefix)
         .ok_or_else(|| Error::corruption(path, offset, "bad record magic"))?;
     if total < MIN_RECORD_BYTES || !total.is_multiple_of(8) {
         return Err(Error::corruption(path, offset, "invalid record length"));
@@ -215,7 +218,6 @@ pub(super) fn read_record(
         .filter(|&end| end <= limit)
         .ok_or_else(|| Error::corruption(path, offset, "record exceeds segment prefix"))?;
     buffer.resize(total, 0);
-    buffer[..8].copy_from_slice(&prefix);
     file.read_exact(&mut buffer[8..])?;
     decode_record(path, offset, buffer)
 }
