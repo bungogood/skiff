@@ -424,10 +424,14 @@ impl Node {
             && let Some(retained) = self.log.entry_at(incoming.index)
             && &retained != incoming
         {
-            if retained.term == incoming.term
-                || incoming.index <= self.log.commit_index
-                || self.log.durable_index != self.last_log_index()
-            {
+            if !super::log::can_replace_suffix(
+                retained.term,
+                incoming.term,
+                incoming.index,
+                self.log.commit_index,
+                self.log.durable_index,
+                last,
+            ) {
                 return self.reject_append(leader, incoming.index);
             }
             let Some(revision) = self.log.revision.next() else {

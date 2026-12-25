@@ -123,6 +123,50 @@ fn leader_commits_after_one_follower_acknowledges_durability() {
 }
 
 #[test]
+fn duplicate_acks_and_receipts_cannot_replace_a_distinct_durable_voter() {
+    let mut node = elect(Node::new(1, [2, 3, 4, 5]).unwrap().with_multicast_stream());
+    let Effect::PersistLog { revision, entry } = node
+        .propose(Bytes::from_static(b"one durable prefix"))
+        .unwrap()
+    else {
+        panic!("proposal did not produce a log write");
+    };
+    node.step(Event::LogDurable {
+        revision,
+        through: entry.index,
+    });
+    let ack = Message::AppendResponse {
+        term: entry.term,
+        accepted: true,
+        match_index: entry.index,
+        retry_index: entry.index + 1,
+    };
+    for _ in 0..3 {
+        let effects = node.step(Event::Received {
+            from: 2,
+            message: ack.clone(),
+        });
+        assert!(!effects.contains(&Effect::Apply(vec![entry.clone()])));
+        assert_eq!(node.commit_index(), 0);
+    }
+    node.step(Event::Received {
+        from: 3,
+        message: Message::AppendReceipt {
+            term: entry.term,
+            through: entry.index,
+        },
+    });
+    assert_eq!(node.commit_index(), 0);
+
+    let effects = node.step(Event::Received {
+        from: 3,
+        message: ack,
+    });
+    assert_eq!(node.commit_index(), entry.index);
+    assert!(effects.contains(&Effect::Apply(vec![entry])));
+}
+
+#[test]
 fn byte_window_blocks_large_entries_until_durable_progress() {
     for multicast in [false, true] {
         let node = Node::new(1, [2, 3])

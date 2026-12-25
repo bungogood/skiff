@@ -5,6 +5,7 @@ use crate::{Effect, LogIndex, LogRevision};
 use super::{
     Node, RoleState,
     append_ack::{AppendAck, MatchedAppend, append_ack},
+    commit::{follower_commit_index, leader_commit_candidate, leader_commit_index},
 };
 
 impl Node {
@@ -95,11 +96,18 @@ impl Node {
         matches.sort_unstable();
         let candidate =
             leader_commit_candidate(self.log.durable_index, matches[matches.len() - quorum]);
-        if candidate > self.log.commit_index
-            && self.log.term_at(candidate) == Some(self.hard_state.current_term)
-        {
-            self.log.commit_index = candidate;
-        }
+        let previous = self.log.commit_index;
+        let candidate_term = if candidate > previous {
+            self.log.term_at(candidate)
+        } else {
+            None
+        };
+        self.log.commit_index = leader_commit_index(
+            previous,
+            candidate,
+            candidate_term,
+            self.hard_state.current_term,
+        );
         self.request_apply()
     }
 
@@ -133,20 +141,4 @@ impl Node {
         self.log.apply_requested_index = end;
         vec![Effect::Apply(entries)]
     }
-}
-
-fn leader_commit_candidate(local_durable: LogIndex, quorum_durable: LogIndex) -> LogIndex {
-    // A remote majority can finish before the leader's writer. The candidate
-    // must be durable here as well before it is considered for commit.
-    local_durable.min(quorum_durable)
-}
-
-fn follower_commit_index(
-    previous: LogIndex,
-    requested: LogIndex,
-    durable: LogIndex,
-    matched: LogIndex,
-) -> LogIndex {
-    let candidate = requested.min(durable).min(matched);
-    previous.max(candidate)
 }

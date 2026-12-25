@@ -54,7 +54,22 @@ theorem certified_prefix_survives_disk_loss {Entry : Type}
   obtain ⟨ack, accepted, same⟩ := certified source voter
   exact ⟨source, voter, survives, same ▸ accepted_disk_ack_has_stable_prefix contract accepted⟩
 
+-- The election and the commit must use the same configured membership.
+theorem fixed_majorities_share_voter (members committed elected : Finset Nat)
+    (commit_members : committed ⊆ members) (election_members : elected ⊆ members)
+    (commit_majority : members.card < 2 * committed.card)
+    (election_majority : members.card < 2 * elected.card) :
+    ∃ voter ∈ committed, voter ∈ elected := by
+  apply Finset.not_disjoint_iff.mp
+  intro disjoint
+  have union_members : committed ∪ elected ⊆ members :=
+    Finset.union_subset commit_members election_members
+  have union_bound := Finset.card_le_card union_members
+  rw [Finset.card_union_of_disjoint disjoint] at union_bound
+  omega
+
 assert_no_sorry accepted_disk_ack_has_stable_prefix
 assert_no_sorry certified_prefix_survives_disk_loss
+assert_no_sorry fixed_majorities_share_voter
 
 end Skiff.StorageContract
