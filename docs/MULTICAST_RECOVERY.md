@@ -2528,6 +2528,23 @@ multicast data before packet overhead. The median
 sender queue was empty even at 6.4M commands/s.
 Grafana: [6.2M commands/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160052-opaque-command-width-128-capacity-1798159780600296835-5-6200000ps-60s-drain%2Fskiff-node&from=1798160052000&to=1798160115000).
 
+The longer confirmation search found no passing
+three-minute offer in its 5.8–6.6M commands/s bracket.
+The 6.2M and 5.8M offers each passed a 60 s probe
+but fell behind in 180 s, draining in 12.23 s and
+4.29 s respectively. Both finished on all three
+voters with zero UDP drops.
+
+In the 5.8M offer, sampled leader apply fell from
+742 to 710 MB/s between the first and last minute
+while live multicast rose from 372 to 409 MB/s and
+device writes rose from 1.13 to 1.24 GB/s. The
+median sender queue stayed empty. The counter-derived
+offer did not keep a constant ratio of encoded to
+user bytes over time, so a one-minute result does
+not establish a longer-window capacity. Grafana:
+[5.8M commands/s, 180 s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798161487-opaque-command-width-128-long-capacity-1798160969747615698-7-5800000ps-180s-drain%2Fskiff-node&from=1798161487000&to=1798161673000).
+
 ### Chicago: independent synced file writes
 
 A storage-only 1 → 3 → 3 → 1 writer comparison used
