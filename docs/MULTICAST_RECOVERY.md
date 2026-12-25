@@ -2528,22 +2528,12 @@ multicast data before packet overhead. The median
 sender queue was empty even at 6.4M commands/s.
 Grafana: [6.2M commands/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160052-opaque-command-width-128-capacity-1798159780600296835-5-6200000ps-60s-drain%2Fskiff-node&from=1798160052000&to=1798160115000).
 
-The longer confirmation search found no passing
-three-minute offer in its 5.8–6.6M commands/s bracket.
-The 6.2M and 5.8M offers each passed a 60 s probe
-but fell behind in 180 s, draining in 12.23 s and
-4.29 s respectively. Both finished on all three
-voters with zero UDP drops.
-
-In the 5.8M offer, sampled leader apply fell from
-742 to 710 MB/s between the first and last minute
-while live multicast rose from 372 to 409 MB/s and
-device writes rose from 1.13 to 1.24 GB/s. The
-median sender queue stayed empty. The counter-derived
-offer did not keep a constant ratio of encoded to
-user bytes over time, so a one-minute result does
-not establish a longer-window capacity. Grafana:
-[5.8M commands/s, 180 s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798161487-opaque-command-width-128-long-capacity-1798160969747615698-7-5800000ps-180s-drain%2Fskiff-node&from=1798161487000&to=1798161673000).
+Both 6.2M and 5.8M commands/s passed 60 s probes but failed 180 s
+confirmation, draining in 12.23 s and 4.29 s with zero UDP drops.
+At 5.8M/s, leader apply fell from 742 to 710 MB/s while multicast
+rose from 372 to 409 MB/s and device writes rose from 1.13 to 1.24 GB/s.
+The sender queue stayed mostly empty. Later counter-derived payloads
+compressed less well. [Grafana: 5.8M/s, 180 s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798161487-opaque-command-width-128-long-capacity-1798160969747615698-7-5800000ps-180s-drain%2Fskiff-node&from=1798161487000&to=1798161673000).
 
 ### Chicago: independent synced file writes
 
@@ -2582,76 +2572,36 @@ That points to the WAL cycle before durable quorum,
 with little evidence of admission retries or sender
 backlog as the primary limit in this run.
 
-At 6.8M 128-byte commands/s offered (870.4 MB/s),
-alternating serial → prepare-ahead → prepare-ahead
-→ serial WAL writes improved goodput from
-802.51–804.73 to 810.14–810.20 MB/s. Drain fell
-from 4.90–5.08 to 4.46 s. All four runs reached 408M
-commands applied per voter with identical WAL body
-byte totals and zero UDP drops.
-
-The leader kept about 1.04 ms of collection time,
-but overlap produced ~440 KiB groups instead of
-1,107–1,139 KiB. It completed about 897 groups/s
-instead of 344–355, with mean sync falling from
-1.41–1.49 ms to 0.32–0.33 ms. Despite shorter sync
-latency, the extra groups carried fewer bytes each,
-and throughput rose less than 1%. Neither profile
-kept up with the offer. Grafana:
-[prepare-ahead](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160804-opaque-command-width-128-wal-overlap-3-true-6800000ps-60s-drain%2Fskiff-node&from=1798160804000&to=1798160870000).
+At 6.8M 128-byte commands/s offered (870.4 MB/s), two prepare-ahead
+runs delivered about 810 MB/s versus 803–805 MB/s in two serial runs.
+WAL groups shrank from ~1.1 MiB to 440 KiB and mean sync fell from
+1.41–1.49 ms to 0.32–0.33 ms. Neither profile kept up; all four reached
+full apply with zero UDP drops. [Grafana: prepare-ahead](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160804-opaque-command-width-128-wal-overlap-3-true-6800000ps-60s-drain%2Fskiff-node&from=1798160804000&to=1798160870000).
 
 ### Chicago: 32-byte command capacity
 
-The length-prefixed block profile confirmed a 21.6M
-commands/s offer (691.2 MB/s) with 60 s and 180 s
-runs on the isolated bridge. The three-minute run
-applied 3.888B commands per voter without UDP drops,
-draining in 0.985 s. Through the last voter, it
-delivered 21.48M commands/s including drain
-(687.44 MB/s), with 98.9% of the final minute's
-offer applied during that minute. The one-minute
-22.4M commands/s offer fell behind and drained in
-2.46 s.
+The length-prefixed format sustained a 21.6M commands/s offer for
+180 s: 21.48M commands/s (687.44 MB/s) at the last of three voters,
+including 0.985 s of drain. Inputs were synthetic rotated counters.
+[Grafana: 180 s baseline](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162061-opaque-command-width-32-capacity-1798161731178674519-6-21600000ps-180s-drain%2Fskiff-node&from=1798162061000&to=1798162245000).
 
-The WAL body stayed at about 17.05 bytes per user
-command in both passing runs. This workload uses
-synthetic rotated counters, not a replay of ITCH
-feed messages. Grafana:
-[21.6M commands/s, 180 s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162061-opaque-command-width-32-capacity-1798161731178674519-6-21600000ps-180s-drain%2Fskiff-node&from=1798162061000&to=1798162245000).
-
-A benchmark-only fixed-width block removed the
-2-byte length from each command. At the same
-22.4M commands/s offer, an alternating prefixed
-→ fixed → fixed → prefixed comparison gave:
+A benchmark-only fixed-width block removed the 2-byte length per command.
+Two runs per format at 22.4M commands/s offered:
 
 | Framing | Goodput including drain (MB/s) | Drain | WAL body GB per voter | Follower UDP datagrams per run |
 | --- | ---: | ---: | ---: | ---: |
 | Per-command length | 677.29–679.14 | 3.33–3.50 s | 22.90 | 17.12M |
 | Fixed width | 716.73 | 5.5–5.8 ms | 23.06 | 21.04M |
 
-All four runs applied 1.344B commands per voter
-without UDP drops. Fixed width kept up twice even
-though it generated 23% more datagrams and 0.7%
-more WAL body bytes. The median sender queue was
-empty in both profiles; mean leader sync increased
-from ~0.72 to ~1.26 ms. The leader process spent
-nearly the same total CPU on both paths, but the
-fixed path finished sooner and used more runtime CPU.
-The measurements are consistent with shifting work
-away from packing, not with a smaller encoded WAL.
-Grafana: [fixed width](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162479-opaque-fixed32-3-true-22400000ps-60s-drain%2Fskiff-node&from=1798162479000&to=1798162541000),
+All four runs applied 1.344B commands per voter without UDP drops. Fixed
+width kept up despite writing slightly more WAL bytes and sending 23% more
+datagrams. [Grafana: fixed width](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162479-opaque-fixed32-3-true-22400000ps-60s-drain%2Fskiff-node&from=1798162479000&to=1798162541000),
 [length-prefixed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162541-opaque-fixed32-4-false-22400000ps-60s-drain%2Fskiff-node&from=1798162541000&to=1798162606000).
 
-The fixed-width capacity search confirmed 22.4M
-commands/s over 180 s. Each voter applied 4.032B
-commands with no UDP drops; drain was 6 ms and
-goodput through the last voter was 22.399M
-commands/s (716.78 MB/s), 4.3% above the prefixed
-three-minute result. At 23.2M commands/s offered,
-98.6% of the final third's offer was applied during
-that window, but only 97.2% of the total offer was
-applied by 60 s, missing the capacity criterion.
-Grafana: [fixed-width 180 s confirmation](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162924-opaque-fixed32-capacity-1798162659674383558-5-22400000ps-180s-drain%2Fskiff-node&from=1798162924000&to=1798163106000).
+Over 180 s, fixed width confirmed 22.4M commands/s at the last voter
+(716.78 MB/s, 4.3% above the prefixed run), with 6 ms of drain and
+zero UDP drops. The next offer, 23.2M commands/s, fell behind.
+[Grafana: 180 s confirmation](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798162924-opaque-fixed32-capacity-1798162659674383558-5-22400000ps-180s-drain%2Fskiff-node&from=1798162924000&to=1798163106000).
 
 ### Chicago: scratch reuse comparison
 
