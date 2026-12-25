@@ -3,9 +3,10 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::Path;
 
-use skiff_core::{Entry, HardState, LogIndex, Node, NodeId, RecoveredState, RecoveryError};
+use skiff_core::{Entry, HardState, LogIndex, Node, NodeId, RecoveredState, RecoveryScan};
 
 use crate::fs::sync_directory;
+use crate::wal::ScannedLog;
 use crate::{Config, Error, HardStateStore, SegmentedWal, Storage};
 
 const MANIFEST_FILE_NAME: &str = "storage.manifest";
@@ -27,41 +28,58 @@ impl FileStorage {
     /// corruption failures. An initialized directory missing its hard state
     /// or committed WAL segments is rejected rather than treated as a new node.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
-        let directory = directory.as_ref().to_path_buf();
-        let initialized = read_manifest(&directory)?;
-        if initialized && !crate::wal::has_committed_segments(&directory)? {
-            return Err(Error::MissingWalSegments { directory });
-        }
-
-        let hard_state = if initialized {
-            HardStateStore::open_existing(&directory)?
-        } else {
-            HardStateStore::open(&directory)?
-        };
-        let wal = SegmentedWal::open(&directory, config)?;
-        if !initialized {
-            publish_manifest(&directory)?;
-        }
-        Ok(Self { wal, hard_state })
+        Ok(Self::open_storage(directory.as_ref(), config, false)?.0)
     }
 
-    /// Recovers the voting node without loading the durable log into memory.
+    /// Opens storage and validates Raft's durable prefix in one scan.
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid voter set or an unreadable or invalid log.
-    pub fn recover_node(
-        &self,
+    /// Returns an error for an invalid voter set, hard state, or durable log.
+    pub fn open_node(
+        directory: impl AsRef<Path>,
+        config: Config,
         id: NodeId,
         peers: impl IntoIterator<Item = NodeId>,
-    ) -> Result<Node, RecoveryError> {
-        Node::recover_with_history(
+    ) -> Result<(Self, Node), Error> {
+        let directory = directory.as_ref();
+        let (storage, scanned) = Self::open_storage(directory, config, true)?;
+        let (scan, tail) =
+            scanned.ok_or_else(|| Error::corruption(directory, 0, "missing Raft recovery scan"))?;
+        let node = Node::recover_from_scan(
             id,
             peers,
-            self.hard_state.state(),
-            self.wal.durable_index(),
-            Box::new(self.wal.reader()),
-        )
+            scan,
+            storage.wal.durable_index(),
+            tail,
+            Box::new(storage.wal.reader()),
+        )?;
+        Ok((storage, node))
+    }
+
+    fn open_storage(
+        directory: &Path,
+        config: Config,
+        recover_node: bool,
+    ) -> Result<(Self, Option<ScannedLog>), Error> {
+        let initialized = read_manifest(directory)?;
+        if initialized && !crate::wal::has_committed_segments(directory)? {
+            return Err(Error::MissingWalSegments {
+                directory: directory.to_path_buf(),
+            });
+        }
+
+        let hard_state = if initialized {
+            HardStateStore::open_existing(directory)?
+        } else {
+            HardStateStore::open(directory)?
+        };
+        let scan = recover_node.then(|| RecoveryScan::new(hard_state.state()));
+        let (wal, scanned) = SegmentedWal::open_scanned(directory, config, scan)?;
+        if !initialized {
+            publish_manifest(directory)?;
+        }
+        Ok((Self { wal, hard_state }, scanned))
     }
 }
 

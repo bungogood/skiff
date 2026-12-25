@@ -159,6 +159,8 @@ pub enum Error {
     Poisoned,
     #[error("invalid Raft hard state: {0}")]
     InvalidHardState(&'static str),
+    #[error(transparent)]
+    Recovery(#[from] skiff_core::RecoveryError),
     #[error("Raft hard-state generation is exhausted")]
     HardStateGenerationExhausted,
 }

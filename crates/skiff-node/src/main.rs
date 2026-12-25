@@ -58,8 +58,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
     let (profile, transport) = open_transport(&config, peers.values().copied())?;
-    let storage = FileStorage::open(config.data_dir.join("payload-v1"), Config::default())?;
-    let node = storage.recover_node(config.node_id, peers.keys().copied())?;
+    let (storage, node) = FileStorage::open_node(
+        config.data_dir.join("payload-v1"),
+        Config::default(),
+        config.node_id,
+        peers.keys().copied(),
+    )?;
     if benchmark && node.last_log_index() != 0 {
         return Err("benchmark mode requires a fresh WAL".into());
     }

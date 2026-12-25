@@ -1,7 +1,8 @@
 use std::fs;
+use std::os::unix::fs::FileExt;
 
-use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState, Write};
-use skiff_storage::{Config, Error, FileStorage, Storage};
+use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState, RecoveryError, Write};
+use skiff_storage::{Config, Error, FileStorage, Storage, wal_record_bytes};
 use tempfile::TempDir;
 
 const SMALL_WAL: Config = Config {
@@ -125,6 +126,57 @@ fn log_batches_recover_with_one_checkpoint_and_across_rotation() {
 }
 
 #[test]
+fn raft_validation_uses_only_the_physically_selected_checkpoint() {
+    for torn in [false, true] {
+        let directory = TempDir::new().unwrap();
+        {
+            let mut storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
+            storage
+                .persist_hard_state(HardState {
+                    current_term: 2,
+                    voted_for: None,
+                })
+                .unwrap();
+            storage.append_log(&[entry(1)]).unwrap();
+            storage.sync_log().unwrap();
+            let future = Entry {
+                term: 3,
+                ..entry(2)
+            };
+            storage.append_log(&[future, entry(3)]).unwrap();
+            storage.sync_log().unwrap();
+        }
+        if torn {
+            // Damage entry three, after the scan already saw entry two's invalid term.
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(directory.path().join("segment-00000000000000000000.wal"))
+                .unwrap();
+            let offset = 4096 + 2 * u64::from(wal_record_bytes(1).unwrap());
+            assert_eq!(file.write_at(&[0], offset).unwrap(), 1);
+            file.sync_data().unwrap();
+            let (storage, node) =
+                FileStorage::open_node(directory.path(), SMALL_WAL, 1, [2, 3]).unwrap();
+            assert_eq!(node.log(), &[entry(1)]);
+            assert_eq!(node.durable_index(), 1);
+            assert_eq!(storage.recovered_state().unwrap().log, [entry(1)]);
+            assert_eq!(node.take_history_read_stats().pages_loaded, 0);
+        } else {
+            // Valid checksum bytes must not make the future term acceptable,
+            // or cause fallback to an older, semantically valid checkpoint.
+            let Err(Error::Recovery(RecoveryError::EntryTermAfterHardState {
+                index: 2,
+                entry_term: 3,
+                current_term: 2,
+            })) = FileStorage::open_node(directory.path(), SMALL_WAL, 1, [2, 3])
+            else {
+                panic!("a valid checkpoint with an invalid Raft term must fail recovery");
+            };
+        }
+    }
+}
+
+#[test]
 fn replacing_a_suffix_across_segments_preserves_the_prefix_on_reopen() {
     let directory = TempDir::new().unwrap();
     let config = Config {
@@ -215,10 +267,9 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
     storage.append_log(&entries).unwrap();
     storage.sync_log().unwrap();
     drop(storage);
-    let mut storage = FileStorage::open(directory.path(), config).unwrap();
-    let mut node = storage.recover_node(2, [1, 3]).unwrap();
+    let (mut storage, mut node) =
+        FileStorage::open_node(directory.path(), config, 2, [1, 3]).unwrap();
     assert_eq!(node.log(), &entries[2_999..]);
-    assert!(node.take_history_read_stats().pages_loaded > 0);
     assert_eq!(node.take_history_read_stats().pages_loaded, 0);
 
     let announce = |previous, term, commit| Event::Received {

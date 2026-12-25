@@ -143,7 +143,7 @@ pub(super) fn encode_record(entry: &Entry, length: u32, output: &mut Vec<u8>) ->
 
 pub(super) struct Record {
     pub(super) index: LogIndex,
-    term: u64,
+    pub(super) term: u64,
     pub(super) command_len: usize,
     pub(super) checksum: u32,
 }

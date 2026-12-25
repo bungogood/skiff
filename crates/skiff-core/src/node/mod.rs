@@ -23,7 +23,7 @@ use election::PendingHardState;
 use log::LogState;
 use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
 
-pub use recovery::RecoveryError;
+pub use recovery::{RecoveryError, RecoveryScan};
 
 #[derive(Debug)]
 enum RoleState {

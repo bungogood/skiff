@@ -86,19 +86,20 @@ pub(super) fn activate(
     })
 }
 
-pub(super) fn recover<T: Default>(
+pub(super) fn recover<T>(
     path: &Path,
     active: bool,
-    visit: impl Fn(&mut T, u64, &Record),
+    initialize: impl Fn() -> T,
+    visit: impl Fn(&mut T, u64, Record, Option<&mut Vec<u8>>) -> Result<(), Error>,
 ) -> Result<(SegmentHeader, T), Error> {
     let mut file = std::io::BufReader::new(File::open(path)?);
     let mut bytes = [0; SEGMENT_HEADER_LEN];
     file.read_exact(&mut bytes)?;
     let (latest, previous) = decode_segment_headers(path, &bytes)?;
     let mut scan = |header| {
-        let mut state = T::default();
-        read_prefix(&mut file, path, header, |offset, entry| {
-            visit(&mut state, offset, entry);
+        let mut state = initialize();
+        read_prefix(&mut file, path, header, |offset, record, tail| {
+            visit(&mut state, offset, record, tail)
         })?;
         Ok((header, state))
     };
@@ -127,7 +128,7 @@ fn read_prefix(
     file: &mut std::io::BufReader<File>,
     path: &Path,
     header: SegmentHeader,
-    mut visit: impl FnMut(u64, &Record),
+    mut visit: impl FnMut(u64, Record, Option<&mut Vec<u8>>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     if header.first_index == 0
         || header.write_offset < SEGMENT_HEADER_BYTES
@@ -172,7 +173,8 @@ fn read_prefix(
                 "record index is not contiguous",
             ));
         }
-        visit(offset, &record);
+        let tail = (record.index == header.durable_index).then_some(&mut buffer);
+        visit(offset, record, tail)?;
         expected = expected
             .checked_add(1)
             .ok_or_else(|| Error::corruption(path, offset, "record index is exhausted"))?;

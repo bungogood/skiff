@@ -1,11 +1,11 @@
-use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     error::Error,
     fmt,
 };
 
-use crate::{HardState, LogHistory, LogIndex, LogRevision, NodeId, RecoveredState, Term};
+use crate::{Entry, HardState, LogHistory, LogIndex, LogRevision, NodeId, RecoveredState, Term};
 
 use super::{LogState, Node, RoleState};
 
@@ -26,7 +26,6 @@ pub enum RecoveryError {
         entry_term: Term,
         current_term: Term,
     },
-    History(String),
     InvalidHistoryPosition(LogIndex),
 }
 
@@ -37,6 +36,62 @@ impl fmt::Display for RecoveryError {
 }
 
 impl Error for RecoveryError {}
+
+/// Validation of a contiguous prefix of physical WAL records selected by storage.
+/// Clone the cursor before checking a candidate checkpoint, and keep it only if
+/// storage selects that candidate.
+#[derive(Clone, Debug)]
+pub struct RecoveryScan {
+    hard_state: HardState,
+    through: LogIndex,
+    byte_end: u64,
+    tail_term: Term,
+    tail_len: usize,
+    error: Option<RecoveryError>,
+}
+
+impl RecoveryScan {
+    #[must_use]
+    pub const fn new(hard_state: HardState) -> Self {
+        Self {
+            hard_state,
+            through: 0,
+            byte_end: 0,
+            tail_term: 0,
+            tail_len: 0,
+            error: None,
+        }
+    }
+
+    /// Record Raft metadata without retaining the command. A semantic error is
+    /// kept separately from the physical scan's decision to accept a checkpoint.
+    pub fn record(&mut self, index: LogIndex, term: Term, command_len: usize, indexed_end: u64) {
+        if self.error.is_some() {
+            return;
+        }
+        if command_len > isize::MAX as usize {
+            self.error = Some(RecoveryError::InvalidHistoryPosition(index));
+            return;
+        }
+        match advance_recovered_prefix(
+            self.through,
+            self.byte_end,
+            index,
+            term,
+            self.hard_state.current_term,
+            Entry::replication_bytes_for(command_len),
+            indexed_end,
+        ) {
+            Ok(byte_end) => {
+                self.through = index;
+                self.byte_end = byte_end;
+                self.tail_term = term;
+                self.tail_len = command_len;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+}
 
 impl Node {
     #[must_use]
@@ -101,50 +156,76 @@ impl Node {
         })
     }
 
-    /// Restores a durable log through a paged reader. The complete prefix is
-    /// validated, but only the tail entry is retained in the core at startup.
+    /// Restores a node from the storage scan of its durable prefix.
+    /// `history` and `tail` must supply the same selected prefix as `scan`.
+    /// Only the tail entry is retained in the hot log.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid hard state, log, or an unreadable entry.
-    pub fn recover_with_history(
+    /// Returns an error for invalid hard state, log, or inconsistent scan bounds.
+    pub fn recover_from_scan(
         id: NodeId,
         peer_ids: impl IntoIterator<Item = NodeId>,
-        hard_state: HardState,
+        scan: RecoveryScan,
         durable_index: LogIndex,
+        tail: Option<Entry>,
         history: Box<dyn LogHistory>,
     ) -> Result<Self, RecoveryError> {
         let mut node = Self::recover(
             id,
             peer_ids,
             RecoveredState {
-                hard_state,
+                hard_state: scan.hard_state,
                 log: Vec::new(),
             },
         )?;
-        let mut offset = 0_u64;
-        for index in 1..=durable_index {
-            let stored = history
-                .read(index, durable_index)
-                .map_err(RecoveryError::History)?;
-            let entry = stored.entry;
-            validate_recovered_entry(index, entry.index, entry.term, hard_state.current_term)?;
-            let end = offset
-                .checked_add(entry.replication_bytes())
-                .filter(|&end| end == stored.byte_end)
-                .ok_or(RecoveryError::InvalidHistoryPosition(index))?;
-            if index == durable_index {
-                node.log.base = index - 1;
-                node.log.base_bytes = offset;
+        if let Some(error) = scan.error {
+            return Err(error);
+        }
+        if scan.through != durable_index {
+            return Err(RecoveryError::InvalidHistoryPosition(durable_index));
+        }
+        match tail {
+            None if durable_index == 0 => {}
+            Some(entry)
+                if durable_index != 0
+                    && entry.index == durable_index
+                    && entry.term == scan.tail_term
+                    && entry.command.len() == scan.tail_len =>
+            {
+                node.log.base = durable_index - 1;
+                node.log.base_bytes = scan.byte_end - entry.replication_bytes();
                 node.log.push(entry);
             }
-            offset = end;
+            _ => return Err(RecoveryError::InvalidHistoryPosition(durable_index)),
         }
         node.log.history = Some(history);
         node.log.replication_index = durable_index;
         node.log.durable_index = durable_index;
         Ok(node)
     }
+}
+
+fn advance_recovered_prefix(
+    previous: LogIndex,
+    byte_end: u64,
+    index: LogIndex,
+    entry_term: Term,
+    current_term: Term,
+    entry_bytes: u64,
+    indexed_end: u64,
+) -> Result<u64, RecoveryError> {
+    let Some(expected) = previous.checked_add(1) else {
+        return Err(RecoveryError::InvalidHistoryPosition(index));
+    };
+    validate_recovered_entry(expected, index, entry_term, current_term)?;
+    let Some(end) = byte_end.checked_add(entry_bytes) else {
+        return Err(RecoveryError::InvalidHistoryPosition(index));
+    };
+    if end != indexed_end {
+        return Err(RecoveryError::InvalidHistoryPosition(index));
+    }
+    Ok(indexed_end)
 }
 
 fn validate_voters(

@@ -14,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 use crc32c::crc32c_append;
-use skiff_core::{Entry, LogIndex};
+use skiff_core::{Entry, LogIndex, RecoveryScan};
 
 use crate::fs::{acquire_lock, sync_directory, sync_with_timing};
 use crate::{Config, Error};
@@ -29,6 +29,8 @@ use segment::{ActiveSegment, PreparedSegment};
 pub(crate) fn has_committed_segments(directory: &Path) -> Result<bool, Error> {
     Ok(!segment::committed(directory)?.is_empty())
 }
+
+pub(crate) type ScannedLog = (RecoveryScan, Option<Entry>);
 
 pub struct SegmentedWal {
     _lock_file: File,
@@ -54,8 +56,16 @@ impl SegmentedWal {
     /// Returns an error when configuration is invalid, storage operations fail,
     /// or an existing segment fails format, checksum, or continuity validation.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
+        Ok(Self::open_scanned(directory.as_ref(), config, None)?.0)
+    }
+
+    pub(crate) fn open_scanned(
+        directory: &Path,
+        config: Config,
+        scan: Option<RecoveryScan>,
+    ) -> Result<(Self, Option<ScannedLog>), Error> {
         let config = config.validate()?;
-        let directory = directory.as_ref().to_path_buf();
+        let directory = directory.to_path_buf();
         fs::create_dir_all(&directory)?;
         let lock_file = acquire_lock(&directory, "writer.lock")?;
         sync_directory(&directory)?;
@@ -63,7 +73,7 @@ impl SegmentedWal {
 
         let mut segment_paths = segment::committed(&directory)?;
         segment_paths.sort_by_key(|(id, _)| *id);
-        let (active, index) = recover_index(&directory, config, &segment_paths)?;
+        let (active, index, scanned) = recover_index(&directory, config, &segment_paths, scan)?;
         let last_index = index.last;
         let mut wal = Self {
             _lock_file: lock_file,
@@ -81,7 +91,7 @@ impl SegmentedWal {
             poisoned: false,
         };
         wal.maybe_prepare_next();
-        Ok(wal)
+        Ok((wal, scanned))
     }
 
     /// Reads an explicit half-open range of appended entries.
@@ -368,7 +378,8 @@ fn recover_index(
     directory: &Path,
     config: Config,
     paths: &[(u64, PathBuf)],
-) -> Result<(ActiveSegment, Index), Error> {
+    mut scan: Option<RecoveryScan>,
+) -> Result<(ActiveSegment, Index, Option<ScannedLog>), Error> {
     let mut index = Index {
         positions: BTreeMap::new(),
         last: 0,
@@ -383,29 +394,49 @@ fn recover_index(
         let prepared = segment::prepare(directory, config.segment_bytes, 0)?;
         let active = segment::activate(prepared, directory, 1, config.segment_bytes)?;
         index.positions.insert(1, index.end);
-        return Ok((active, index));
+        return Ok((active, index, scan.map(|scan| (scan, None))));
     }
+    let mut tail = None;
     for (position, (id, path)) in paths.iter().enumerate() {
+        if *id != position as u64 {
+            return Err(Error::corruption(path, 0, "segment IDs are not contiguous"));
+        }
         let active = position + 1 == paths.len();
         let base = index.end.bytes_before;
-        let (header, (marks, bytes)) = segment::recover(
+        let (header, (marks, byte_end, selected, segment_tail)) = segment::recover(
             path,
             active,
-            |(marks, bytes): &mut (Vec<(LogIndex, Position)>, u64), offset, record| {
+            || (Vec::new(), base, scan.clone(), None),
+            |(marks, byte_end, candidate, entry), offset, record, buffer| {
                 if record.index.is_multiple_of(INDEX_STRIDE) {
                     marks.push((
                         record.index,
                         Position {
                             segment: *id,
                             offset,
-                            bytes_before: base + *bytes,
+                            bytes_before: *byte_end,
                         },
                     ));
                 }
-                *bytes += Entry::replication_bytes_for(record.command_len);
+                *byte_end = byte_end
+                    .checked_add(Entry::replication_bytes_for(record.command_len))
+                    .ok_or_else(|| {
+                        Error::corruption(path, offset, "replication byte position overflow")
+                    })?;
+                if let Some(scan) = candidate {
+                    scan.record(record.index, record.term, record.command_len, *byte_end);
+                    if let Some(buffer) = buffer {
+                        *entry = Some(record.into_entry(std::mem::take(buffer)));
+                    }
+                }
+                Ok(())
             },
         )?;
         validate_segment(path, header, *id, config.segment_bytes, index.last + 1)?;
+        scan = selected;
+        if segment_tail.is_some() {
+            tail = segment_tail;
+        }
         index.positions.extend(marks);
         index.positions.insert(
             header.first_index,
@@ -419,7 +450,7 @@ fn recover_index(
         index.end = Position {
             segment: *id,
             offset: header.write_offset,
-            bytes_before: base + bytes,
+            bytes_before: byte_end,
         };
         if active {
             let mut file = segment::reopen(path)?;
@@ -431,7 +462,7 @@ fn recover_index(
                 write_offset: header.write_offset,
                 generation: header.generation,
             };
-            return Ok((active, index));
+            return Ok((active, index, scan.map(|scan| (scan, tail))));
         }
     }
     unreachable!("last segment is active");
@@ -478,6 +509,7 @@ impl Drop for SegmentedWal {
 
 #[cfg(test)]
 mod tests {
+    use skiff_core::{HardState, Node};
     use tempfile::tempdir;
 
     use super::*;
@@ -507,6 +539,35 @@ mod tests {
             .write_all(&encode_header_slot(header))
             .unwrap();
         wal.active.file.sync_data().unwrap();
+    }
+
+    #[test]
+    fn empty_active_segment_keeps_the_previous_segments_tail() {
+        let dir = tempdir().unwrap();
+        let tail = entry(1, 1);
+        {
+            let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
+            wal.append_batch(std::slice::from_ref(&tail)).unwrap();
+            wal.rotate(2).unwrap();
+        }
+        let scan = RecoveryScan::new(HardState {
+            current_term: 1,
+            voted_for: None,
+        });
+        let (wal, scanned) = SegmentedWal::open_scanned(dir.path(), config(), Some(scan)).unwrap();
+        let (scan, recovered_tail) = scanned.unwrap();
+        let node = Node::recover_from_scan(
+            1,
+            [2, 3],
+            scan,
+            wal.durable_index(),
+            recovered_tail,
+            Box::new(wal.reader()),
+        )
+        .unwrap();
+        assert_eq!(node.durable_index(), 1);
+        assert_eq!(node.log(), &[tail]);
+        assert_eq!(node.take_history_read_stats().pages_loaded, 0);
     }
 
     #[test]

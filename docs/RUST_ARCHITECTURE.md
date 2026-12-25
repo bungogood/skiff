@@ -177,11 +177,14 @@ the same opaque payload; wire and WAL framing have different jobs.
 Bounded vectored WAL writes could remove the WAL staging copy without
 changing the format or publication order.
 
-Startup WAL validation scans with a reusable record buffer and keeps
-sparse positions. Core recovery then walks that history to validate Raft
-metadata. This is a second scan today. A history lookup transfers buffers
-for the records it returns into `Bytes` and slices out the command.
-Fixed-size headers are decoded into scalar fields without shared backing.
+Startup scans WAL records once per candidate checkpoint. The scan checks
+record and batch CRCs, builds sparse positions, and feeds Raft's index,
+term, and byte-position validator. It retains the selected tail, without
+materializing historical commands. If the newest checkpoint is torn, the
+previous candidate starts from the original validation cursor. Incorrect
+Raft metadata in the physically selected prefix fails startup rather than
+triggering fallback. A later history lookup transfers buffers for the
+records it returns into `Bytes` and slices out the command.
 
 An immutable entry record is a candidate for sharing across the wire and WAL.
 It would carry the index, entry term, length, payload, and record checksum. A
@@ -1492,6 +1495,11 @@ publication contract, the model proves that a copy survives fewer disk
 losses than there are certified copies. This is a statement about the
 evidence at publication, not a proof that a reachable Rust leader constructs
 such a certificate or that a later leader preserves it.
+The extracted recovery proof checks that every accepted scan step advances
+one index, has a valid term, and agrees with the sparse index byte position
+without wrapping. The prefix theorem composes those steps for the selected
+records. File-storage tests exercise how the Rust scanner selects a
+checkpoint and discards the cursor from a torn candidate.
 The model also proves that a commit majority and an election majority drawn
 from the same fixed membership share a voter.
 It requires Charon

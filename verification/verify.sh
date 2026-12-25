@@ -8,6 +8,7 @@ export PATH="$PWD/verification/.lake/tools:$PATH"
 
 mkdir -p target
 roots='crate::node::recovery::validate_recovered_entry,crate::node::recovery::validate_recovered_vote'
+roots+=',crate::node::recovery::advance_recovered_prefix'
 roots+=',crate::node::commit::follower_commit_index'
 roots+=',crate::node::commit::leader_commit_candidate,crate::node::commit::leader_commit_index'
 roots+=',crate::node::log::can_replace_suffix'
