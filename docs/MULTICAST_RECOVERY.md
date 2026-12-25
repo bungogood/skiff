@@ -2372,6 +2372,20 @@ bridge, with no CPU affinity or busy-spin changes.
 This is a confirmed offered rate, not the capacity
 ceiling.
 
+At the same 640 MB/s offer and 4.0 Gb/s pace, a six-run
+affinity test alternated unpinned controls, pinned
+threads, and pinned threads with up to 50 µs of pacing
+spin. The leader runtime, encoder and WAL writer were
+put on separate physical cores; follower runtimes
+had separate cores and their WAL workers shared the
+last core's two hardware threads. All six runs applied
+the full offer without drops and drained in about 3–4
+ms. Total voter CPU was 106.9–107.0 CPU-s unpinned,
+104.6–104.8 pinned, and 104.3 with pinning and the
+bounded spin. There was no goodput difference at this
+offer, so this does not measure an affinity-dependent
+capacity ceiling.
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
