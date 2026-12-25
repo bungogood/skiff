@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{NodeConfig, StorageMode, Transport, UdpPaceSchedule};
+use config::{NodeConfig, StorageMode, Transport};
 use payload::BlockApplication;
 use runtime::{
     LabPersistence, Persistence, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer,
@@ -101,10 +101,7 @@ fn run_node(
         BlockApplication::default(),
     )?;
     if let Some(rate) = config.performance.udp_pace_mbps {
-        runtime = runtime.with_udp_pacing(
-            rate,
-            config.performance.udp_pace_schedule == UdpPaceSchedule::CatchUp,
-        );
+        runtime = runtime.with_udp_pacing(rate);
     }
     if let Transport::UdpMulticast {
         repair: Some(repair),
