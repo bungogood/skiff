@@ -93,7 +93,12 @@ fn rotates_small_segments_and_recovers_across_them() {
         let (mut wal, _) = SegmentedWal::open(directory.path(), config()).unwrap();
         wal.append_batch(&expected).unwrap();
         wal.sync().unwrap();
-        assert!(wal.stats().rotations >= 1);
+        assert!(
+            directory
+                .path()
+                .join("segment-00000000000000000001.wal")
+                .is_file()
+        );
     }
 
     let (_, recovered) = SegmentedWal::open(directory.path(), config()).unwrap();

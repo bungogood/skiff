@@ -6,7 +6,7 @@ use crc32c::crc32c_append;
 use skiff_core::LogIndex;
 
 use crate::Error;
-use crate::fs::{preallocate, sync_directory, sync_with_timing};
+use crate::fs::{preallocate, sync_directory};
 
 use super::format::{
     HEADER_SLOT_BYTES, MIN_RECORD_BYTES, Record, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN,
@@ -60,7 +60,7 @@ pub(super) fn activate(
     directory: &Path,
     first_index: LogIndex,
     capacity: u64,
-) -> Result<(ActiveSegment, u64), Error> {
+) -> Result<ActiveSegment, Error> {
     let header = encode_header_slot(SegmentHeader {
         id: prepared.id,
         first_index,
@@ -73,20 +73,17 @@ pub(super) fn activate(
     });
     prepared.file.seek(SeekFrom::Start(0))?;
     prepared.file.write_all(&header)?;
-    let sync_ns = sync_with_timing(&prepared.file)?;
+    prepared.file.sync_data()?;
     let path = path(directory, prepared.id);
     fs::rename(&prepared.path, &path)?;
     sync_directory(directory)?;
-    Ok((
-        ActiveSegment {
-            id: prepared.id,
-            first_index,
-            file: prepared.file,
-            write_offset: SEGMENT_HEADER_BYTES,
-            generation: 0,
-        },
-        sync_ns,
-    ))
+    Ok(ActiveSegment {
+        id: prepared.id,
+        first_index,
+        file: prepared.file,
+        write_offset: SEGMENT_HEADER_BYTES,
+        generation: 0,
+    })
 }
 
 pub(super) fn recover<T: Default>(

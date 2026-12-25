@@ -12,13 +12,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 use crc32c::crc32c_append;
 use skiff_core::{Entry, LogIndex};
 
-use crate::fs::{acquire_lock, duration_ns, sync_directory, sync_with_timing};
-use crate::{Config, Error, Stats};
+use crate::fs::{acquire_lock, sync_directory, sync_with_timing};
+use crate::{Config, Error};
 
 use format::{
     HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SegmentHeader, encode_header_slot, encode_record,
@@ -45,7 +44,6 @@ pub struct SegmentedWal {
     batch_crc: u32,
     last_checkpoint_sync_ns: Option<u64>,
     poisoned: bool,
-    stats: Stats,
 }
 
 impl SegmentedWal {
@@ -87,7 +85,6 @@ impl SegmentedWal {
             batch_crc: 0,
             last_checkpoint_sync_ns: None,
             poisoned: false,
-            stats: Stats::default(),
         };
         wal.maybe_prepare_next();
         Ok(wal)
@@ -118,11 +115,6 @@ impl SegmentedWal {
     #[must_use]
     pub fn durable_index(&self) -> LogIndex {
         self.durable_index
-    }
-
-    #[must_use]
-    pub fn stats(&self) -> Stats {
-        self.stats
     }
 
     pub(crate) fn last_checkpoint_sync_ns(&self) -> Option<u64> {
@@ -270,8 +262,6 @@ impl SegmentedWal {
         index.end = position;
         self.active.write_offset += bytes;
         self.last_index += entries.len() as u64;
-        self.stats.appended_entries += entries.len() as u64;
-        self.stats.appended_bytes += bytes;
         index.last = self.last_index;
         drop(index);
         self.maybe_prepare_next();
@@ -295,7 +285,6 @@ impl SegmentedWal {
     }
 
     fn rotate(&mut self, first_index: LogIndex) -> Result<(), Error> {
-        let started = Instant::now();
         self.checkpoint_active()?;
         let prepared = if let Some(preparation) = self.preparation.take() {
             preparation
@@ -308,13 +297,12 @@ impl SegmentedWal {
                 self.active.id + 1,
             )?
         };
-        let (active, activation_sync_ns) = segment::activate(
+        self.active = segment::activate(
             prepared,
             &self.directory,
             first_index,
             self.config.segment_bytes,
         )?;
-        self.active = active;
         let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
         index.end.segment = self.active.id;
         index.end.offset = self.active.write_offset;
@@ -323,11 +311,6 @@ impl SegmentedWal {
         drop(index);
         self.batch_start = self.active.write_offset;
         self.batch_crc = 0;
-        self.record_fdatasync(activation_sync_ns);
-        self.stats.rotations += 1;
-        let elapsed = duration_ns(started);
-        self.stats.rotation_total_ns = self.stats.rotation_total_ns.saturating_add(elapsed);
-        self.stats.rotation_max_ns = self.stats.rotation_max_ns.max(elapsed);
         Ok(())
     }
 
@@ -357,20 +340,12 @@ impl SegmentedWal {
         self.active.file.seek(SeekFrom::Start(slot_offset))?;
         self.active.file.write_all(&encode_header_slot(header))?;
         let sync_ns = sync_with_timing(&self.active.file)?;
-        self.record_fdatasync(sync_ns);
         self.active.generation = header.generation;
         self.durable_index = self.last_index;
         self.batch_start = self.active.write_offset;
         self.batch_crc = 0;
-        self.stats.syncs += 1;
         self.last_checkpoint_sync_ns = Some(sync_ns);
         Ok(())
-    }
-
-    fn record_fdatasync(&mut self, elapsed_ns: u64) {
-        self.stats.fdatasyncs += 1;
-        self.stats.fdatasync_total_ns = self.stats.fdatasync_total_ns.saturating_add(elapsed_ns);
-        self.stats.fdatasync_max_ns = self.stats.fdatasync_max_ns.max(elapsed_ns);
     }
 
     fn maybe_prepare_next(&mut self) {
@@ -407,7 +382,7 @@ fn recover_index(
     };
     if paths.is_empty() {
         let prepared = segment::prepare(directory, config.segment_bytes, 0)?;
-        let (active, _) = segment::activate(prepared, directory, 1, config.segment_bytes)?;
+        let active = segment::activate(prepared, directory, 1, config.segment_bytes)?;
         index.positions.insert(1, index.end);
         return Ok((active, index));
     }
@@ -544,7 +519,7 @@ mod tests {
             let (mut wal, _) = SegmentedWal::open(dir.path(), config()).unwrap();
             wal.append_batch(&prefix).unwrap();
             wal.sync().unwrap();
-            assert_eq!(wal.stats().fdatasyncs, 1);
+            assert_eq!(wal.active.generation, 1);
 
             wal.append_batch(&batch).unwrap();
             let header = wal.next_checkpoint_header().unwrap();

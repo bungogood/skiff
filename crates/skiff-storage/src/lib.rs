@@ -172,19 +172,6 @@ impl Error {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Stats {
-    pub appended_entries: u64,
-    pub appended_bytes: u64,
-    pub syncs: u64,
-    pub fdatasyncs: u64,
-    pub fdatasync_total_ns: u64,
-    pub fdatasync_max_ns: u64,
-    pub rotations: u64,
-    pub rotation_total_ns: u64,
-    pub rotation_max_ns: u64,
-}
-
 fn suffix_start(index: LogIndex, len: usize) -> Result<usize, Error> {
     index
         .checked_sub(1)
