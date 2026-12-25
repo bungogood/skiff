@@ -3,14 +3,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crc32c::crc32c_append;
-use skiff_core::{Entry, LogIndex};
+use skiff_core::LogIndex;
 
 use crate::Error;
 use crate::fs::{preallocate, sync_directory, sync_with_timing};
 
 use super::format::{
-    HEADER_SLOT_BYTES, MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader,
-    decode_record, decode_record_len, decode_segment_header, decode_segment_headers,
+    HEADER_SLOT_BYTES, MIN_RECORD_BYTES, Record, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN,
+    SegmentHeader, decode_record, decode_record_len, decode_segment_header, decode_segment_headers,
     encode_header_slot,
 };
 
@@ -92,7 +92,7 @@ pub(super) fn activate(
 pub(super) fn recover<T: Default>(
     path: &Path,
     active: bool,
-    visit: impl Fn(&mut T, u64, &Entry),
+    visit: impl Fn(&mut T, u64, &Record),
 ) -> Result<(SegmentHeader, T), Error> {
     let mut file = std::io::BufReader::new(File::open(path)?);
     let mut bytes = [0; SEGMENT_HEADER_LEN];
@@ -130,7 +130,7 @@ fn read_prefix(
     file: &mut std::io::BufReader<File>,
     path: &Path,
     header: SegmentHeader,
-    mut visit: impl FnMut(u64, &Entry),
+    mut visit: impl FnMut(u64, &Record),
 ) -> Result<(), Error> {
     if header.first_index == 0
         || header.write_offset < SEGMENT_HEADER_BYTES
@@ -153,31 +153,33 @@ fn read_prefix(
     let mut offset = SEGMENT_HEADER_BYTES;
     let mut batch_crc = 0;
     let mut expected = header.first_index;
+    let mut buffer = Vec::new();
     file.seek(SeekFrom::Start(offset))?;
 
     while offset < header.write_offset {
-        let record = read_record(file, path, offset, header.write_offset)?;
+        let record = read_record(file, path, offset, header.write_offset, &mut buffer)?;
+        let next = offset + buffer.len() as u64;
         if offset >= header.batch_start {
             batch_crc = crc32c_append(batch_crc, &record.checksum.to_be_bytes());
-        } else if record.next > header.batch_start {
+        } else if next > header.batch_start {
             return Err(Error::corruption(
                 path,
                 offset,
                 "checkpoint splits a record",
             ));
         }
-        if record.entry.index != expected {
+        if record.index != expected {
             return Err(Error::corruption(
                 path,
                 offset,
                 "record index is not contiguous",
             ));
         }
-        visit(offset, &record.entry);
+        visit(offset, &record);
         expected = expected
             .checked_add(1)
             .ok_or_else(|| Error::corruption(path, offset, "record index is exhausted"))?;
-        offset = record.next;
+        offset = next;
     }
     let recovered_index = expected - 1;
     if offset != header.write_offset || recovered_index != header.durable_index {
@@ -197,17 +199,12 @@ fn read_prefix(
     Ok(())
 }
 
-pub(super) struct Record {
-    pub entry: Entry,
-    checksum: u32,
-    pub next: u64,
-}
-
 pub(super) fn read_record(
     file: &mut impl Read,
     path: &Path,
     offset: u64,
     limit: u64,
+    buffer: &mut Vec<u8>,
 ) -> Result<Record, Error> {
     let mut prefix = [0; 8];
     file.read_exact(&mut prefix)?;
@@ -216,19 +213,14 @@ pub(super) fn read_record(
     if total < MIN_RECORD_BYTES || !total.is_multiple_of(8) {
         return Err(Error::corruption(path, offset, "invalid record length"));
     }
-    let next = offset
+    offset
         .checked_add(total as u64)
         .filter(|&end| end <= limit)
         .ok_or_else(|| Error::corruption(path, offset, "record exceeds segment prefix"))?;
-    let mut record = vec![0; total];
-    record[..8].copy_from_slice(&prefix);
-    file.read_exact(&mut record[8..])?;
-    let (entry, checksum) = decode_record(path, offset, record.into())?;
-    Ok(Record {
-        entry,
-        checksum,
-        next,
-    })
+    buffer.resize(total, 0);
+    buffer[..8].copy_from_slice(&prefix);
+    file.read_exact(&mut buffer[8..])?;
+    decode_record(path, offset, buffer)
 }
 
 pub(super) fn stabilize(file: &mut File, recovered: SegmentHeader) -> Result<(), Error> {

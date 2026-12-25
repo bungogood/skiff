@@ -35,7 +35,13 @@ impl Entry {
     /// Conservatively charge the entry independent of transport packing.
     #[must_use]
     pub fn replication_bytes(&self) -> u64 {
-        10 + self.command.len() as u64
+        Self::replication_bytes_for(self.command.len())
+    }
+
+    /// The same charge when inspecting a stored entry without owning its body.
+    #[must_use]
+    pub const fn replication_bytes_for(command_len: usize) -> u64 {
+        10 + command_len as u64
     }
 }
 

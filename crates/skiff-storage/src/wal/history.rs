@@ -53,6 +53,7 @@ impl Index {
             .expect("first WAL segment is indexed");
         let mut index = first;
         let mut position = start;
+        let mut buffer = Vec::new();
         while position.segment <= self.end.segment {
             let path = segment::path(directory, position.segment);
             let mut file = File::open(&path)?;
@@ -64,21 +65,22 @@ impl Index {
             file.seek(SeekFrom::Start(position.offset))?;
             let mut reader = BufReader::new(file);
             while position.offset < limit && index < range.end {
-                let record = segment::read_record(&mut reader, &path, position.offset, limit)?;
-                let entry = record.entry;
-                if entry.index != index {
+                let record =
+                    segment::read_record(&mut reader, &path, position.offset, limit, &mut buffer)?;
+                if record.index != index {
                     return Err(Error::corruption(
                         &path,
                         position.offset,
                         "record index is not contiguous",
                     ));
                 }
-                let bytes = entry.replication_bytes();
+                let bytes = Entry::replication_bytes_for(record.command_len);
+                let next = position.offset + buffer.len() as u64;
                 if index >= range.start {
-                    visit(position, entry);
+                    visit(position, record.into_entry(std::mem::take(&mut buffer)));
                 }
                 index += 1;
-                position.offset = record.next;
+                position.offset = next;
                 position.bytes_before += bytes;
             }
             if index == range.end {

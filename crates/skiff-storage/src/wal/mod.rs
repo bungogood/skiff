@@ -417,10 +417,10 @@ fn recover_index(
         let (header, (marks, bytes)) = segment::recover(
             path,
             active,
-            |(marks, bytes): &mut (Vec<(LogIndex, Position)>, u64), offset, entry| {
-                if entry.index.is_multiple_of(INDEX_STRIDE) {
+            |(marks, bytes): &mut (Vec<(LogIndex, Position)>, u64), offset, record| {
+                if record.index.is_multiple_of(INDEX_STRIDE) {
                     marks.push((
-                        entry.index,
+                        record.index,
                         Position {
                             segment: *id,
                             offset,
@@ -428,7 +428,7 @@ fn recover_index(
                         },
                     ));
                 }
-                *bytes += entry.replication_bytes();
+                *bytes += Entry::replication_bytes_for(record.command_len);
             },
         )?;
         validate_segment(path, header, *id, config.segment_bytes, index.last + 1)?;

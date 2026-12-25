@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use crc32c::crc32c;
 use skiff_core::{Entry, LogIndex};
 
@@ -141,11 +141,25 @@ pub(super) fn encode_record(entry: &Entry, length: u32, output: &mut Vec<u8>) ->
     checksum
 }
 
-pub(super) fn decode_record(
-    path: &Path,
-    offset: u64,
-    mut record: Bytes,
-) -> Result<(Entry, u32), Error> {
+pub(super) struct Record {
+    pub(super) index: LogIndex,
+    term: u64,
+    pub(super) command_len: usize,
+    pub(super) checksum: u32,
+}
+
+impl Record {
+    pub(super) fn into_entry(self, bytes: Vec<u8>) -> Entry {
+        Entry {
+            index: self.index,
+            term: self.term,
+            command: Bytes::from(bytes)
+                .slice(RECORD_HEADER_BYTES..RECORD_HEADER_BYTES + self.command_len),
+        }
+    }
+}
+
+pub(super) fn decode_record(path: &Path, offset: u64, record: &[u8]) -> Result<Record, Error> {
     let index = read_u64(&record[8..16]);
     let term = read_u64(&record[16..24]);
     let command_len = read_u32(&record[24..28]) as usize;
@@ -160,16 +174,12 @@ pub(super) fn decode_record(
     if record.len() - (crc_offset + 4) >= 8 {
         return Err(Error::corruption(path, offset, "invalid record padding"));
     }
-    record.truncate(crc_offset);
-    record.advance(RECORD_HEADER_BYTES);
-    Ok((
-        Entry {
-            index,
-            term,
-            command: record,
-        },
+    Ok(Record {
+        index,
+        term,
+        command_len,
         checksum,
-    ))
+    })
 }
 
 pub(super) fn decode_record_len(prefix: [u8; 8]) -> Option<usize> {
@@ -208,7 +218,9 @@ mod tests {
         encode_record(&entry, record_len(&entry).unwrap(), &mut record);
         let expected_pointer = record[RECORD_HEADER_BYTES..].as_ptr();
 
-        let (decoded, _) = decode_record(Path::new("segment.wal"), 4096, record.into()).unwrap();
+        let decoded = decode_record(Path::new("segment.wal"), 4096, &record)
+            .unwrap()
+            .into_entry(record);
 
         assert_eq!(decoded, entry);
         assert_eq!(decoded.command.as_ptr(), expected_pointer);
