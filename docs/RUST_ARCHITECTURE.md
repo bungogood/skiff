@@ -1477,10 +1477,11 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
 
 Use `mode = "udp-multicast"` in `[transport]` for multicast on a private
 network, or `mode = "tcp"` for point-to-point replication. Both run the
-same Raft and payload code. Plain multicast defaults to selective recovery;
-an explicitly configured second repair group retains its periodic default.
-The loopback example still defaults to UDP unicast. The alternate UDP repair
-policies remain available for comparisons. The former `udp-multicast-tcp`
+same Raft and payload code. Plain multicast uses selective recovery;
+an explicitly configured second repair group uses periodic replay.
+Remove `performance.multicast_repair` from existing configs; the two
+topologies keep their previous defaults. The loopback example defaults to
+UDP unicast. The former `udp-multicast-tcp`
 experiment is available in commit `d091bed`.
 QUIC is not implemented.
 

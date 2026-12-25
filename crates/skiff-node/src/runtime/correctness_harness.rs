@@ -43,14 +43,13 @@ impl Harness {
     }
 
     fn with_profile(profile: TransportProfile, repair: Option<SocketAddr>) -> Self {
-        Self::with_voters(&NODE_IDS, profile, repair, None)
+        Self::with_voters(&NODE_IDS, profile, repair)
     }
 
     fn with_voters(
         voters: &[NodeId],
         profile: TransportProfile,
         repair: Option<SocketAddr>,
-        selective: Option<bool>,
     ) -> Self {
         let network = SimulatedNetwork::default();
         let addresses: BTreeMap<NodeId, SocketAddr> = voters
@@ -69,8 +68,9 @@ impl Harness {
                     storage.recovered_state().unwrap(),
                 )
                 .unwrap();
-                let node = if let Some(directed) = selective {
-                    node.with_multicast_selective_repair(directed)
+                let node = if let (TransportProfile::UdpMulticast { .. }, None) = (profile, repair)
+                {
+                    node.with_multicast_recovery_hold()
                 } else {
                     node
                 };
@@ -445,16 +445,12 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
     let group = "239.192.0.1:19100".parse().unwrap();
     let repair_group = "239.192.0.2:19104".parse().unwrap();
     let voters = [1, 2, 3, 4, 5];
-    for (selective, missed) in [None, Some(false), Some(true)]
+    for (repair, missed) in [None, Some(repair_group)]
         .into_iter()
         .flat_map(|mode| (1..=4).map(move |missed| (mode, missed)))
     {
-        let mut harness = Harness::with_voters(
-            &voters,
-            TransportProfile::UdpMulticast { group },
-            Some(repair_group),
-            selective,
-        );
+        let mut harness =
+            Harness::with_voters(&voters, TransportProfile::UdpMulticast { group }, repair);
         harness.campaign(1).unwrap();
         harness.drain().unwrap();
         assert_eq!(harness.nodes[&1].node.role(), Role::Leader);
@@ -486,13 +482,9 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
 
         // No subsequent proposal is needed to reveal the missing final entry.
         harness.heartbeat(1).unwrap();
-        if selective.is_some() {
+        if repair.is_none() {
             let probes = harness.network.pending();
-            assert!(
-                probes
-                    .iter()
-                    .all(|packet| packet.destination != repair_group)
-            );
+            assert!(probes.iter().all(|packet| packet.destination != group));
             for packet in probes {
                 harness.network.deliver(packet.id).unwrap();
             }
@@ -504,10 +496,10 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
             }
             harness.poll(1).unwrap();
         }
-        let repair_destination = if selective == Some(true) && missed == 1 {
+        let repair_destination = if repair.is_none() && missed == 1 {
             harness.addresses[&5]
         } else {
-            repair_group
+            repair.unwrap_or(group)
         };
         let repairs: Vec<_> = harness
             .network
@@ -525,7 +517,7 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
 
         harness.heartbeat(1).unwrap();
         harness.drain().unwrap();
-        if selective.is_some() {
+        if repair.is_none() {
             harness.heartbeat(1).unwrap();
             harness.drain().unwrap();
         }
@@ -540,13 +532,7 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
 fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
     let voters = [1, 2, 3, 4, 5];
     let group = "239.192.0.1:19100".parse().unwrap();
-    let repair = "239.192.0.2:19104".parse().unwrap();
-    let mut harness = Harness::with_voters(
-        &voters,
-        TransportProfile::UdpMulticast { group },
-        Some(repair),
-        Some(true),
-    );
+    let mut harness = Harness::with_voters(&voters, TransportProfile::UdpMulticast { group }, None);
     harness.campaign(1).unwrap();
     harness.drain().unwrap();
     harness.propose(1, b"lost ACK").unwrap();
@@ -565,7 +551,7 @@ fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
     assert!(
         control
             .iter()
-            .all(|packet| packet.destination != group && packet.destination != repair)
+            .all(|packet| packet.destination != group)
     );
     for packet in control {
         harness.network.deliver(packet.id).unwrap();

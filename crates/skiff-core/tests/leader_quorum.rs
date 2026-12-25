@@ -724,11 +724,7 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
 
 #[test]
 fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request() {
-    let mut node = elect(
-        Node::new(1, 2..=5)
-            .unwrap()
-            .with_multicast_selective_repair(true),
-    );
+    let mut node = elect(Node::new(1, 2..=5).unwrap().with_multicast_recovery_hold());
     for _ in 0..8 {
         node.propose(Bytes::new()).unwrap();
     }
@@ -855,11 +851,7 @@ fn recovery_probe_advertises_only_resolved_live_sends() {
 
 #[test]
 fn selective_retry_waits_for_the_socket_batch_and_has_a_queue_deadline() {
-    let mut node = elect(
-        Node::new(1, [2, 3])
-            .unwrap()
-            .with_multicast_selective_repair(true),
-    );
+    let mut node = elect(Node::new(1, [2, 3]).unwrap().with_multicast_recovery_hold());
     for _ in 0..8 {
         node.propose(Bytes::new()).unwrap();
     }
@@ -989,7 +981,7 @@ fn selective_repair_keeps_raft_prefix_search_after_election() {
             },
         )
         .unwrap()
-        .with_multicast_selective_repair(true),
+        .with_multicast_recovery_hold(),
     );
     let term = node.hard_state().current_term;
     let reject = node.step(Event::Received {

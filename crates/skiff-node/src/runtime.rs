@@ -975,7 +975,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 AppendRoute::Group(group, kind) => {
                     let track = (track_repairs && *kind == OutboundKind::GapRepair)
                         || (*kind == OutboundKind::MulticastLive
-                            && self.node.multicast_recovery_hold());
+                            && self.node.multicast_selective_repair());
                     let range = track.then_some(AppendRange {
                         term,
                         first,

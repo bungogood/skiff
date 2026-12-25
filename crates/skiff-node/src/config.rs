@@ -128,7 +128,6 @@ impl Default for Timing {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
     pub(crate) replicate_before_sync: bool,
-    multicast_repair: Option<MulticastRepair>,
     pub(crate) append_frame_bytes: usize,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
@@ -144,15 +143,6 @@ pub(crate) struct Performance {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-pub(crate) enum MulticastRepair {
-    Periodic,
-    Selective,
-    SelectiveDirected,
-    SelectiveRecovery,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
 pub(crate) enum UdpPaceSchedule {
     Relative,
     CatchUp,
@@ -162,7 +152,6 @@ impl Default for Performance {
     fn default() -> Self {
         Self {
             replicate_before_sync: false,
-            multicast_repair: None,
             append_frame_bytes: MAX_DATAGRAM_BYTES,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
@@ -246,11 +235,6 @@ impl NodeConfig {
             && self.performance.udp_pace_mbps.is_some()
         {
             return Err("performance.udp_pace_mbps is only valid for UDP".into());
-        }
-        if self.multicast_repair() != MulticastRepair::Periodic {
-            let Transport::UdpMulticast { .. } = self.transport else {
-                return Err("selective performance.multicast_repair requires UDP multicast".into());
-            };
         }
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
@@ -420,15 +404,6 @@ impl NodeConfig {
     pub(crate) fn run_duration(&self) -> Option<Duration> {
         self.run_duration_ms.map(Duration::from_millis)
     }
-
-    pub(crate) fn multicast_repair(&self) -> MulticastRepair {
-        self.performance
-            .multicast_repair
-            .unwrap_or(match self.transport {
-                Transport::UdpMulticast { repair: None, .. } => MulticastRepair::SelectiveRecovery,
-                _ => MulticastRepair::Periodic,
-            })
-    }
 }
 
 fn is_unicast(ip: IpAddr) -> bool {
@@ -437,7 +412,7 @@ fn is_unicast(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MulticastRepair, NodeConfig, StorageMode, Transport};
+    use super::{NodeConfig, StorageMode, Transport};
     use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
     const UNICAST: &str = r#"
@@ -525,10 +500,6 @@ mod tests {
     fn loads_multicast_and_partial_timing() {
         let config: NodeConfig = toml::from_str(MULTICAST).unwrap();
         config.validate().unwrap();
-        assert_eq!(
-            config.multicast_repair(),
-            MulticastRepair::SelectiveRecovery
-        );
         let Transport::UdpMulticast {
             group, interface, ..
         } = config.transport

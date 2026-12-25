@@ -421,15 +421,17 @@ measure client socket-to-durable-ACK latency or a physical link ceiling.
 
 ## Selective repair in Skiff
 
-The UDP multicast transport can A/B receiver-driven recovery with
-the existing heartbeat-driven replay policy:
+These comparisons used the repair-policy switch available at `b9deb94`.
+Current builds use receiver-driven recovery for plain multicast and
+periodic replay for a dedicated repair group. Remove `multicast_repair`
+from current configs. The historical switch was:
 
 ```toml
 [performance]
 multicast_repair = "selective-directed"
 ```
 
-`periodic` is the default. `selective` keeps both live data and
+In these comparisons, `periodic` was the baseline. `selective` kept both live data and
 repair on multicast. `selective-directed` multicasts live traffic
 and the overlapping parts of repair requests, and sends a single
 receiver's ranges over UDP unicast on the primary socket. Set the

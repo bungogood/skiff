@@ -21,9 +21,7 @@ use crate::{
 };
 use election::PendingHardState;
 use log::LogState;
-use replication::{
-    FollowerProgress, LiveStream, MulticastRepairPolicy, PeerProgress, PendingReplacement,
-};
+use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
 
 pub use recovery::RecoveryError;
 
@@ -95,36 +93,20 @@ impl Node {
         self
     }
 
-    /// Enables receiver-driven repair for multicast replication.
-    #[must_use]
-    pub fn with_multicast_selective_repair(mut self, directed: bool) -> Self {
-        let live = self.multicast.get_or_insert_with(LiveStream::default);
-        live.repair = if directed {
-            MulticastRepairPolicy::Directed
-        } else {
-            MulticastRepairPolicy::Selective
-        };
-        self
-    }
-
-    /// Lets a progressing receiver briefly catch up before extending live multicast.
+    /// Enables receiver-driven repair and briefly holds live sends for a
+    /// progressing lagging receiver.
     #[must_use]
     pub fn with_multicast_recovery_hold(mut self) -> Self {
         let live = self.multicast.get_or_insert_with(LiveStream::default);
-        live.repair = MulticastRepairPolicy::RecoveryHold;
+        live.receiver_driven = true;
         self
     }
 
     #[must_use]
     pub fn multicast_selective_repair(&self) -> bool {
-        self.multicast.as_ref().is_some_and(LiveStream::selective)
-    }
-
-    #[must_use]
-    pub fn multicast_recovery_hold(&self) -> bool {
         self.multicast
             .as_ref()
-            .is_some_and(LiveStream::hold_for_recovery)
+            .is_some_and(|live| live.receiver_driven)
     }
 
     #[must_use]

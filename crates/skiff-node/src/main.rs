@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{CommandFactory, Parser, error::ErrorKind};
-use config::{MulticastRepair, NodeConfig, StorageMode, Transport, UdpPaceSchedule};
+use config::{NodeConfig, StorageMode, Transport, UdpPaceSchedule};
 use payload::BlockApplication;
 use runtime::{
     LabPersistence, Persistence, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer,
@@ -79,12 +79,9 @@ fn run_node(
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    node = match config.multicast_repair() {
-        MulticastRepair::Periodic => node,
-        MulticastRepair::Selective => node.with_multicast_selective_repair(false),
-        MulticastRepair::SelectiveDirected => node.with_multicast_selective_repair(true),
-        MulticastRepair::SelectiveRecovery => node.with_multicast_recovery_hold(),
-    };
+    if let Transport::UdpMulticast { repair: None, .. } = config.transport {
+        node = node.with_multicast_recovery_hold();
+    }
     let storage_mode = config.storage.as_str();
     let telemetry = Telemetry::from_env(config.node_id, profile.as_str(), storage_mode)?;
     let (election_min, election_max) = config.election_timeout_range();
