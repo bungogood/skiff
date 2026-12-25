@@ -463,38 +463,48 @@ fn predecessor_mismatch_supplies_a_backward_retry_index() {
 
 #[test]
 fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
-    for invalid_term in [0, 2] {
+    let previous = Entry {
+        term: 2,
+        ..entry(1)
+    };
+    for invalid_term in [0, 1, 3] {
         let mut node = Node::recover(
             2,
             [1, 3],
             RecoveredState {
                 hard_state: HardState {
-                    current_term: 1,
+                    current_term: 2,
                     voted_for: None,
                 },
-                log: Vec::new(),
+                log: vec![previous.clone()],
             },
         )
         .unwrap();
-        let mut invalid = entry(1);
-        invalid.term = invalid_term;
-
         let effects = node.step(Event::Received {
             from: 1,
-            message: append(Some(invalid), 0),
+            message: Message::AppendEntries {
+                term: 2,
+                prev_log_index: 1,
+                prev_log_term: 2,
+                leader_commit: 0,
+                entry: Some(Entry {
+                    term: invalid_term,
+                    ..entry(2)
+                }),
+            },
         });
 
-        assert_eq!(node.log(), []);
-        assert_eq!(node.durable_index(), 0);
+        assert_eq!(node.log(), std::slice::from_ref(&previous));
+        assert_eq!(node.durable_index(), 1);
         assert_eq!(
             effects,
             [Effect::Send {
                 recipient: 1,
                 message: Message::AppendResponse {
-                    term: 1,
+                    term: 2,
                     accepted: false,
                     match_index: 0,
-                    retry_index: 1
+                    retry_index: 2
                 },
             }]
         );

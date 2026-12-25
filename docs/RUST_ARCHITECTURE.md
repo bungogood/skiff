@@ -54,8 +54,9 @@ emits individual appends; the runtime can pack them together for transmission.
 
 Within `node`, `log.rs` handles the hot tail and durable history; `commit.rs`
 contains the pure commit rules; `progress.rs` feeds those rules with local and
-peer progress and requests application. Transport and storage stay outside
-`Node::step`.
+peer progress and requests application. Transport and storage writes run
+outside `Node::step`. A cold log read inside a transition calls the
+`LogHistory` adapter synchronously and can wait for disk or the WAL index lock.
 
 ### Release baseline
 
@@ -1587,7 +1588,7 @@ losses than there are certified copies. This is a statement about the
 evidence at publication, not a proof that a reachable Rust leader constructs
 such a certificate or that a later leader preserves it.
 The extracted recovery proof checks that every accepted scan step advances
-one index, has a valid term, and agrees with the sparse index byte position
+one index, has a valid nondecreasing term, and agrees with the sparse index byte position
 without wrapping. The prefix theorem composes those steps for the selected
 records. File-storage tests exercise how the Rust scanner selects a
 checkpoint and discards the cursor from a torn candidate.

@@ -26,6 +26,11 @@ pub enum RecoveryError {
         entry_term: Term,
         current_term: Term,
     },
+    EntryTermRegressed {
+        index: LogIndex,
+        entry_term: Term,
+        previous_term: Term,
+    },
     InvalidHistoryPosition(LogIndex),
 }
 
@@ -74,7 +79,7 @@ impl RecoveryScan {
             return;
         }
         match advance_recovered_prefix(
-            self.through,
+            (self.through, self.tail_term),
             self.byte_end,
             index,
             term,
@@ -207,7 +212,7 @@ impl Node {
 }
 
 fn advance_recovered_prefix(
-    previous: LogIndex,
+    previous: (LogIndex, Term),
     byte_end: u64,
     index: LogIndex,
     entry_term: Term,
@@ -215,10 +220,11 @@ fn advance_recovered_prefix(
     entry_bytes: u64,
     indexed_end: u64,
 ) -> Result<u64, RecoveryError> {
+    let (previous, previous_term) = previous;
     let Some(expected) = previous.checked_add(1) else {
         return Err(RecoveryError::InvalidHistoryPosition(index));
     };
-    validate_recovered_entry(expected, index, entry_term, current_term)?;
+    validate_recovered_entry(expected, index, previous_term, entry_term, current_term)?;
     let Some(end) = byte_end.checked_add(entry_bytes) else {
         return Err(RecoveryError::InvalidHistoryPosition(index));
     };
@@ -259,14 +265,17 @@ fn validate_recovered_state(
         .voted_for
         .is_none_or(|voter| voters.contains(&voter));
     validate_recovered_vote(recovered.hard_state, vote_is_member)?;
+    let mut previous_term = 0;
     for (offset, entry) in recovered.log.iter().enumerate() {
         let expected = offset as LogIndex + 1;
         validate_recovered_entry(
             expected,
             entry.index,
+            previous_term,
             entry.term,
             recovered.hard_state.current_term,
         )?;
+        previous_term = entry.term;
     }
     Ok(())
 }
@@ -287,6 +296,7 @@ fn validate_recovered_vote(state: HardState, vote_is_member: bool) -> Result<(),
 fn validate_recovered_entry(
     expected: LogIndex,
     actual: LogIndex,
+    previous_term: Term,
     entry_term: Term,
     current_term: Term,
 ) -> Result<(), RecoveryError> {
@@ -301,6 +311,13 @@ fn validate_recovered_entry(
             index: actual,
             entry_term,
             current_term,
+        });
+    }
+    if entry_term < previous_term {
+        return Err(RecoveryError::EntryTermRegressed {
+            index: actual,
+            entry_term,
+            previous_term,
         });
     }
     Ok(())

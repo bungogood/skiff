@@ -1,7 +1,9 @@
 use std::fs;
 use std::os::unix::fs::FileExt;
 
-use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState, RecoveryError, Write};
+use skiff_core::{
+    Effect, Entry, Event, HardState, Message, Node, RecoveredState, RecoveryError, Write,
+};
 use skiff_storage::{Config, Error, FileStorage, Storage, wal_record_bytes};
 use tempfile::TempDir;
 
@@ -176,6 +178,48 @@ fn raft_validation_uses_only_the_physically_selected_checkpoint() {
             assert_eq!(fs::read(segment).unwrap(), before);
         }
     }
+}
+
+#[test]
+fn recovery_rejects_decreasing_terms_across_segments() {
+    let directory = TempDir::new().unwrap();
+    let hard_state = HardState {
+        current_term: 2,
+        voted_for: None,
+    };
+    let log = vec![
+        Entry {
+            index: 1,
+            term: 2,
+            command: vec![0; 8192].into(),
+        },
+        Entry {
+            index: 2,
+            term: 1,
+            command: vec![0; 8192].into(),
+        },
+    ];
+    let expected = RecoveryError::EntryTermRegressed {
+        index: 2,
+        entry_term: 1,
+        previous_term: 2,
+    };
+    let mut storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
+    storage.persist_hard_state(hard_state).unwrap();
+    storage.append_log(&log).unwrap();
+    storage.sync_log().unwrap();
+    drop(storage);
+
+    assert_eq!(
+        Node::recover(1, [2, 3], RecoveredState { hard_state, log }).unwrap_err(),
+        expected,
+    );
+    let Err(Error::Recovery(actual)) =
+        FileStorage::open_node(directory.path(), SMALL_WAL, 1, [2, 3])
+    else {
+        panic!("recovery accepted a decreasing entry term");
+    };
+    assert_eq!(actual, expected);
 }
 
 #[test]

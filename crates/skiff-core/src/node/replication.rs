@@ -21,8 +21,8 @@ const MAX_SELECTIVE_REPAIR_BYTES: u64 = 192 * 1024;
 const RECOVERY_LEASE_TICKS: u8 = 4;
 const MAX_UNCOMMITTED_ENTRIES: LogIndex = 1_048_576;
 
-fn valid_entry_term(entry: &Entry, leader_term: Term) -> bool {
-    entry.term != 0 && entry.term <= leader_term
+fn valid_entry_term(entry: &Entry, previous_term: Term, leader_term: Term) -> bool {
+    entry.term != 0 && previous_term <= entry.term && entry.term <= leader_term
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -270,7 +270,7 @@ impl Node {
             || *prev_log_index != self.last_log_index()
             || self.log.term_at(*prev_log_index) != Some(*prev_log_term)
             || prev_log_index.checked_add(1) != Some(entry.index)
-            || !valid_entry_term(entry, *term)
+            || !valid_entry_term(entry, *prev_log_term, *term)
         {
             return Err(message);
         }
@@ -357,7 +357,7 @@ impl Node {
         debug_assert_eq!(term, self.hard_state.current_term);
         if entry
             .as_ref()
-            .is_some_and(|entry| !valid_entry_term(entry, term))
+            .is_some_and(|entry| !valid_entry_term(entry, prev_log_term, term))
         {
             return vec![self.append_rejection(leader, self.last_log_index() + 1)];
         }

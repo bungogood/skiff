@@ -8,7 +8,7 @@ under the same quorum and durability rules.
 
 - [x] Validate the selected WAL checkpoint before stabilizing it. Rejected
   Raft recovery must leave the checkpoint bytes unchanged.
-- [ ] Reject decreasing entry terms in both recovery paths. Check the
+- [x] Reject decreasing entry terms in both recovery paths. Check the
   invariant in the extracted scan proof and in public recovery tests.
 - [ ] Make Lean results importable from a separate module. Distinguish
   extracted Rust contracts, abstract models, and proofs connecting them.
@@ -66,9 +66,8 @@ under the same quorum and durability rules.
   backpressure. Bound work per turn, reserve control capacity, and make a
   full outbound queue nonfatal. Make deferred replication retryable and
   retire stale queued sends after a term change.
-- [ ] Add an entry-count limit for admitted-but-uncommitted work alongside
-  the existing byte limit. Report admitted, committed, and applied work at
-  timed shutdown.
+- [x] Bound admitted-but-uncommitted work by entries and bytes.
+- [ ] Report admitted, committed, and applied work at timed shutdown.
 - [ ] Add a current-term no-op on leadership acquisition so an idle cluster can
   relearn commit progress after restart. Test idle restart and writer ordering
   across leader changes and suffix replacement.
