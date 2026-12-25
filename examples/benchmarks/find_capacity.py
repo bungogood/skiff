@@ -72,10 +72,13 @@ def main():
     parser.add_argument("--max", type=int, required=True, dest="maximum")
     parser.add_argument("--step", type=int, default=25_000, help="search resolution in commands/s")
     parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--confirm-seconds", type=int,
+                        help="duration of a repeat at the best passing rate (defaults to --seconds)")
     parser.add_argument("--trials", type=int, default=9, help="maximum trials, including confirmation")
     parser.add_argument("runner", nargs=argparse.REMAINDER,
                         help="command after --; include {label}, {rate}, and {seconds} placeholders")
     args = parser.parse_args()
+    confirm_seconds = args.seconds if args.confirm_seconds is None else args.confirm_seconds
     runner = args.runner[1:] if args.runner[:1] == ["--"] else args.runner
     if not all(any(marker in arg for arg in runner) for marker in ("{label}", "{rate}", "{seconds}")):
         parser.error("runner must include {label}, {rate}, and {seconds}")
@@ -84,6 +87,8 @@ def main():
             or any(rate % args.step for rate in (args.minimum, args.start, args.maximum))
             or args.seconds < 15 or args.trials < 2):
         parser.error("use positive step-aligned bounds, at least 15 seconds, and at least two trials")
+    if confirm_seconds < args.seconds:
+        parser.error("--confirm-seconds must be at least --seconds")
 
     tag = f"capacity-{time.time_ns()}"
     archive = args.artifacts / f"{tag}.jsonl"
@@ -91,24 +96,31 @@ def main():
     healthy = None
     overloaded = None
     confirmed = None
+    confirmed_goodput = None
     rate = args.start
     observations = {}
     for trial in range(args.trials):
+        confirming = rate == healthy
+        seconds = confirm_seconds if confirming else args.seconds
         label = f"{tag}-{trial + 1}"
         command = [arg.replace("{label}", label).replace("{rate}", str(rate))
-                   .replace("{seconds}", str(args.seconds)) for arg in runner]
+                   .replace("{seconds}", str(seconds)) for arg in runner]
         result = subprocess.run(command, check=False)
         directories = list(args.artifacts.glob(f"*-{label}-{rate}ps-*-drain"))
         if len(directories) != 1:
             raise SystemExit(f"expected one artifact directory for {label}, found {len(directories)}")
         directory = directories[0]
-        sample = measure(directory, rate, args.seconds)
+        sample = measure(directory, rate, seconds)
         finish = sample["finish_s"]
-        complete = result.returncode == 0 and finish is not None
+        complete = result.returncode == 0 and finish is not None and finish > 0
         keeps_up = (complete
                     and sample["applied_fraction"] >= 0.98
                     and sample["tail_apply_fraction"] >= 0.98
-                    and finish <= args.seconds + 2)
+                    and finish <= seconds + 2)
+        sample["phase"] = "confirmation" if confirming else "probe"
+        sample["offer_seconds"] = seconds
+        sample["verified_commands_per_s"] = rate * seconds / finish if complete else None
+        sample["tail_applied_commands_per_s"] = rate * sample["tail_apply_fraction"]
         sample["complete"] = complete
         sample["keeps_up"] = keeps_up
         print(json.dumps(sample), flush=True)
@@ -120,8 +132,9 @@ def main():
         observations.setdefault(rate, []).append(keeps_up)
         healthy = max((r for r, results in observations.items() if all(results)), default=None)
         overloaded = min((r for r, results in observations.items() if not all(results)), default=None)
-        if rate == healthy and len(observations[rate]) > 1:
+        if confirming and keeps_up:
             confirmed = rate
+            confirmed_goodput = sample["verified_commands_per_s"]
             break
 
         if healthy is not None and (
@@ -141,6 +154,7 @@ def main():
 
     print(json.dumps({
         "confirmed_commands_per_s": confirmed,
+        "confirmed_applied_commands_per_s": confirmed_goodput,
         "highest_clean_commands_per_s": healthy,
         "lowest_overloaded_commands_per_s": overloaded,
         "mixed_rates_commands_per_s": [r for r, results in observations.items() if any(results) and not all(results)],

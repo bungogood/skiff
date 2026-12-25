@@ -30,6 +30,7 @@ trial:
 ```sh
 python3 examples/benchmarks/find_capacity.py \
     --artifacts /path/to/runs --min 400000 --start 600000 --max 900000 \
+    --seconds 60 --confirm-seconds 180 \
     -- python3 /path/to/runner.py /path/to/skiff-node '{label}' \
     --rate '{rate}' --seconds '{seconds}' --voters 3 --command-bytes 256
 ```
@@ -39,9 +40,14 @@ the window, applies at least 98% of the final third's offer during that
 third, and fully drains within two seconds. A watchdog or missing voter
 ends the search as incomplete. The JSONL records preserve individual
 results and identify conflicting results rather than assuming the
-machine has a fixed threshold. For durable claims, use real voters and
-real storage; the controller cannot infer durability from a runner's
-binary.
+machine has a fixed threshold. Use `--confirm-seconds` to reserve a
+longer window for confirming the best candidate. If it fails, the
+search treats that offer as overloaded and can try lower rates within
+the remaining trial budget. The output distinguishes the confirmed
+offer from commands applied per second including drain, and records
+the final-third apply rate for each trial. For durable claims, use real
+voters and real storage; the controller cannot infer durability from
+a runner's binary.
 
 ## Component controls
 

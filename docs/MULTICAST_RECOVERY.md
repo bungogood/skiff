@@ -2551,6 +2551,20 @@ attributed by this comparison: fixed-size appends do
 not reproduce the WAL's batching, checkpoints, or
 coordination with durable Raft progress.
 
+In the overloaded 128-byte run at 6.4M commands/s,
+the leader completed about 349 WAL groups/s. In the
+sampled window, each group spent 1.04 ms in collection
+and 1.83 ms in persistence, of which 1.45 ms was
+sync. The serial collector could not start collecting
+the next group during persistence. The observed
+2.87 ms combined cycle matches the measured group
+rate. Completion pickup averaged another 56 µs.
+The median outbound queue was empty, and the leader
+recorded about 130 Raft admission retries in 37 s.
+That points to the WAL cycle before durable quorum,
+with little evidence of admission retries or sender
+backlog as the primary limit in this run.
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
