@@ -34,6 +34,9 @@ struct Cli {
     /// Pace the benchmark at this many raw user bytes per second instead of saturating.
     #[arg(long, requires = "saturate_seconds")]
     offer_bytes_per_second: Option<std::num::NonZeroU64>,
+    /// Select the synthetic payload shape (default: pseudorandom).
+    #[arg(long, requires = "saturate_seconds")]
+    benchmark_corpus: Option<saturation::BenchmarkCorpus>,
     /// Report local applied bytes periodically, without requiring an OTLP collector.
     #[arg(long)]
     benchmark_progress: bool,
@@ -114,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             cli.command_bytes.expect("required with saturation").get(),
             max_payload,
             cli.offer_bytes_per_second,
+            cli.benchmark_corpus.unwrap_or_default(),
         )?;
         runtime.run_benchmark(duration, Some(input))
     } else if cli.benchmark_progress {

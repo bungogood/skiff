@@ -68,7 +68,8 @@ def summarize(directory, command_bytes):
     }
 
 
-def run(binary, directory, seconds, command_bytes, base_port, performance, offer_bytes_per_second=None):
+def run(binary, directory, seconds, command_bytes, base_port, performance, offer_bytes_per_second=None,
+        benchmark_corpus=None):
     duration_ms = (seconds + 8) * 1000
     with ExitStack() as files:
         processes = []
@@ -95,6 +96,8 @@ def run(binary, directory, seconds, command_bytes, base_port, performance, offer
                     args += ["--saturate-seconds", str(seconds), "--command-bytes", str(command_bytes)]
                     if offer_bytes_per_second is not None:
                         args += ["--offer-bytes-per-second", str(offer_bytes_per_second)]
+                    if benchmark_corpus is not None:
+                        args += ["--benchmark-corpus", benchmark_corpus]
                 processes.append((voter, subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)))
             deadline = time.monotonic() + duration_ms / 1000 + 10
             for voter, process in processes:
@@ -114,6 +117,7 @@ def main():
     parser.add_argument("--command-bytes", type=int, required=True)
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--offer-bytes-per-second", type=int, help="fixed raw user-byte rate")
+    parser.add_argument("--benchmark-corpus", choices=("pseudorandom", "repeated-half"))
     parser.add_argument("--base-port", type=int, default=19400)
     parser.add_argument("--performance", type=Path, help="TOML fragment containing [performance]")
     args = parser.parse_args()
@@ -126,8 +130,10 @@ def main():
         performance = args.performance.read_text() if args.performance else ""
         args.output.mkdir()
         run(args.binary.resolve(strict=True), args.output, args.seconds, args.command_bytes,
-            args.base_port, performance, rate)
+            args.base_port, performance, rate, args.benchmark_corpus)
         result = summarize(args.output, args.command_bytes)
+        if args.benchmark_corpus is not None:
+            result["benchmark_corpus"] = args.benchmark_corpus
         if rate is not None:
             if result["target_user_bytes"] != rate * args.seconds:
                 raise ValueError("fixed offer did not supply the requested bytes")

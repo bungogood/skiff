@@ -24,6 +24,10 @@ Drain timings come from 250 ms progress samples. This is a prepacked
 opaque payload, no-op application control; command generation,
 compression and application handlers are outside the timed path.
 
+The default corpus is pseudorandom. Use `--benchmark-corpus repeated-half`
+to measure compressible commands separately: each command repeats its first
+half, but its full width still counts toward the raw user-byte offer.
+
 For a private multicast deployment, set `run_duration_ms` on all three
 fresh disk configs to leave room for election and drain. Start followers
 with `--benchmark-progress`; give the intended leader

@@ -8,6 +8,13 @@ use crate::payload::{block_user_bytes, max_command_bytes, pack};
 
 const CORPUS_BYTES: usize = 256 * 1024;
 
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub(crate) enum BenchmarkCorpus {
+    #[default]
+    Pseudorandom,
+    RepeatedHalf,
+}
+
 /// Repeats a bounded, deterministic corpus of opaque SP1 blocks. No command
 /// generation or compression is required inside the measured interval.
 pub(crate) struct Backlog {
@@ -28,6 +35,7 @@ impl Backlog {
         command_bytes: usize,
         max_payload: usize,
         rate: Option<NonZeroU64>,
+        corpus: BenchmarkCorpus,
     ) -> io::Result<Self> {
         if command_bytes == 0 || command_bytes > max_command_bytes(max_payload) {
             return Err(io::Error::new(
@@ -35,16 +43,21 @@ impl Backlog {
                 "synthetic command exceeds payload limit",
             ));
         }
+        let unique_bytes = match corpus {
+            BenchmarkCorpus::Pseudorandom => command_bytes,
+            BenchmarkCorpus::RepeatedHalf => command_bytes.div_ceil(2),
+        };
         let mut word = 1u64;
         let commands: Vec<_> = (0..CORPUS_BYTES.div_ceil(command_bytes))
             .map(|_| {
                 let mut command = vec![0; command_bytes];
-                for chunk in command.chunks_mut(8) {
+                for chunk in command[..unique_bytes].chunks_mut(8) {
                     word ^= word << 13;
                     word ^= word >> 7;
                     word ^= word << 17;
                     chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
                 }
+                command.copy_within(..command_bytes - unique_bytes, unique_bytes);
                 Bytes::from(command)
             })
             .collect();
@@ -153,7 +166,14 @@ mod tests {
     fn a_fixed_offer_starts_empty_and_finishes_with_exact_user_bytes() {
         let rate = NonZeroU64::new(1_235 * 256).unwrap();
         let second = Duration::from_secs(1);
-        let mut backlog = Backlog::new(second, 256, 1_340, Some(rate)).unwrap();
+        let mut backlog = Backlog::new(
+            second,
+            256,
+            1_340,
+            Some(rate),
+            BenchmarkCorpus::Pseudorandom,
+        )
+        .unwrap();
         let start = Instant::now();
         assert_eq!(backlog.next_ready(start), None);
         let mut supplied = 0;
@@ -167,5 +187,22 @@ mod tests {
         }
         assert!(backlog.finished());
         assert_eq!(supplied, rate.get());
+    }
+
+    #[test]
+    fn repeated_half_changes_encoding_size_without_changing_user_bytes() {
+        let make = |corpus| Backlog::new(Duration::from_secs(1), 256, 1_340, None, corpus).unwrap();
+        let totals = |backlog: Backlog| {
+            backlog
+                .blocks
+                .iter()
+                .fold((0, 0), |(encoded, raw), (block, bytes)| {
+                    (encoded + block.len(), raw + bytes)
+                })
+        };
+        let (random, random_raw) = totals(make(BenchmarkCorpus::Pseudorandom));
+        let (repeated, repeated_raw) = totals(make(BenchmarkCorpus::RepeatedHalf));
+        assert_eq!(random_raw, repeated_raw);
+        assert!(repeated * 3 < random * 2);
     }
 }
