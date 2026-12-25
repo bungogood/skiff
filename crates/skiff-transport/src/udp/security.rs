@@ -5,7 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::AeadInPlace};
+use chacha20::{cipher::consts::U10, hchacha};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey};
 use zeroize::Zeroizing;
 
 use super::{SOCKET_BATCH, UdpTransport};
@@ -28,14 +29,10 @@ pub const UDP_ENCRYPTION_OVERHEAD: usize = HEADER + TAG;
 /// The configured members share this key and must trust each other.
 pub struct EncryptedUdp {
     udp: UdpTransport,
-    cipher: XChaCha20Poly1305,
-    local: SocketAddr,
-    group: Option<SocketAddr>,
-    peers: BTreeMap<SocketAddr, Vec<ReplayWindow>>,
+    inbound: Receiver,
+    send_key: LessSafeKey,
     session: [u8; 16],
     sequence: u64,
-    receive_after: u64,
-    receive_clock: u64,
 }
 
 impl EncryptedUdp {
@@ -74,22 +71,26 @@ impl EncryptedUdp {
         let mut session = [0; 16];
         getrandom::fill(&mut session).map_err(|error| io::Error::other(error.to_string()))?;
         let receive_clock = clock()?;
+        let send_key = session_key(&key, &session);
         Ok(Self {
             udp,
-            cipher: XChaCha20Poly1305::new((&*key).into()),
-            local,
-            group,
-            peers: peers.into_iter().map(|peer| (peer, Vec::new())).collect(),
+            inbound: Receiver {
+                cluster_key: key,
+                local,
+                group,
+                peers: peers.into_iter().map(|peer| (peer, Vec::new())).collect(),
+                receive_after: receive_clock + CLOCK_SKEW + 1,
+                receive_clock,
+            },
+            send_key,
             session,
             sequence: 0,
-            receive_after: receive_clock + CLOCK_SKEW + 1,
-            receive_clock,
         })
     }
 
     fn seal(&mut self, datagram: &Datagram<'_>, second: u64) -> Result<Frame, Error> {
-        let multicast = self.group == Some(datagram.destination);
-        if !multicast && !self.peers.contains_key(&datagram.destination) {
+        let multicast = self.inbound.group == Some(datagram.destination);
+        if !multicast && !self.inbound.peers.contains_key(&datagram.destination) {
             return Err(Error::InvalidInput("unknown encrypted UDP destination"));
         }
         if datagram.bytes.is_empty()
@@ -111,23 +112,36 @@ impl EncryptedUdp {
         bytes.extend_from_slice(&header);
         bytes.extend_from_slice(datagram.bytes);
         let tag = self
-            .cipher
-            .encrypt_in_place_detached(
-                header[13..].into(),
-                &aad(&header, self.local, datagram.destination),
+            .send_key
+            .seal_in_place_separate_tag(
+                packet_nonce(self.sequence),
+                Aad::from(aad(&header, self.inbound.local, datagram.destination)),
                 &mut bytes[HEADER..],
             )
             .map_err(|_| io::Error::other("cannot encrypt UDP frame"))?;
-        bytes.extend_from_slice(&tag);
+        bytes.extend_from_slice(tag.as_ref());
         Ok(bytes.into())
     }
+}
 
-    fn open(&mut self, packet: &mut ReceivedDatagram) -> Option<()> {
-        if packet.truncated || packet.bytes.len() <= UDP_ENCRYPTION_OVERHEAD {
+struct Receiver {
+    cluster_key: Zeroizing<[u8; 32]>,
+    local: SocketAddr,
+    group: Option<SocketAddr>,
+    peers: BTreeMap<SocketAddr, Vec<ReplayWindow>>,
+    receive_after: u64,
+    receive_clock: u64,
+}
+
+impl Receiver {
+    fn open(&mut self, source: SocketAddr, bytes: &[u8], truncated: bool) -> Option<Frame> {
+        if truncated || bytes.len() <= UDP_ENCRYPTION_OVERHEAD {
             return None;
         }
-        let windows = self.peers.get_mut(&packet.source)?;
-        let header: &[u8; HEADER] = packet.bytes[..HEADER].try_into().ok()?;
+        let windows = self.peers.get_mut(&source)?;
+        let payload_len = bytes.len() - UDP_ENCRYPTION_OVERHEAD;
+        let (header, payload) = bytes.split_at(HEADER);
+        let header: &[u8; HEADER] = header.try_into().ok()?;
         if header[..4] != MAGIC {
             return None;
         }
@@ -145,24 +159,11 @@ impl EncryptedUdp {
         }
         let session = header[13..29].try_into().ok()?;
         let sequence = u64::from_be_bytes(header[29..].try_into().ok()?);
-        let (body, tag) =
-            packet.bytes[HEADER..].split_at(packet.bytes.len() - UDP_ENCRYPTION_OVERHEAD);
-        let mut plaintext = body.to_vec();
-        self.cipher
-            .decrypt_in_place_detached(
-                header[13..].into(),
-                &aad(header, packet.source, destination),
-                &mut plaintext,
-                tag.into(),
-            )
-            .ok()?;
         windows.retain(|window| window.second >= earliest);
-        let position = if let Some(position) = windows
+        let position = windows
             .iter()
-            .position(|window| window.second == second && window.session == session)
-        {
-            position
-        } else {
+            .position(|window| window.second == second && window.session == session);
+        let new_key = if position.is_none() {
             // Allow one sender restart in the same second. Expired windows
             // cannot be reinstalled and authenticated state is bounded.
             if windows
@@ -173,15 +174,38 @@ impl EncryptedUdp {
             {
                 return None;
             }
-            let position = windows.len();
-            windows.push(ReplayWindow::new(second, session));
-            position
+            Some(session_key(&self.cluster_key, &session))
+        } else {
+            None
         };
-        if !windows[position].accept(sequence) {
+        let key = position.map_or_else(
+            || new_key.as_ref().expect("derived session key"),
+            |index| &windows[index].key,
+        );
+        let (body, tag) = payload.split_at(payload_len);
+        let mut plaintext = body.to_vec();
+        key.open_in_place_separate_tag(
+            packet_nonce(sequence),
+            Aad::from(aad(header, source, destination)),
+            Tag::try_from(tag).ok()?,
+            &mut plaintext,
+            0..,
+        )
+        .ok()?;
+        let window = if let Some(index) = position {
+            &mut windows[index]
+        } else {
+            windows.push(ReplayWindow::new(
+                second,
+                session,
+                new_key.expect("derived session key"),
+            ));
+            windows.last_mut().expect("inserted replay window")
+        };
+        if !window.accept(sequence) {
             return None;
         }
-        packet.bytes = plaintext.into();
-        Some(())
+        Some(plaintext.into())
     }
 }
 
@@ -228,11 +252,19 @@ impl DatagramTransport for EncryptedUdp {
     ) -> Result<(), Error> {
         received.clear();
         validate_receive_limits(max_datagrams, max_datagram_bytes)?;
-        self.receive_clock = self.receive_clock.max(clock()?);
+        let inbound = &mut self.inbound;
+        inbound.receive_clock = inbound.receive_clock.max(clock()?);
         let limit = max_datagram_bytes.min(MAX_DATAGRAM_BYTES - UDP_ENCRYPTION_OVERHEAD);
         self.udp
             .try_receive_into(max_datagrams, limit + UDP_ENCRYPTION_OVERHEAD, received)?;
-        received.retain_mut(|packet| self.open(packet).is_some());
+        received.retain_mut(|packet| {
+            let Some(plaintext) = inbound.open(packet.source, &packet.bytes, packet.truncated)
+            else {
+                return false;
+            };
+            packet.bytes = plaintext;
+            true
+        });
         if received.is_empty() {
             Err(Error::WouldBlock)
         } else {
@@ -246,15 +278,17 @@ struct ReplayWindow {
     session: [u8; 16],
     highest: u64,
     seen: Box<[u64]>,
+    key: LessSafeKey,
 }
 
 impl ReplayWindow {
-    fn new(second: u64, session: [u8; 16]) -> Self {
+    fn new(second: u64, session: [u8; 16], key: LessSafeKey) -> Self {
         Self {
             second,
             session,
             highest: 0,
             seen: vec![0; WINDOW].into_boxed_slice(),
+            key,
         }
     }
 
@@ -272,6 +306,22 @@ impl ReplayWindow {
         self.highest = self.highest.max(sequence);
         true
     }
+}
+
+// XChaCha derives a subkey from the first 16 nonce bytes via HChaCha20.
+// The packet counter fills the remaining eight bytes of its padded IETF nonce.
+fn session_key(cluster_key: &[u8; 32], session: &[u8; 16]) -> LessSafeKey {
+    let subkey = Zeroizing::new(<[u8; 32]>::from(hchacha::<U10>(
+        cluster_key.into(),
+        session.into(),
+    )));
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, subkey.as_ref()).expect("32-byte key"))
+}
+
+fn packet_nonce(sequence: u64) -> Nonce {
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(&sequence.to_be_bytes());
+    Nonce::assume_unique_for_key(nonce)
 }
 
 fn clock() -> io::Result<u64> {
@@ -302,6 +352,8 @@ fn encode_endpoint(endpoint: SocketAddr, out: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    use chacha20poly1305::{KeyInit, XChaCha20Poly1305, aead::AeadInPlace};
+
     use super::*;
 
     fn transport(key_file: &Path, group: Option<SocketAddr>, peers: &[SocketAddr]) -> EncryptedUdp {
@@ -318,50 +370,52 @@ mod tests {
         std::fs::write(&key, [3; 32]).unwrap();
         std::fs::write(&wrong_key, [7; 32]).unwrap();
         let mut receiver = transport(&key, None, &[]);
-        let mut sender = transport(&key, None, &[receiver.local]);
-        receiver.peers.insert(sender.local, Vec::new());
+        let destination = receiver.inbound.local;
+        let mut sender = transport(&key, None, &[destination]);
+        let source = sender.inbound.local;
+        receiver.inbound.peers.insert(source, Vec::new());
         let plaintext = Frame::from(vec![0x12; MAX_DATAGRAM_BYTES - UDP_ENCRYPTION_OVERHEAD]);
         let datagram = Datagram {
-            destination: receiver.local,
+            destination,
             bytes: &plaintext,
         };
         let second = clock().unwrap();
         let wire = sender.seal(&datagram, second).unwrap();
         assert_eq!(wire.len(), MAX_DATAGRAM_BYTES);
         assert_ne!(&wire[HEADER..wire.len() - TAG], plaintext.as_ref());
+        let header: &[u8; HEADER] = wire[..HEADER].try_into().unwrap();
+        let mut reference = plaintext.to_vec();
+        let tag = XChaCha20Poly1305::new((&[3; 32]).into())
+            .encrypt_in_place_detached(
+                header[13..].into(),
+                &aad(header, source, destination),
+                &mut reference,
+            )
+            .unwrap();
+        reference.extend_from_slice(&tag);
+        assert_eq!(&wire[HEADER..], reference);
 
-        let destination = receiver.local;
         let send_raw = |bytes: &[u8]| {
             sender.udp.socket().send_to(bytes, destination).unwrap();
         };
         // A packet recorded before receiver restart is too old at the new listener.
-        receiver.receive_after = second + 1;
-        send_raw(&wire);
-        let Err(Error::WouldBlock) = receiver.try_receive(1, MAX_DATAGRAM_BYTES) else {
-            panic!("accepted pre-start packet");
-        };
-        receiver.receive_after = second; // Skip the real clock's startup grace period.
+        receiver.inbound.receive_after = second + 1;
+        assert_eq!(receiver.inbound.open(source, &wire, false), None);
+        receiver.inbound.receive_after = second; // Skip the real clock's startup grace period.
         let mut tampered = wire.to_vec();
         tampered[HEADER] ^= 1;
         for invalid in [&tampered[..], &wire[..wire.len() - 1], plaintext.as_ref()] {
-            send_raw(invalid);
-            let Err(Error::WouldBlock) = receiver.try_receive(1, MAX_DATAGRAM_BYTES) else {
-                panic!("accepted invalid UDP packet");
-            };
+            assert_eq!(receiver.inbound.open(source, invalid, false), None);
         }
         send_raw(&wire);
         let batch = wait_receive(&mut receiver);
         assert_eq!(batch[0].bytes, plaintext);
-        send_raw(&wire);
-        let Err(Error::WouldBlock) = receiver.try_receive(1, MAX_DATAGRAM_BYTES) else {
-            panic!("accepted a replay");
-        };
-        let mut other = transport(&wrong_key, None, &[receiver.local]);
-        receiver.peers.insert(other.local, Vec::new());
-        assert_eq!(other.try_send(&[datagram]).unwrap(), 1);
-        let Err(Error::WouldBlock) = receiver.try_receive(1, MAX_DATAGRAM_BYTES) else {
-            panic!("accepted a packet from a different cluster key");
-        };
+        assert_eq!(receiver.inbound.open(source, &wire, false), None);
+        let mut other = transport(&wrong_key, None, &[destination]);
+        let other_source = other.inbound.local;
+        receiver.inbound.peers.insert(other_source, Vec::new());
+        let foreign = other.seal(&datagram, second).unwrap();
+        assert_eq!(receiver.inbound.open(other_source, &foreign, false), None);
         assert_eq!(sender.try_send(&[datagram]).unwrap(), 1);
         assert_eq!(wait_receive(&mut receiver)[0].bytes, plaintext);
     }
@@ -386,45 +440,42 @@ mod tests {
         std::fs::write(&key, [7; 32]).unwrap();
         let group = "239.192.0.1:9210".parse().unwrap();
         let mut sender = transport(&key, Some(group), &[]);
-        let mut first = transport(&key, Some(group), &[sender.local]);
-        let mut second = transport(&key, Some(group), &[sender.local]);
-        sender.peers.insert(first.local, Vec::new());
+        let source = sender.inbound.local;
+        let mut first = transport(&key, Some(group), &[source]);
+        let mut second = transport(&key, Some(group), &[source]);
+        sender.inbound.peers.insert(first.inbound.local, Vec::new());
         let now = clock().unwrap();
-        first.receive_after = now;
-        second.receive_after = now;
+        first.inbound.receive_after = now;
+        second.inbound.receive_after = now;
         let bytes = Frame::from_static(b"entry");
-        let mut packet = ReceivedDatagram {
-            source: sender.local,
-            bytes: sender
-                .seal(
-                    &Datagram {
-                        destination: group,
-                        bytes: &bytes,
-                    },
-                    now,
-                )
-                .unwrap(),
-            truncated: false,
-        };
-        let mut copy = packet.clone();
-        assert_eq!(first.open(&mut packet), Some(()));
-        assert_eq!(second.open(&mut copy), Some(()));
-        assert_eq!(packet.bytes, bytes);
-        assert_eq!(copy.bytes, bytes);
-
-        packet.bytes = sender
+        let multicast = sender
             .seal(
                 &Datagram {
-                    destination: first.local,
+                    destination: group,
                     bytes: &bytes,
                 },
                 now,
             )
             .unwrap();
-        assert_eq!(second.open(&mut packet), None);
-        assert_eq!(first.open(&mut packet), Some(()));
+        for receiver in [&mut first, &mut second] {
+            let opened = receiver.inbound.open(source, &multicast, false).unwrap();
+            assert_eq!(opened, bytes);
+        }
 
-        let mut replay = ReplayWindow::new(now, sender.session);
+        let directed = sender
+            .seal(
+                &Datagram {
+                    destination: first.inbound.local,
+                    bytes: &bytes,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(second.inbound.open(source, &directed, false), None);
+        assert_eq!(first.inbound.open(source, &directed, false), Some(bytes));
+
+        let mut replay =
+            ReplayWindow::new(now, sender.session, session_key(&[7; 32], &sender.session));
         assert!(replay.accept(4));
         assert!(replay.accept(2));
         assert!(!replay.accept(2));

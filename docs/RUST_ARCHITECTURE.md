@@ -1518,10 +1518,11 @@ Use the configured peer endpoints directly, without address translation.
 With a key configured, the single UDP socket encrypts **all** Raft traffic,
 including multicast replication and unicast control and repairs. There is
 no plaintext fallback. This uses XChaCha20-Poly1305 with a random per-process
-nonce prefix and a checked packet counter. Fresh repairs and retry attempts
-get new counters. The authenticated envelope adds 53 bytes and reduces the
-maximum inner frame from 1,452 to 1,399 bytes; pacing includes the extra
-bytes. Transport handoff counters still report inner frame bytes. Use the
+nonce prefix and a checked packet counter. The HChaCha20 subkey is cached
+and `ring` handles per-packet AEAD using CPU SIMD where supported. Fresh
+repairs and retry attempts get new counters. The 53-byte envelope reduces
+the maximum inner frame from 1,452 to 1,399 bytes, and pacing includes that
+overhead. Transport handoff counters still report inner frame bytes. Use the
 reduced frame budget for entries before migrating an existing
 log, since oversized entries cannot be sent through this profile.
 
