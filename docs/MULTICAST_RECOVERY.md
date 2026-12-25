@@ -2386,6 +2386,31 @@ bounded spin. There was no goodput difference at this
 offer, so this does not measure an affinity-dependent
 capacity ceiling.
 
+At the 4.0 Gb/s catch-up setting, an unpinned capacity
+search with the packing worker confirmed a 793.6 MB/s
+offer twice. Both trials applied 186M synthetic
+256-byte commands per voter at 789.90–790.68 MB/s
+including drain (6.32 Gb/s). Drain was 222–281 ms and
+the slowest voter applied 98.8–99.1% of the final
+third's offer during that window. The next offer,
+819.2 MB/s, delivered 807.87 MB/s including drain but
+fell to 96.2% in the final third, failing the capacity
+criterion. All six trials finished without UDP drops.
+
+At the overloaded 819.2 MB/s and 896 MB/s offers,
+median sender queue depth was zero, mean handoff age
+was about 70 µs, and no repair handoff was recorded
+in the sampled window. Mean WAL sync climbed from
+about 1.08 ms in the confirmed repeat to 1.25–1.37 ms
+under overload. The shared ext4/NVMe device wrote
+roughly 1.18 GB/s in the confirmed repeats and
+1.20–1.21 GB/s in the overloaded trials. This points
+to saturation on the shared storage path; it does not
+establish the drive's standalone write limit.
+
+Grafana: [793.6 MB/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157188-opaque-capacity-1798156865602044394-6-3100000ps-60s-drain%2Fskiff-node&from=1798157188000&to=1798157250000),
+[819.2 MB/s overload](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157124-opaque-capacity-1798156865602044394-5-3200000ps-60s-drain%2Fskiff-node&from=1798157124000&to=1798157187000).
+
 Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
 
