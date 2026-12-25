@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
+use std::ops::Bound::{Excluded, Included};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -114,6 +115,31 @@ impl Reader {
 }
 
 impl LogHistory for Reader {
+    fn window_bounds(
+        &self,
+        after: LogIndex,
+        through: LogIndex,
+        byte_end: u64,
+    ) -> Result<(LogIndex, LogIndex), String> {
+        if after >= through {
+            return Ok((after, through));
+        }
+        let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
+        let mut lower = after;
+        // A sparse position describes bytes *before* that entry.
+        for (&next, position) in indexed
+            .positions
+            .range((Excluded(after + 1), Included(through)))
+        {
+            let boundary = next - 1;
+            if position.bytes_before > byte_end {
+                return Ok((lower, boundary));
+            }
+            lower = boundary;
+        }
+        Ok((lower, through))
+    }
+
     fn read(&self, index: LogIndex, through: LogIndex) -> Result<HistoryEntry, String> {
         let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
         let mut cache = self.page.borrow_mut();

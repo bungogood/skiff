@@ -244,6 +244,76 @@ fn sparse_reads_follow_rewritten_offsets_and_segment_boundaries() {
 }
 
 #[test]
+fn cold_replication_limits_the_first_window_without_reading_distant_pages() {
+    let directory = TempDir::new().unwrap();
+    let mut storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
+    storage
+        .persist_hard_state(HardState {
+            current_term: 1,
+            voted_for: None,
+        })
+        .unwrap();
+    let entries: Vec<_> = (1..=3_000)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            command: vec![7; 32 + (index % 11) as usize].into(),
+        })
+        .collect();
+    storage.append_log(&entries).unwrap();
+    storage.sync_log().unwrap();
+    drop(storage);
+    let (mut storage, node) =
+        FileStorage::open_node(directory.path(), SMALL_WAL, 1, [2, 3]).unwrap();
+    let budget: u64 = entries[..3].iter().map(Entry::replication_bytes).sum();
+    let mut node = node
+        .with_replication_window(3_000.try_into().unwrap())
+        .with_replication_window_bytes(budget.try_into().unwrap());
+    let [Effect::Persist(Write::HardState(state))] = node.step(Event::Campaign)[..] else {
+        panic!("campaign must persist the new term and vote");
+    };
+    storage.persist_hard_state(state).unwrap();
+    node.step(Event::HardStatePersisted(state));
+    node.step(Event::Received {
+        from: 2,
+        message: Message::VoteResponse {
+            term: state.current_term,
+            granted: true,
+        },
+    });
+    let _ = node.take_history_read_stats();
+
+    let sent = node.step(Event::Received {
+        from: 2,
+        message: Message::AppendResponse {
+            term: state.current_term,
+            accepted: false,
+            match_index: 0,
+            retry_index: 1,
+        },
+    });
+    let indexes: Vec<_> = sent
+        .into_iter()
+        .filter_map(|effect| {
+            if let Effect::Send {
+                recipient: 2,
+                message:
+                    Message::AppendEntries {
+                        entry: Some(entry), ..
+                    },
+            } = effect
+            {
+                Some(entry.index)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(indexes, [1, 2, 3]);
+    assert_eq!(node.take_history_read_stats().pages_loaded, 1);
+}
+
+#[test]
 fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
     let directory = TempDir::new().unwrap();
     let config = Config {

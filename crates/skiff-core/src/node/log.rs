@@ -71,16 +71,23 @@ impl LogState {
             return through;
         }
         let end = self.byte_end(after).saturating_add(bytes);
-        if self.byte_end(through) <= end {
-            return through;
-        }
         if after >= self.base {
             let start = usize::try_from(after - self.base).expect("hot log index fits usize");
             let limit = usize::try_from(through - self.base).expect("hot log index fits usize");
             let fit = self.byte_ends[start..limit].partition_point(|&offset| offset <= end);
             return after + fit.max(1) as LogIndex;
         }
-        let (mut low, mut high) = (after, through);
+        let history = self.history.as_ref().expect("archived log has a reader");
+        let (mut low, mut high) = match history.window_bounds(after, through, end) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                *self.history_error.borrow_mut() = Some(error);
+                return after;
+            }
+        };
+        if high == through && self.byte_end(through) <= end {
+            return through;
+        }
         while high - low > 1 {
             let middle = low + (high - low) / 2;
             if self.byte_end(middle) <= end {

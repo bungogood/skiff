@@ -72,6 +72,22 @@ pub trait LogHistory: core::fmt::Debug {
         through: LogIndex,
     ) -> Result<HistoryEntry, alloc::string::String>;
 
+    /// Narrows a byte-budget search using positions already indexed by storage.
+    /// The lower bound must fit, and any upper bound below `through` must not
+    /// fit. Both bounds are within `after..=through`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the index is unavailable.
+    fn window_bounds(
+        &self,
+        after: LogIndex,
+        through: LogIndex,
+        _byte_end: u64,
+    ) -> Result<(LogIndex, LogIndex), alloc::string::String> {
+        Ok((after, through))
+    }
+
     /// Takes accumulated page-load statistics without doing any storage I/O.
     fn take_read_stats(&self) -> HistoryReadStats {
         HistoryReadStats::default()
