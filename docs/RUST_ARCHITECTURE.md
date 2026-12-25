@@ -1624,10 +1624,12 @@ correctness of those input indexes are outside this proof.
 Both immediate and deferred successful append responses go through the same
 private Rust gate. The Lean proof covers its actual `Send` effect: the
 acknowledged index must be durable and the reply must come from a follower in
-the matched term and be addressed to the matched leader. A separate inductive
-history shows that the witnessed log contents are a prefix of the published
-log across append, publication, and restart. Restart discards recorded
-matches, so the follower must establish fresh match evidence before replying.
+the matched term and log revision and be addressed to the matched leader.
+The deferred queue stores indexes under the original match context; the
+completion guard requires the current revision and an advance within the log.
+A separate inductive history shows that recorded matches witness a prefix of
+the published log when acknowledged. Replacement and restart discard old
+matches. Storage completions are local to one running node instance.
 
 Lean also checks the leader's commit update: it preserves the previous commit
 or advances to the bounded candidate, which must be in the current term and

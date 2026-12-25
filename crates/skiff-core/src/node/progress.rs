@@ -4,7 +4,7 @@ use crate::{Effect, LogIndex, LogRevision};
 
 use super::{
     Node, RoleState,
-    append_ack::{AppendAck, MatchedAppend, append_ack},
+    append_ack::{AppendAck, append_ack},
     commit::{follower_commit_index, leader_commit_candidate, leader_commit_index},
 };
 
@@ -17,18 +17,10 @@ impl Node {
         let context = self.ack_context();
         match &mut self.role {
             RoleState::Follower(Some(progress)) => {
-                let indexes = &mut progress.pending_ack_indexes;
-                let ready = indexes.partition_point(|&through| through <= index);
-                if let Some(&through) = indexes[..ready].last() {
-                    indexes.drain(..ready);
-                    let matched = MatchedAppend {
-                        leader: progress.leader,
-                        term: self.hard_state.current_term,
-                        through,
-                    };
-                    if let AppendAck::Send(effect) = append_ack(matched, context) {
-                        effects.push(effect);
-                    }
+                if let Some(matched) = progress.take_durable_match(index)
+                    && let AppendAck::Send(effect) = append_ack(matched, context)
+                {
+                    effects.push(effect);
                 }
                 effects.extend(self.advance_follower_commit());
             }
@@ -43,10 +35,13 @@ impl Node {
     }
 
     pub(super) fn record_durable(&mut self, revision: LogRevision, index: LogIndex) -> bool {
-        if revision != self.log.revision
-            || index <= self.log.durable_index
-            || index > self.last_log_index()
-        {
+        if !accept_durable(
+            revision,
+            self.log.revision,
+            index,
+            self.log.durable_index,
+            self.last_log_index(),
+        ) {
             return false;
         }
         self.log.durable_index = index;
@@ -79,7 +74,7 @@ impl Node {
             self.log.commit_index,
             progress.requested_commit,
             self.log.durable_index,
-            progress.matched_index,
+            progress.matched.through,
         );
         self.request_apply()
     }
@@ -141,4 +136,14 @@ impl Node {
         self.log.apply_requested_index = end;
         vec![Effect::Apply(entries)]
     }
+}
+
+fn accept_durable(
+    completed: LogRevision,
+    current: LogRevision,
+    through: LogIndex,
+    durable: LogIndex,
+    tail: LogIndex,
+) -> bool {
+    completed == current && durable < through && through <= tail
 }

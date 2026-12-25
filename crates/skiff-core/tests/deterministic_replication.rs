@@ -269,12 +269,20 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
     assert!(effects.contains(&Effect::Persist(Write::Append(revision, new_tail))));
     assert_eq!(node.step(initial_durable(3)), [] as [Effect; 0]);
     assert_eq!(node.durable_index(), 2);
-    assert_ne!(
+    assert_eq!(
         node.step(Event::LogDurable {
             revision,
-            through: 3
+            through: 3,
         }),
-        [] as [Effect; 0]
+        [Effect::Send {
+            recipient: 3,
+            message: Message::AppendResponse {
+                term: 2,
+                accepted: true,
+                match_index: 3,
+                retry_index: 4,
+            },
+        }]
     );
     assert_eq!(node.durable_index(), 3);
 }
@@ -365,6 +373,18 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
         }]
     );
     assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
+    assert_eq!(
+        node.step(initial_durable(3)),
+        [Effect::Send {
+            recipient: 1,
+            message: Message::AppendResponse {
+                term: 1,
+                accepted: true,
+                match_index: 3,
+                retry_index: 4,
+            },
+        }]
+    );
 }
 
 #[test]

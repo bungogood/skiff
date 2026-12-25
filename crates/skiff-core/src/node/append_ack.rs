@@ -1,4 +1,4 @@
-use crate::{Effect, LogIndex, Message, NodeId, Role, Term};
+use crate::{Effect, LogIndex, LogRevision, Message, NodeId, Role, Term};
 
 use super::Node;
 
@@ -7,6 +7,7 @@ use super::Node;
 pub(super) struct MatchedAppend {
     pub(super) leader: NodeId,
     pub(super) term: Term,
+    pub(super) revision: LogRevision,
     pub(super) through: LogIndex,
 }
 
@@ -15,6 +16,7 @@ pub(super) struct AckContext {
     role: Role,
     leader: Option<NodeId>,
     term: Term,
+    revision: LogRevision,
     durable: LogIndex,
 }
 
@@ -27,27 +29,28 @@ pub(super) enum AppendAck {
 /// The only constructor of a successful append response in core.
 #[inline]
 pub(super) fn append_ack(matched: MatchedAppend, context: AckContext) -> AppendAck {
-    if matched.through > context.durable {
-        return AppendAck::Wait;
-    }
-    let Some(leader) = context.leader else {
+    let (Role::Follower, Some(leader)) = (context.role, context.leader) else {
         return AppendAck::Discard;
     };
-    let Role::Follower = context.role else {
-        return AppendAck::Discard;
-    };
-    if leader != matched.leader || context.term != matched.term {
-        return AppendAck::Discard;
+    if leader == matched.leader
+        && context.term == matched.term
+        && context.revision == matched.revision
+    {
+        if matched.through > context.durable {
+            return AppendAck::Wait;
+        }
+        AppendAck::Send(Effect::Send {
+            recipient: matched.leader,
+            message: Message::AppendResponse {
+                term: context.term,
+                accepted: true,
+                match_index: matched.through,
+                retry_index: matched.through.saturating_add(1),
+            },
+        })
+    } else {
+        AppendAck::Discard
     }
-    AppendAck::Send(Effect::Send {
-        recipient: matched.leader,
-        message: Message::AppendResponse {
-            term: context.term,
-            accepted: true,
-            match_index: matched.through,
-            retry_index: matched.through.saturating_add(1),
-        },
-    })
 }
 
 impl Node {
@@ -56,6 +59,7 @@ impl Node {
             role: self.role(),
             leader: self.leader_id(),
             term: self.hard_state.current_term,
+            revision: self.log.revision,
             durable: self.log.durable_index,
         }
     }

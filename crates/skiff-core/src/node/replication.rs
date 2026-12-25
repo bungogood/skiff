@@ -164,10 +164,10 @@ enum Replicate {
 
 #[derive(Debug)]
 pub(super) struct FollowerProgress {
-    pub(super) leader: NodeId,
-    pub(super) matched_index: LogIndex,
+    pub(super) matched: MatchedAppend,
     pub(super) requested_commit: LogIndex,
-    pub(super) pending_ack_indexes: Vec<LogIndex>,
+    // These indexes all belong to the leader, term, and revision in `matched`.
+    pending_ack_indexes: Vec<LogIndex>,
     reported_receipt: LogIndex,
     reported_gap: LogIndex,
     observed_ahead: LogIndex,
@@ -183,10 +183,14 @@ struct DeferredAppend {
 }
 
 impl FollowerProgress {
-    const fn new(leader: NodeId) -> Self {
+    const fn new(leader: NodeId, term: Term, revision: LogRevision) -> Self {
         Self {
-            leader,
-            matched_index: 0,
+            matched: MatchedAppend {
+                leader,
+                term,
+                revision,
+                through: 0,
+            },
             requested_commit: 0,
             pending_ack_indexes: Vec::new(),
             reported_receipt: 0,
@@ -198,7 +202,7 @@ impl FollowerProgress {
     }
 
     fn note_match(&mut self, through: LogIndex, leader_commit: LogIndex) {
-        self.matched_index = self.matched_index.max(through);
+        self.matched.through = self.matched.through.max(through);
         self.requested_commit = self.requested_commit.max(leader_commit);
     }
 
@@ -209,6 +213,17 @@ impl FollowerProgress {
         } else if let Err(position) = indexes.binary_search(&through) {
             indexes.insert(position, through);
         }
+    }
+
+    pub(super) fn take_durable_match(&mut self, durable: LogIndex) -> Option<MatchedAppend> {
+        let indexes = &mut self.pending_ack_indexes;
+        let ready = indexes.partition_point(|&through| through <= durable);
+        let &through = indexes[..ready].last()?;
+        indexes.drain(..ready);
+        Some(MatchedAppend {
+            through,
+            ..self.matched
+        })
     }
 
     fn stage_new_entry(&mut self, log: &mut LogState, entry: &Entry, leader_commit: LogIndex) {
@@ -277,7 +292,7 @@ impl Node {
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             return Err(message);
         };
-        if progress.leader != from {
+        if progress.matched.leader != from {
             return Err(message);
         }
         progress.stage_new_entry(&mut self.log, entry, *leader_commit);
@@ -362,8 +377,8 @@ impl Node {
             return vec![self.append_rejection(leader, self.last_log_index() + 1)];
         }
         match &self.role {
-            RoleState::Follower(Some(progress)) if progress.leader == leader => {}
-            _ => self.role = RoleState::Follower(Some(FollowerProgress::new(leader))),
+            RoleState::Follower(Some(progress)) if progress.matched.leader == leader => {}
+            _ => self.follow(leader),
         }
         let last = self.last_log_index();
         if prev_log_index > last {
@@ -447,6 +462,14 @@ impl Node {
         )
     }
 
+    fn follow(&mut self, leader: NodeId) {
+        self.role = RoleState::Follower(Some(FollowerProgress::new(
+            leader,
+            self.hard_state.current_term,
+            self.log.revision,
+        )));
+    }
+
     /// Processes one buffered append whose predecessor is now present.
     /// Call only when the runtime can accept another persistence effect.
     #[must_use]
@@ -464,7 +487,7 @@ impl Node {
         }
         let (index, append) = progress.reordered.pop_first()?;
         progress.reordered_bytes -= append.entry.command.len();
-        let leader = progress.leader;
+        let leader = progress.matched.leader;
         let effects = self.accept_append(
             leader,
             Message::AppendEntries {
@@ -494,17 +517,10 @@ impl Node {
         self.log.revision = revision;
         self.log.replication_index = index;
         self.log.durable_index = index;
-        let RoleState::Follower(Some(progress)) = &mut self.role else {
+        let RoleState::Follower(Some(progress)) = &self.role else {
             unreachable!("suffix replaced without an active leader");
         };
-        progress.matched_index = 0;
-        progress.requested_commit = 0;
-        progress.pending_ack_indexes.clear();
-        progress.reported_receipt = 0;
-        progress.reported_gap = 0;
-        progress.observed_ahead = 0;
-        progress.reordered.clear();
-        progress.reordered_bytes = 0;
+        self.follow(progress.matched.leader);
         self.finish_append(index, pending.leader_commit, None)
     }
 
@@ -528,9 +544,8 @@ impl Node {
         progress.note_match(through, leader_commit);
         let mut effects = vec![Effect::ResetTimer(Timer::Election)];
         let matched = MatchedAppend {
-            leader: progress.leader,
-            term: self.hard_state.current_term,
             through,
+            ..progress.matched
         };
         match append_ack(matched, context) {
             AppendAck::Send(effect) => {
@@ -551,11 +566,11 @@ impl Node {
         };
         let term = self.hard_state.current_term;
         let mut effects = Vec::new();
-        let through = progress.matched_index;
+        let through = progress.matched.through;
         if through > self.log.durable_index && through > progress.reported_receipt {
             progress.reported_receipt = through;
             effects.push(Effect::Send {
-                recipient: progress.leader,
+                recipient: progress.matched.leader,
                 message: Message::AppendReceipt { term, through },
             });
         }
@@ -570,7 +585,7 @@ impl Node {
         if missing_through > last && next > progress.reported_gap {
             progress.reported_gap = next;
             effects.push(Effect::Send {
-                recipient: progress.leader,
+                recipient: progress.matched.leader,
                 message: Message::AppendGap {
                     term,
                     first: next,
@@ -781,14 +796,14 @@ impl Node {
             return Vec::new();
         }
         if let RoleState::Follower(Some(progress)) = &mut self.role
-            && progress.leader == from
+            && progress.matched.leader == from
         {
             progress.observed_ahead = progress.observed_ahead.max(through);
             progress.reported_gap = 0;
             // The previous data or ACK may have been lost. Only the
             // locally matched prefix can be acknowledged, and the normal
             // append path still waits for its WAL completion.
-            let matched = progress.matched_index;
+            let matched = progress.matched.through;
             let requested = progress.requested_commit;
             let mut effects = self.finish_append(matched, requested, None);
             effects.extend(self.report_append_progress());

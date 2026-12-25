@@ -119,7 +119,9 @@ impl Node {
     #[must_use]
     pub fn leader_id(&self) -> Option<NodeId> {
         match &self.role {
-            RoleState::Follower(progress) => progress.as_ref().map(|progress| progress.leader),
+            RoleState::Follower(progress) => {
+                progress.as_ref().map(|progress| progress.matched.leader)
+            }
             RoleState::Leader(_) => Some(self.id),
             RoleState::Candidate(_) => None,
         }

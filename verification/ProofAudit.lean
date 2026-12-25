@@ -15,6 +15,7 @@ run_cmd do
   let standard := [``propext, ``Classical.choice, ``Quot.sound]
   for (theoremName, allowed) in
     [ (``Skiff.AppendAck.sent_prefix_is_durable, ``Skiff.bytes.bytes.Bytes :: standard)
+    , (``Skiff.AppendAck.accept_durable_iff, standard)
     , (``SkiffDtls.Admission.group_install_iff, standard)
     , (``SkiffDtls.Admission.multicast_cannot_carry_votes_or_acks, standard)
     , (``Skiff.Election.candidate_log_is_up_to_date_spec, standard)

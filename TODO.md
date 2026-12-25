@@ -14,9 +14,11 @@ under the same quorum and durability rules.
   from a separate module. Label extracted contracts and abstract models.
 - [ ] Pin and verify the extraction tools in CI. Automate mutations that
   exercise callers as well as predicates.
-- [ ] Connect deferred ACKs to exact log-prefix evidence across stale
-  completions, suffix replacement, and restart. Construct a certificate from
-  the leader's actual quorum selection, then prove election preservation.
+- [x] Keep deferred matches scoped to the leader, term, and log revision that
+  established them. Check the Rust completion and ACK guards in Lean.
+- [ ] Connect Rust append acceptance and WAL publication to exact prefix
+  evidence. Construct a certificate from the leader's actual quorum selection,
+  then prove election preservation.
 - [ ] Verify the DTLS admission call sites, session transitions, and
   classifier-to-decoder agreement rather than just the Boolean predicates.
 - [ ] Measure timer delay and lock hold times under cold WAL repair. Make

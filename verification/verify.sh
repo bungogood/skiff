@@ -14,6 +14,7 @@ roots+=',crate::node::commit::leader_commit_candidate,crate::node::commit::leade
 roots+=',crate::node::log::can_replace_suffix'
 roots+=',crate::node::election::candidate_log_is_up_to_date'
 roots+=',crate::node::append_ack::append_ack'
+roots+=',crate::node::progress::accept_durable'
 roots+=',crate::node::receipt::advance_received,crate::node::receipt::retry_after'
 "$CHARON" cargo --preset=aeneas \
     --start-from "$roots" \
