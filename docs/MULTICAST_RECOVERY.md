@@ -2469,6 +2469,20 @@ depend on their encoding.
 Grafana: [64-byte repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158432-opaque-command-width-1798158056-64-793600000-7-12400000ps-60s-drain%2Fskiff-node&from=1798158432000&to=1798158494000),
 [512-byte repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158495-opaque-command-width-1798158056-512-793600000-8-1550000ps-60s-drain%2Fskiff-node&from=1798158495000&to=1798158557000).
 
+At the next offer, 819.2 MB/s, 512-byte commands
+kept up twice at 819.12–819.14 MB/s (6.55 Gb/s).
+Each voter applied 96M commands and drain was
+4–6 ms. The 64-byte runs completed 768M commands
+per voter but fell behind, delivering 787.30–789.71
+MB/s including 2.24–2.43 s of drain. Neither size
+dropped UDP packets. Each 64-byte run wrote 24.80
+GB of WAL body per voter versus 22.76 GB for
+512-byte commands, and used 106.6–106.7 leader
+CPU-s versus 96.7–97.1.
+
+Grafana: [64-byte overload](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158739-opaque-command-width-followup-64-819200000-2-12800000ps-60s-drain%2Fskiff-node&from=1798158739000&to=1798158803000),
+[512-byte confirmed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158804-opaque-command-width-followup-512-819200000-2-1600000ps-60s-drain%2Fskiff-node&from=1798158804000&to=1798158866000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
