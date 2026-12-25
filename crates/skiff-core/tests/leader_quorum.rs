@@ -262,31 +262,25 @@ fn uncommitted_bytes_allow_a_new_term_entry_past_an_inherited_suffix() {
 }
 
 #[test]
-fn leader_does_not_commit_without_its_own_durability() {
-    let mut node = leader();
-    node.propose(Bytes::from_static(b"command")).unwrap();
-    assert!(
-        node.step(Event::Received {
-            from: 2,
-            message: Message::AppendResponse {
-                term: 1,
-                accepted: true,
-                match_index: 1,
-                retry_index: 2,
-            },
-        })
-        .is_empty()
-    );
-    assert_eq!(node.commit_index(), 0);
-    assert_eq!(node.peer_match_index(2), Some(0));
-}
-
-#[test]
 fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
     let mut node = leader();
     for command in [b"first".as_slice(), b"second".as_slice()] {
         node.propose(Bytes::copy_from_slice(command)).unwrap();
     }
+    let ack = |from| Event::Received {
+        from,
+        message: Message::AppendResponse {
+            term: 1,
+            accepted: true,
+            match_index: 2,
+            retry_index: 3,
+        },
+    };
+    // A response for data we have not sent cannot advance peer progress.
+    assert!(node.step(ack(2)).is_empty());
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
+
     let sent = node.step(Event::LogSubmitted {
         revision: LogRevision::INITIAL,
         through: 2,
@@ -299,15 +293,7 @@ fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
     assert_eq!(node.durable_index(), 0);
 
     for from in [2, 3] {
-        let effects = node.step(Event::Received {
-            from,
-            message: Message::AppendResponse {
-                term: 1,
-                accepted: true,
-                match_index: 2,
-                retry_index: 3,
-            },
-        });
+        let effects = node.step(ack(from));
         assert!(effects.is_empty());
         assert_eq!(node.peer_match_index(from), Some(2));
         assert_eq!(node.commit_index(), 0);

@@ -214,7 +214,10 @@ fn append_gap_round_trips_only_valid_nonempty_ranges() {
 }
 
 #[test]
-fn largest_single_entry_command_fills_the_datagram() {
+fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
+    assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
+    assert_eq!(MAX_COMMAND_BYTES, 1_402);
+
     let message = Message::AppendEntries {
         term: 9,
         prev_log_index: 10,
@@ -235,12 +238,6 @@ fn largest_single_entry_command_fills_the_datagram() {
     }));
     assert_eq!(batch.finish(), (encoded.clone(), 1));
     assert_eq!(decode(encoded).unwrap(), message);
-}
-
-#[test]
-fn datagram_and_single_command_limits_fit_ipv6_mtu() {
-    assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
-    assert_eq!(MAX_COMMAND_BYTES, 1_402);
 }
 
 #[test]

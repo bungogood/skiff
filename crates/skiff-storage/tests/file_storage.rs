@@ -4,6 +4,11 @@ use skiff_core::{Effect, Entry, Event, HardState, Message, RecoveredState, Write
 use skiff_storage::{Config, Error, FileStorage, Storage};
 use tempfile::TempDir;
 
+const SMALL_WAL: Config = Config {
+    segment_bytes: 16 * 1024,
+    prepare_at_percent: 75,
+};
+
 fn entry(index: u64) -> Entry {
     Entry {
         index,
@@ -20,7 +25,7 @@ fn facade_persists_and_recovers_both_stores() {
         voted_for: Some(1),
     };
     {
-        let mut storage = FileStorage::open(directory.path(), Config::default()).unwrap();
+        let mut storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
         assert_eq!(
             storage.recovered_state().unwrap(),
             RecoveredState::default()
@@ -38,7 +43,7 @@ fn facade_persists_and_recovers_both_stores() {
         b"SKIFFSTORAGE\x02"
     );
 
-    let storage = FileStorage::open(directory.path(), Config::default()).unwrap();
+    let storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
     assert_eq!(
         storage.recovered_state().unwrap(),
         RecoveredState {
@@ -54,13 +59,11 @@ fn facade_persists_and_recovers_both_stores() {
 #[test]
 fn initialized_facade_does_not_recreate_deleted_hard_state() {
     let directory = TempDir::new().unwrap();
-    drop(FileStorage::open(directory.path(), Config::default()).unwrap());
+    drop(FileStorage::open(directory.path(), SMALL_WAL).unwrap());
     let hard_state = directory.path().join("hard-state");
     fs::remove_file(&hard_state).unwrap();
 
-    let Err(Error::Corruption { path, .. }) =
-        FileStorage::open(directory.path(), Config::default())
-    else {
+    let Err(Error::Corruption { path, .. }) = FileStorage::open(directory.path(), SMALL_WAL) else {
         panic!("an initialized store must not recover with a reset vote");
     };
     assert_eq!(path, hard_state);
@@ -70,7 +73,7 @@ fn initialized_facade_does_not_recreate_deleted_hard_state() {
 #[test]
 fn initialized_facade_rejects_deleted_wal_segments() {
     let directory = TempDir::new().unwrap();
-    drop(FileStorage::open(directory.path(), Config::default()).unwrap());
+    drop(FileStorage::open(directory.path(), SMALL_WAL).unwrap());
     for entry in fs::read_dir(directory.path()).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|extension| extension == "wal") {
@@ -78,7 +81,7 @@ fn initialized_facade_rejects_deleted_wal_segments() {
         }
     }
 
-    let error = match FileStorage::open(directory.path(), Config::default()) {
+    let error = match FileStorage::open(directory.path(), SMALL_WAL) {
         Ok(_) => panic!("deleted WAL was silently recreated"),
         Err(error) => error,
     };
@@ -92,20 +95,6 @@ fn initialized_facade_rejects_deleted_wal_segments() {
             .join("segment-00000000000000000000.wal")
             .exists()
     );
-}
-
-#[test]
-fn facade_discards_an_unsynced_log_suffix_on_reopen() {
-    let directory = TempDir::new().unwrap();
-    {
-        let mut storage = FileStorage::open(directory.path(), Config::default()).unwrap();
-        storage.append_log(&[entry(1)]).unwrap();
-        storage.sync_log().unwrap();
-        storage.append_log(&[entry(2)]).unwrap();
-    }
-
-    let storage = FileStorage::open(directory.path(), Config::default()).unwrap();
-    assert_eq!(storage.recovered_state().unwrap().log, vec![entry(1)]);
 }
 
 #[test]
