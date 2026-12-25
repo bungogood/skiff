@@ -72,7 +72,7 @@ fn storage_domains_isolate_control_and_data_frames() {
         let mut batch =
             AppendBatch::with_frame_limit_in(append(0), MAX_DATAGRAM_BYTES, sender).unwrap();
         assert!(batch.try_push(&append(1)));
-        let (packet, count) = batch.finish().next().unwrap();
+        let (packet, count) = batch.finish();
         assert_eq!(count, 2);
         for receiver in domains {
             for (packet, expected, tail) in [
@@ -233,7 +233,7 @@ fn largest_single_entry_command_fills_the_datagram() {
         leader_commit: 10,
         entry: Some(entry(12, 9, b"wide")),
     }));
-    assert!(batch.finish().eq([(encoded.clone(), 1)]));
+    assert_eq!(batch.finish(), (encoded.clone(), 1));
     assert_eq!(decode(encoded).unwrap(), message);
 }
 
@@ -259,7 +259,7 @@ fn packs_44_small_commands_with_one_term_and_implicit_lengths() {
         assert!(batch.try_push(message));
     }
     assert!(!batch.try_push(&messages[44]));
-    let (encoded, count) = batch.finish().next().unwrap();
+    let (encoded, count) = batch.finish();
     assert_eq!(count, 44);
     assert_eq!(encoded.len(), MAX_DATAGRAM_BYTES);
     let (first, rest) = decode_packet(encoded).unwrap();
@@ -287,7 +287,7 @@ fn switching_to_variable_lengths_keeps_every_command() {
     for message in &messages[1..] {
         assert!(batch.try_push(message));
     }
-    let (frame, count) = batch.finish().next().unwrap();
+    let (frame, count) = batch.finish();
     assert_eq!(count, 4);
     assert_eq!(frame.len(), 44 + 4 * 2 + 12);
     let malformed = edit(frame.clone(), |bytes| {
@@ -329,7 +329,7 @@ fn inherited_batches_preserve_the_full_term_and_split_at_term_changes() {
         let mut batch = AppendBatch::new(first.clone()).unwrap();
         assert!(batch.try_push(&second));
         assert!(!batch.try_push(&append(4, old_term, leader_term, b"d")));
-        let (encoded, count) = batch.finish().next().unwrap();
+        let (encoded, count) = batch.finish();
         assert_eq!(count, 2);
         let length_prefixes = if command.len() == 1 { 0 } else { 4 };
         assert_eq!(encoded.len(), 44 + 8 + length_prefixes + 1 + command.len());
@@ -351,7 +351,7 @@ fn compact_empty_commands_cannot_expand_an_unbounded_number_of_records() {
         assert!(batch.try_push(&append(index)));
     }
     assert!(!batch.try_push(&append(257)));
-    let (frame, count) = batch.finish().next().unwrap();
+    let (frame, count) = batch.finish();
     assert_eq!(count, 256);
     assert_eq!(frame.len(), 44);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
@@ -374,7 +374,7 @@ fn malformed_tail_rejects_the_whole_batch() {
     let mut batch = AppendBatch::new(append(1)).unwrap();
     assert!(!batch.try_push(&append(3)));
     assert!(batch.try_push(&append(2)));
-    let (packet, _) = batch.finish().next().unwrap();
+    let (packet, _) = batch.finish();
     let truncated_record = edit(packet.clone(), |bytes| {
         bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
         rewrite_checksum(bytes);
@@ -402,7 +402,7 @@ fn smaller_frame_limit_bounds_plain_batches() {
         assert!(batch.try_push(&append(index)));
     }
     assert!(!batch.try_push(&append(44)));
-    let (frame, count) = batch.finish().next().unwrap();
+    let (frame, count) = batch.finish();
     assert_eq!(count, 43);
     assert_eq!(frame.len(), 44 + 43 * 32);
     let (first, rest) = decode_packet(frame).unwrap();

@@ -274,9 +274,7 @@ mod tests {
             };
             let (frame, _) = AppendBatch::with_frame_limit(append, frame_limit)
                 .unwrap()
-                .finish()
-                .next()
-                .unwrap();
+                .finish();
             assert!(frame.len() <= frame_limit);
             let Message::AppendEntries {
                 entry: Some(entry), ..

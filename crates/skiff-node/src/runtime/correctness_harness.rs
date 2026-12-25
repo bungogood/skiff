@@ -548,11 +548,7 @@ fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
     assert_eq!(harness.nodes[&1].node.commit_index(), 0);
     harness.heartbeat(1).unwrap();
     let control = harness.network.pending();
-    assert!(
-        control
-            .iter()
-            .all(|packet| packet.destination != group)
-    );
+    assert!(control.iter().all(|packet| packet.destination != group));
     for packet in control {
         harness.network.deliver(packet.id).unwrap();
     }
@@ -773,7 +769,7 @@ fn replaying_durable_entries_returns_one_cumulative_ack_per_receive_turn() {
     let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
     assert!(batch.try_push(&append(2)));
     assert!(batch.try_push(&append(3)));
-    let (frame, _) = batch.finish().next().unwrap();
+    let (frame, _) = batch.finish();
     let replay = [Datagram {
         destination: harness.addresses[&2],
         bytes: &frame,
@@ -1107,7 +1103,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
     assert!(batch.try_push(&append(2)));
     assert!(batch.try_push(&append(3)));
-    let (frame, count) = batch.finish().next().unwrap();
+    let (frame, count) = batch.finish();
     assert_eq!(count, 3);
     send_to_simulated_follower(&network, &mut leader, follower, &frame);
 

@@ -958,41 +958,34 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Some((route, batch)) = pending else {
             return Ok(());
         };
-        let (term, mut first) = batch.start_position();
-        let track_repairs = self.node.multicast_selective_repair();
-        for (frame, entries) in batch.finish() {
-            let through = first + (entries as u64 - 1);
-            match &route {
-                AppendRoute::Peers(peers) => {
-                    let repair =
-                        (track_repairs && kind == OutboundKind::GapRepair).then_some(AppendRange {
-                            term,
-                            first,
-                            through,
-                        });
-                    self.route_unicast(peers, frame, kind, entries, repair)?;
-                }
-                AppendRoute::Group(group, kind) => {
-                    let track = (track_repairs && *kind == OutboundKind::GapRepair)
-                        || (*kind == OutboundKind::MulticastLive
-                            && self.node.multicast_selective_repair());
-                    let range = track.then_some(AppendRange {
-                        term,
-                        first,
-                        through,
-                    });
-                    self.enqueue_packet_with_range(
-                        *group,
-                        frame,
-                        *kind,
-                        entries * self.peers.len(),
-                        range,
-                    )?;
-                }
-            }
-            first = through.saturating_add(1);
+        let (term, first) = batch.start_position();
+        let (frame, entries) = batch.finish();
+        let range = self
+            .node
+            .multicast_selective_repair()
+            .then_some(AppendRange {
+                term,
+                first,
+                through: first + (entries as u64 - 1),
+            });
+        match route {
+            AppendRoute::Peers(peers) => self.route_unicast(
+                &peers,
+                frame,
+                kind,
+                entries,
+                range.filter(|_| kind == OutboundKind::GapRepair),
+            ),
+            AppendRoute::Group(group, kind) => self.enqueue_packet_with_range(
+                group,
+                frame,
+                kind,
+                entries * self.peers.len(),
+                range.filter(|_| {
+                    kind == OutboundKind::GapRepair || kind == OutboundKind::MulticastLive
+                }),
+            ),
         }
-        Ok(())
     }
 
     fn route_unicast(

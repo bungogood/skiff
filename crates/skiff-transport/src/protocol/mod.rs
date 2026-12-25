@@ -369,7 +369,7 @@ impl AppendBatch {
     /// # Panics
     ///
     /// Panics if the private builder state violates its validated packet layout.
-    pub fn finish(mut self) -> impl Iterator<Item = (Frame, usize)> {
+    pub fn finish(mut self) -> (Frame, usize) {
         let frame = if self.count == 1 {
             encode_fields(
                 DATA_APPEND,
@@ -387,7 +387,7 @@ impl AppendBatch {
             set_batch_count(&mut self.bytes, self.count);
             finish_frame(self.bytes)
         };
-        std::iter::once((frame, usize::from(self.count)))
+        (frame, usize::from(self.count))
     }
 }
 
