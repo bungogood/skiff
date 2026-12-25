@@ -230,27 +230,18 @@ The leader probes for a common prefix on election when it has a retained log.
   cannot hold back the live stream while another durable majority advances
   commit. A receipt does not release window space.
 - Votes, responses, gap requests, and empty appends stay point-to-point.
-  Heartbeat ticks still consider each peer's unacknowledged range, subject to
-  fresh receipts. In multicast mode, data-bearing probes and retries to the
-  same log index are sent only once to the group. Rejections can move a probe
-  back, but do not rewind an active window. Followers retain out-of-order entries within a bounded distance
-  (the window or 256 entries, whichever is smaller) and at most 256 KiB of
-  command bytes. They resume these appends through the normal predecessor and
-  persistence checks once the gap closes.
-- After a receive batch, a follower can request the missing range before its
-  first buffered entry. If it couldn't retain any of the later entries,
-  it can still request through the highest later index it observed. This
-  hint does not affect receipts, durability, or commit. The leader serves
-  one request per peer between heartbeat ticks, bounded by 2 KiB of nominal
-  replication bytes and 256 entries. With UDP pacing, up to eight exact
-  repair frames can move ahead of bulk sends before the next bulk frame
-  gets service. In multicast mode, the leader unions requests from
-  the same receive batch and sends each requested index to the group once.
-  In unicast mode, it sends repairs only to the requester. The range must be in the
-  active term, strictly above the peer's durable match, and already scheduled
-  for sending. An empty append lets the follower request a still-missing
-  range again. The normal heartbeat retry still covers losses with no
-  later entry at all to reveal the gap.
+  Multicast heartbeat probes advertise the sent frontier so a follower can
+  request a missing final frame or repeat a lost durable ACK. Followers
+  retain out-of-order data within the configured window (at most 256 entries
+  and 256 KiB of command bytes), then resume it through the normal Raft and
+  persistence checks when the gap closes.
+- A gap request is a hint, not a durable ACK. Repair is clipped to the active
+  term, the available send window, and the range above the peer's durable
+  match. Multicast repair serves up to 4,096 entries or 192 KiB per request:
+  overlapping requests from the same receive batch share one group send,
+  and single-requester ranges use unicast. Ordinary unicast gap repair has a
+  2 KiB cap per peer per heartbeat. When pacing is enabled, up to eight exact
+  repair frames can move ahead of bulk traffic before the next bulk send.
 
 [HovercRaft (EuroSys 2020)](https://marioskogias.github.io/docs/hovercraft.pdf)
 is a precedent for this split: HovercRaft++ uses a programmable switch to
@@ -262,18 +253,17 @@ is a precedent for remulticasting shared losses and using a separate repair
 group. Skiff uses explicit gap requests instead of inferring loss from
 missing ACKs.
 
-A deterministic nine-voter comparison counts the data datagrams emitted by
-the leader for the same schedule. It drops no control traffic and measures
-packet demand, not throughput or latency:
+A deterministic nine-voter comparison counts the leader's data-bearing
+send effects before runtime packet packing:
 
 | Scenario, eight followers | UDP unicast | UDP multicast |
 | --- | ---: | ---: |
 | Send four new entries | 32 | 4 |
 | All followers request the same two entries in one batch | 16 | 2 |
-| Heartbeat retries the same four outstanding entries | 32 | 4 |
+| Heartbeat before any gap feedback | 32 | 0 |
 
-A single follower requesting an entry still costs the leader one send in
-either mode, but multicast also delivers that repair to the other followers.
+Multicast heartbeat probes and other control frames are excluded from those
+data counts. A single-requester repair in either mode costs one unicast send.
 Benchmark physical link bytes, committed goodput, and p99 on real nodes
 before interpreting these counts as speedup. TCP is a separate point-to-point
 baseline using the same durability and payload limits.
