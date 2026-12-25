@@ -1404,8 +1404,8 @@ Run index: `/var/tmp/skiff-venera-QKMdDu/campaign-1798104709.jsonl`.
 Grafana: [fastest 128-byte run](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798105021-paper-wide-prepare-48m-udp-r1-800000ps-60s-drain%2Fskiff-node&from=1798105021000&to=1798105095000),
 [slow repeat with the same configuration](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798105095-paper-wide-prepare-48m-udp-r2-800000ps-60s-drain%2Fskiff-node&from=1798105095000&to=1798105239000).
 
-The storage-only `wal_block_probe` takes a bounded corpus
-from the current WAL encoder (including record headers,
+The historical storage-only `wal_block_probe` takes a bounded corpus
+from that revision's WAL encoder (including record headers,
 checksums, and padding). Three independent writers cycle
 through it, group up to about 1 MiB of original records per
 `fdatasync`, and compare plain writes with LZ4 over 256-record
@@ -1415,11 +1415,13 @@ latency, and warm sequential replay that verifies the bytes.
 It uses growing test files; it does not implement the
 production segmented format or exercise Raft recovery.
 
-On Venera, from a directory on the NVMe under test:
+From the [pinned checkout](../examples/benchmarks/README.md#historical-component-controls),
+run the commands below. Replace `.` with a directory on the NVMe under
+test if the checkout is on a different filesystem.
 
 ```sh
-cargo run --release -p skiff-storage --example wal_block_probe -- . off 128 128 60
-cargo run --release -p skiff-storage --example wal_block_probe -- . lz4 128 128 60
+cargo run --locked --release -p skiff-storage --example wal_block_probe -- . off 128 128 60
+cargo run --locked --release -p skiff-storage --example wal_block_probe -- . lz4 128 128 60
 ```
 
 The last three arguments are command bytes, offered original
@@ -1559,11 +1561,12 @@ again for the WAL. Both operations can consume CPU even when
 the consumer only needs the committed index. The ordinary
 append path does not read the WAL back.
 
-The storage-only probe has two further modes:
+The storage-only probe has two further modes. Run in the same
+[pinned checkout](../examples/benchmarks/README.md#historical-component-controls):
 
 ```sh
-cargo run --release -p skiff-storage --example wal_block_probe -- . reencode 256 180 60
-cargo run --release -p skiff-storage --example wal_block_probe -- . opaque 256 180 60
+cargo run --locked --release -p skiff-storage --example wal_block_probe -- . reencode 256 180 60
+cargo run --locked --release -p skiff-storage --example wal_block_probe -- . opaque 256 180 60
 ```
 
 Both charge one producer for encoding every group and write
@@ -1814,15 +1817,17 @@ backlogged sends defer retry/heartbeat work. The sequence
 isolates the configured rate, not which of those mechanisms
 caused the first hole.
 
-For first-gap diagnostics, set `SKIFF_TRACE_FIRST_GAPS=1`
-on the voters. Each process logs at most eight `AppendGap`
-events, with the range, peer, direction, and wall-clock
-timestamp. The leader includes its latest live socket
-handoff and any discontinuity it has seen in that stream.
-On Linux, each report also includes the network namespace's
-cumulative UDP `RcvbufErrors` at observation time. This is
-most useful with one voter per network namespace; the
-counter cannot identify which specific datagram was dropped.
+These runs used the historical `SKIFF_TRACE_FIRST_GAPS=1`
+diagnostic, available in the
+[pinned checkout](../examples/benchmarks/README.md#historical-component-controls).
+Each process logged at most eight `AppendGap` events, with the
+range, peer, direction, and wall-clock timestamp. The leader
+included its latest live socket handoff and any discontinuity
+in that stream. On Linux, each report also included the network
+namespace's cumulative UDP `RcvbufErrors` at observation time.
+The counter is most useful with one voter per network namespace;
+it cannot identify which specific datagram was dropped.
+
 Verify actual socket limits with `ss -u -a -n -m`: Linux
 can silently clamp a requested UDP buffer. In the earlier
 Chicago pacing run, a 4 MiB request yielded a 425,984-byte
@@ -1992,17 +1997,17 @@ The last two trials of the alternating sequence did not run.
 Grafana: [original window](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798125457-local-fill-live-1-1-1050000ps-60s-drain%2Fskiff-node&from=1798125457000&to=1798125530000),
 [doubled window](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798125556-local-fill-live-2-2-1050000ps-60s-drain%2Fskiff-node&from=1798125556000&to=1798125623000).
 
-For an on-box, single-term diagnostic, set
-`SKIFF_TRACE_PIPELINE=1` and join `pipeline_trace` lines
-from the three voter logs on the sampled `index` (one
-per million entries, up to 128 per stage and peer).
-The leader records live selection, outbound queue entry, socket handoff,
-and processed durable ACKs by follower. Each follower
-records admission to its contiguous in-memory log and
-completion of the WAL group. This measures frontier
-crossings, not exact packet timestamps. Use runs without
-gaps for one-to-one stage comparisons; use the first-gap
-trace for evidence about missing ranges.
+The historical on-box, single-term diagnostic used
+`SKIFF_TRACE_PIPELINE=1`, available in the
+[pinned checkout](../examples/benchmarks/README.md#historical-component-controls).
+It joined `pipeline_trace` lines from the three voter logs on the
+sampled `index` (one per million entries, up to 128 per stage and
+peer). The leader recorded live selection, outbound queue entry,
+socket handoff, and processed durable ACKs by follower. Each
+follower recorded admission to its contiguous in-memory log and
+completion of the WAL group. These were frontier crossings, so
+one-to-one stage comparisons used runs without gaps. The separate
+first-gap trace recorded evidence about missing ranges.
 
 The replacement Chicago host completed the full
 1× → 2× → 2× → 1× sequence at the same 1.05M/s offer,
@@ -2790,13 +2795,14 @@ Raw results:
 To diagnose why a group underfills, use
 `skiff.wal.collection.duration` by close reason and
 `skiff.wal.input_wait.duration` for the wait before the
-first append. Compare `skiff.wal.handoff.duration` for
-collector-to-disk handoff, `skiff.wal.group.duration` for
-append plus sync, and `skiff.wal.completion_pickup.duration`
+first append. Compare `skiff.wal.group.duration` for append
+plus sync and `skiff.wal.completion_pickup.duration`
 for time until the runtime sees the completion. The input
 wait measures how long the collector was idle before
 starting a group; it is not the age of an already queued
-append.
+append. The historical `skiff.wal.handoff.duration` metric
+measured the collector-to-disk handoff on builds that exposed it,
+including the [pinned checkout](../examples/benchmarks/README.md#historical-component-controls).
 
 Correlate `skiff.proposals.deferred` by reason with the
 leader's recorded `skiff.log.peer.durable_match_index`
@@ -2993,15 +2999,17 @@ or durability, so its ticks and packet counts are behavioral checks.
 
 ### Rust UDP demo
 
-The [`multicast_recovery`](../crates/skiff-transport/examples/multicast_recovery/main.rs)
+The historical
+[`multicast_recovery`](https://github.com/bungogood/skiff/blob/d091bed0728709278bf0d7887baa210d72b03ff6/crates/skiff-transport/examples/multicast_recovery/main.rs)
 example runs one publisher and four receivers over real IPv4 UDP
-loopback sockets. It uses Skiff's existing transport, including
-`sendmmsg`/`recvmmsg` on Linux. Run:
+loopback sockets. It uses Skiff's transport from that revision,
+including `sendmmsg`/`recvmmsg` on Linux. Run all demo commands below
+from the [pinned checkout](../examples/benchmarks/README.md#historical-component-controls):
 
 ```sh
-cargo run --release -p skiff-transport --example multicast_recovery -- all both 16384 fixed
-cargo run --release -p skiff-transport --example multicast_recovery -- clean both 16384 saturated
-cargo run --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- all both 16384 fixed
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- clean both 16384 saturated
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery
 ```
 
 To reproduce the ARM64 Docker run with an `aarch64-linux-gnu-gcc` cross
@@ -3051,8 +3059,8 @@ term-scoped range metadata and a separate durable ACK path.
 #### TCP transport control
 
 ```sh
-cargo run --release -p skiff-transport --example multicast_recovery -- clean compare 131072 fixed
-cargo run --release -p skiff-transport --example multicast_recovery -- pause compare 16384 fixed
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- clean compare 131072 fixed
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- pause compare 16384 fixed
 ```
 
 `compare` runs Skiff's framed TCP transport and selective UDP multicast
@@ -3124,10 +3132,10 @@ sockets. That is a test interface, with no extra runtime service.
 Run these pairs over the same sockets and budget:
 
 ```sh
-cargo run --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery full
-cargo run --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery no-retry-delay
-cargo run --release -p skiff-transport --example multicast_recovery -- credit-stall selective 1024 fixed full
-cargo run --release -p skiff-transport --example multicast_recovery -- credit-stall selective 1024 fixed no-credit-probe
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery full
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- pause selective 16384 recovery no-retry-delay
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- credit-stall selective 1024 fixed full
+cargo run --locked --release -p skiff-transport --example multicast_recovery -- credit-stall selective 1024 fixed no-credit-probe
 ```
 
 In single paired ARM64 Docker loopback runs:

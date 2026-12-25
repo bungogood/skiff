@@ -975,9 +975,7 @@ dependencies = [
  "lz4_flex",
  "pkg-config",
  "skiff-core",
- "skiff-storage",
  "socket2",
- "tempfile",
  "thiserror",
 ]
 

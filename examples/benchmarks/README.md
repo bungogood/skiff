@@ -49,18 +49,30 @@ the final-third apply rate for each trial. For durable claims, use real
 voters and real storage; the controller cannot infer durability from
 a runner's binary.
 
-## Component controls
+## Historical component controls
 
-Run these sequentially on the same host so they do not compete for CPU
-or storage. A component's isolated rate can rule out some explanations,
-but cannot predict the combined pipeline's rate.
+The three component probes are archived in Git at
+[`d091bed0728709278bf0d7887baa210d72b03ff6`](https://github.com/bungogood/skiff/tree/d091bed0728709278bf0d7887baa210d72b03ff6).
+From the current repository root, create a separate checkout so the
+probes use the matching libraries, toolchain, and `Cargo.lock`:
+
+```sh
+git worktree add --detach ../skiff-historical-experiments d091bed0728709278bf0d7887baa210d72b03ff6
+cd ../skiff-historical-experiments
+```
+
+Run the commands below from that checkout, sequentially on the same
+host so they do not compete for CPU or storage. Pass a directory on
+the filesystem under test to the WAL probes; `.` below means the
+checkout directory. These controls reproduce historical workloads.
+For current durable goodput, use the fixed-offer search above with
+real voters and disk storage.
 
 | Component | Control | What it establishes |
 | --- | --- | --- |
-| Command generation, append codec, follower core and no-op apply | `cargo run --release -p skiff-transport --example pipeline_probe -- 5` | Single-process rate for each stage on a shared 256-byte input pattern; follower durability is synthetic |
-| Synced WAL and post-sync decode | `cargo run --release -p skiff-storage --example wal_block_probe -- . opaque 256 216 30`; repeat with `reencode` | Three writers with identical stored bytes, without Raft or sockets |
-| UDP multicast and TCP transport | `cargo run --release -p skiff-transport --example multicast_recovery -- clean compare 300000 saturated` | Isolated loopback transport and simulated receiver progress, without the Raft codec, storage, or a real application |
-| Integrated cluster | Capacity search with real voters | Slowest-voter durable user rate, including drain and any interaction between stages |
+| Command generation, append codec, follower core and no-op apply | `cargo run --locked --release -p skiff-transport --example pipeline_probe -- 5` | Single-process rate for each stage on a shared 256-byte input pattern; follower durability is synthetic |
+| Synced WAL and post-sync decode | `cargo run --locked --release -p skiff-storage --example wal_block_probe -- . opaque 256 216 30`; repeat with `reencode` | Three writers with identical stored bytes, without Raft or sockets |
+| UDP multicast and TCP transport | `cargo run --locked --release -p skiff-transport --example multicast_recovery -- clean compare 300000 saturated` | Isolated loopback transport and simulated receiver progress, without the Raft codec, storage, or a real application |
 
 ### Combine one boundary at a time
 
