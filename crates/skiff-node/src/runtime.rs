@@ -29,6 +29,7 @@ const PACED_PRIORITY_REPAIRS: usize = PACED_SEND_BATCH / 4;
 const PACED_FRAME_OVERHEAD: usize = 70;
 const MAX_DEFERRED_RETRIES: u8 = 3;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
+const PACER_OVERDUE_WAIT: Duration = Duration::from_micros(20);
 const METRICS_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,6 +217,14 @@ struct UdpPacing {
 }
 
 impl UdpPacing {
+    fn until_send(&self, now: Instant) -> Duration {
+        // A send can become due during the receive or proposal turn. Recheck
+        // promptly, but leave a short wait if the socket is still blocked.
+        self.next_send
+            .checked_duration_since(now)
+            .unwrap_or(PACER_OVERDUE_WAIT)
+    }
+
     fn send_time(&self, bytes: usize, datagrams: usize) -> Duration {
         let wire_bytes = bytes + datagrams * (PACED_FRAME_OVERHEAD + self.datagram_overhead);
         let ns = (wire_bytes as u64 * 8_000).div_ceil(u64::from(self.megabits_per_second.get()));
@@ -548,9 +557,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             });
             if let Some(pacing) = &self.udp_pacing
                 && self.outbound.len() > self.urgent_outbound
-                && let Some(until_send) = pacing.next_send.checked_duration_since(Instant::now())
             {
-                wait = wait.min(until_send);
+                wait = wait.min(pacing.until_send(Instant::now()));
             }
             self.poll_storage(wait)?;
         }
@@ -1416,8 +1424,9 @@ mod tests {
     };
 
     use super::{
-        MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_PACED_OUTBOUND_BYTES, Outbound, OutboundKind,
-        PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
+        IDLE_SLEEP, MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_PACED_OUTBOUND_BYTES, Outbound,
+        OutboundKind, PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Runtime, RuntimeConfig,
+        TransportProfile,
     };
     use crate::telemetry::Telemetry;
 
@@ -1662,6 +1671,12 @@ mod tests {
         let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
         let pacing = runtime.udp_pacing.as_mut().unwrap();
         let scheduled = pacing.next_send;
+        let step = Duration::from_micros(100);
+        assert_eq!(
+            pacing.until_send(scheduled.checked_sub(step).unwrap()),
+            step
+        );
+        assert!(pacing.until_send(scheduled + step) < IDLE_SLEEP);
         let interval = pacing.send_time(32 * 1024, 32);
         let slightly_late = scheduled + interval / 4;
 
