@@ -958,7 +958,6 @@ dependencies = [
  "bytes",
  "crc32c",
  "libc",
- "lz4_flex",
  "skiff-core",
  "tempfile",
  "thiserror",

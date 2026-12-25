@@ -26,7 +26,6 @@ pub(super) struct Index {
     pub positions: BTreeMap<LogIndex, Position>,
     pub last: LogIndex,
     pub end: Position,
-    pub active_blocks: bool,
     pub revision: u64,
 }
 
@@ -35,7 +34,7 @@ impl Index {
         &self,
         directory: &Path,
         range: Range<LogIndex>,
-        mut visit: impl FnMut(Position, segment::BlockPosition, Entry),
+        mut visit: impl FnMut(Position, Entry),
     ) -> Result<(), Error> {
         if range.start == 0 || range.start > range.end || range.end - 1 > self.last {
             return Err(Error::InvalidRange {
@@ -57,17 +56,15 @@ impl Index {
         while position.segment <= self.end.segment {
             let path = segment::path(directory, position.segment);
             let mut file = File::open(&path)?;
-            let (limit, blocks) = if position.segment == self.end.segment {
-                (self.end.offset, self.active_blocks)
+            let limit = if position.segment == self.end.segment {
+                self.end.offset
             } else {
-                let header = segment::read_header(&mut file, &path)?;
-                (header.write_offset, header.blocks)
+                segment::read_header(&mut file, &path)?.write_offset
             };
             file.seek(SeekFrom::Start(position.offset))?;
             let mut reader = BufReader::new(file);
-            let mut records = segment::RecordReader::default();
             while position.offset < limit && index < range.end {
-                let record = records.read(&mut reader, &path, position.offset, limit, blocks)?;
+                let record = segment::read_record(&mut reader, &path, position.offset, limit)?;
                 let entry = record.entry;
                 if entry.index != index {
                     return Err(Error::corruption(
@@ -78,7 +75,7 @@ impl Index {
                 }
                 let bytes = entry.replication_bytes();
                 if index >= range.start {
-                    visit(position, record.block, entry);
+                    visit(position, entry);
                 }
                 index += 1;
                 position.offset = record.next;
@@ -137,7 +134,7 @@ impl LogHistory for Reader {
             .min(through.min(indexed.last).saturating_add(1));
         page.clear();
         let started = Instant::now();
-        let loaded = indexed.visit(&self.directory, start..end, |position, _, entry| {
+        let loaded = indexed.visit(&self.directory, start..end, |position, entry| {
             let byte_end = position.bytes_before + entry.replication_bytes();
             page.push(HistoryEntry { entry, byte_end });
         });

@@ -1,4 +1,3 @@
-mod block;
 pub(crate) mod format;
 pub(crate) mod history;
 mod segment;
@@ -19,7 +18,7 @@ use crc32c::crc32c_append;
 use skiff_core::{Entry, LogIndex};
 
 use crate::fs::{acquire_lock, duration_ns, sync_directory, sync_with_timing};
-use crate::{Config, Error, Stats, WalCompression};
+use crate::{Config, Error, Stats};
 
 use format::{
     HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SegmentHeader, encode_header_slot, encode_record,
@@ -42,19 +41,11 @@ pub struct SegmentedWal {
     index: Arc<RwLock<Index>>,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
     write_buffer: Vec<u8>,
-    blocks: Option<BlockBuffers>,
     batch_start: u64,
     batch_crc: u32,
     last_checkpoint_sync_ns: Option<u64>,
     poisoned: bool,
     stats: Stats,
-}
-
-#[derive(Default)]
-struct BlockBuffers {
-    plain: Vec<u8>,
-    scratch: block::CompressionScratch,
-    marks: Vec<(LogIndex, u64, u64)>,
 }
 
 impl SegmentedWal {
@@ -65,16 +56,12 @@ impl SegmentedWal {
     /// Returns an error when configuration is invalid, storage operations fail,
     /// or an existing segment fails format, checksum, or continuity validation.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<(Self, Vec<Entry>), Error> {
-        let wal = Self::open_indexed(directory, config, WalCompression::Off)?;
+        let wal = Self::open_indexed(directory, config)?;
         let entries = wal.entries(1..wal.durable_index.saturating_add(1))?;
         Ok((wal, entries))
     }
 
-    pub(crate) fn open_indexed(
-        directory: impl AsRef<Path>,
-        config: Config,
-        compression: WalCompression,
-    ) -> Result<Self, Error> {
+    pub(crate) fn open_indexed(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
         let config = config.validate()?;
         let directory = directory.as_ref().to_path_buf();
         fs::create_dir_all(&directory)?;
@@ -84,8 +71,7 @@ impl SegmentedWal {
 
         let mut segment_paths = segment::committed(&directory)?;
         segment_paths.sort_by_key(|(id, _)| *id);
-        let blocks = compression == WalCompression::Lz4;
-        let (active, index) = recover_index(&directory, config, &segment_paths, blocks)?;
+        let (active, index) = recover_index(&directory, config, &segment_paths)?;
         let last_index = index.last;
         let mut wal = Self {
             _lock_file: lock_file,
@@ -98,7 +84,6 @@ impl SegmentedWal {
             index: Arc::new(RwLock::new(index)),
             preparation: None,
             write_buffer: Vec::new(),
-            blocks: blocks.then(BlockBuffers::default),
             batch_crc: 0,
             last_checkpoint_sync_ns: None,
             poisoned: false,
@@ -116,7 +101,7 @@ impl SegmentedWal {
         self.index.read().map_err(|_| Error::Poisoned)?.visit(
             &self.directory,
             range,
-            |_, _, entry| entries.push(entry),
+            |_, entry| entries.push(entry),
         )?;
         Ok(entries)
     }
@@ -207,23 +192,12 @@ impl SegmentedWal {
         indexed.visit(
             &self.directory,
             entry.index..entry.index.saturating_add(1),
-            |position, block, _| cut = Some((position, block)),
+            |position, _| cut = Some(position),
         )?;
-        let (mut cut, block) = cut.expect("replacement index is present");
-        let offset = if block.prefix_entries == 0 {
-            cut.offset
-        } else {
-            block.end
-        };
-        let header = truncate::plan(&self.directory, cut.segment, offset, entry.index - 1)?;
-        let file = if block.prefix_entries == 0 {
-            truncate::publish(&self.directory, header)?
-        } else {
-            truncate::publish_block_cut(&self.directory, header, cut.offset, block.prefix_entries)?
-        };
-        cut.offset = offset;
+        let cut = cut.expect("replacement index is present");
+        let header = truncate::plan(&self.directory, cut.segment, cut.offset, entry.index - 1)?;
+        let file = truncate::publish(&self.directory, header)?;
         self.active = ActiveSegment {
-            blocks: header.blocks,
             id: header.id,
             first_index: header.first_index,
             file,
@@ -239,7 +213,6 @@ impl SegmentedWal {
             indexed.positions.insert(entry.index, cut);
         }
         indexed.end = cut;
-        indexed.active_blocks = header.blocks;
         indexed.last = self.last_index;
         indexed.revision += 1;
         drop(indexed);
@@ -249,9 +222,6 @@ impl SegmentedWal {
     }
 
     fn append_validated(&mut self, entries: &[Entry], mut bytes: u64) -> Result<(), Error> {
-        if self.blocks.is_some() {
-            return self.append_blocks(entries);
-        }
         let mut position = 0;
         while position < entries.len() {
             let available = self.config.segment_bytes - self.active.write_offset;
@@ -283,87 +253,6 @@ impl SegmentedWal {
             self.record_append(written, &entries[position..position + accepted])?;
             position += accepted;
             bytes -= written;
-        }
-        Ok(())
-    }
-
-    fn append_blocks(&mut self, entries: &[Entry]) -> Result<(), Error> {
-        let mut next = 0;
-        while next < entries.len() {
-            if !self.active.blocks {
-                self.rotate(entries[next].index)?;
-            }
-            let available = self.config.segment_bytes - self.active.write_offset;
-            let buffers = self.blocks.as_mut().expect("compression enabled");
-            self.write_buffer.clear();
-            buffers.marks.clear();
-            let start = next;
-            let mut logical_bytes = 0;
-            while next < entries.len() {
-                let index = entries[next].index;
-                let stride_left = usize::try_from(INDEX_STRIDE - index % INDEX_STRIDE)
-                    .expect("bounded index stride");
-                let block_start = next;
-                let output_offset = self.write_buffer.len() as u64;
-                let room = available - output_offset;
-                buffers.plain.clear();
-                let mut batch_logical_bytes = 0;
-                for entry in entries[next..].iter().take(stride_left) {
-                    let length = record_len(entry).expect("validated record");
-                    let Some(bytes) = buffers.plain.len().checked_add(length as usize) else {
-                        break;
-                    };
-                    if bytes as u64 > room
-                        || (next != block_start && bytes > block::MAX_EXPANDED_BYTES)
-                    {
-                        break;
-                    }
-                    let checksum = encode_record(entry, length, &mut buffers.plain);
-                    self.batch_crc = crc32c_append(self.batch_crc, &checksum.to_be_bytes());
-                    batch_logical_bytes += entry.replication_bytes();
-                    next += 1;
-                }
-                if next == block_start {
-                    break;
-                }
-                if index.is_multiple_of(INDEX_STRIDE) {
-                    buffers.marks.push((index, output_offset, logical_bytes));
-                }
-                block::append(
-                    &buffers.plain,
-                    u32::try_from(next - block_start).expect("bounded block"),
-                    &mut self.write_buffer,
-                    &mut buffers.scratch,
-                );
-                logical_bytes += batch_logical_bytes;
-            }
-            if next == start {
-                self.rotate(entries[next].index)?;
-                continue;
-            }
-            self.active.write_records(&self.write_buffer)?;
-            let written = self.write_buffer.len() as u64;
-            let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
-            let position = index.end;
-            for &(log_index, offset, bytes_before) in &buffers.marks {
-                index.positions.insert(
-                    log_index,
-                    Position {
-                        segment: position.segment,
-                        offset: position.offset + offset,
-                        bytes_before: position.bytes_before + bytes_before,
-                    },
-                );
-            }
-            index.end.offset += written;
-            index.end.bytes_before += logical_bytes;
-            self.active.write_offset += written;
-            self.last_index += (next - start) as u64;
-            self.stats.appended_entries += (next - start) as u64;
-            self.stats.appended_bytes += written;
-            index.last = self.last_index;
-            drop(index);
-            self.maybe_prepare_next();
         }
         Ok(())
     }
@@ -424,13 +313,11 @@ impl SegmentedWal {
             &self.directory,
             first_index,
             self.config.segment_bytes,
-            self.blocks.is_some(),
         )?;
         self.active = active;
         let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
         index.end.segment = self.active.id;
         index.end.offset = self.active.write_offset;
-        index.active_blocks = self.active.blocks;
         let end = index.end;
         index.positions.insert(first_index, end);
         drop(index);
@@ -453,7 +340,6 @@ impl SegmentedWal {
             )
         })?;
         Ok(SegmentHeader {
-            blocks: self.active.blocks,
             id: self.active.id,
             first_index: self.active.first_index,
             capacity: self.config.segment_bytes,
@@ -508,13 +394,11 @@ fn recover_index(
     directory: &Path,
     config: Config,
     paths: &[(u64, PathBuf)],
-    blocks: bool,
 ) -> Result<(ActiveSegment, Index), Error> {
     let mut index = Index {
         positions: BTreeMap::new(),
         last: 0,
         revision: 0,
-        active_blocks: blocks,
         end: Position {
             segment: 0,
             offset: SEGMENT_HEADER_BYTES,
@@ -523,7 +407,7 @@ fn recover_index(
     };
     if paths.is_empty() {
         let prepared = segment::prepare(directory, config.segment_bytes, 0)?;
-        let (active, _) = segment::activate(prepared, directory, 1, config.segment_bytes, blocks)?;
+        let (active, _) = segment::activate(prepared, directory, 1, config.segment_bytes)?;
         index.positions.insert(1, index.end);
         return Ok((active, index));
     }
@@ -564,11 +448,9 @@ fn recover_index(
             bytes_before: base + bytes,
         };
         if active {
-            index.active_blocks = header.blocks;
             let mut file = segment::reopen(path)?;
             segment::stabilize(&mut file, header)?;
             let active = ActiveSegment {
-                blocks: header.blocks,
                 id: header.id,
                 first_index: header.first_index,
                 file,
@@ -651,117 +533,6 @@ mod tests {
             .write_all(&encode_header_slot(header))
             .unwrap();
         wal.active.file.sync_data().unwrap();
-    }
-
-    #[test]
-    fn mixed_segments_keep_indexed_history_and_nominal_replication_offsets() {
-        let directory = tempdir().unwrap();
-        let config = Config {
-            segment_bytes: 8 * 1024,
-            ..config()
-        };
-        let entries: Vec<_> = (1..=1_500).map(|index| entry(index, 1)).collect();
-        {
-            let (mut wal, _) = SegmentedWal::open(directory.path(), config).unwrap();
-            wal.append_batch(&entries[..41]).unwrap();
-            wal.sync().unwrap();
-        }
-        {
-            let mut wal =
-                SegmentedWal::open_indexed(directory.path(), config, WalCompression::Lz4).unwrap();
-            wal.append_batch(&entries[41..]).unwrap();
-            assert!(wal.stats().rotations > 1);
-            assert!(wal.stats().appended_bytes < 1459 * 64 / 2);
-            assert_eq!(wal.entries(253..519).unwrap(), entries[252..518]);
-            let reader = wal.reader();
-            let last = skiff_core::LogHistory::read(&reader, 1_499, 1_500).unwrap();
-            assert_eq!(last.entry, entries[1498]);
-            assert_eq!(
-                last.byte_end,
-                entries[..1499].iter().map(Entry::replication_bytes).sum()
-            );
-            wal.sync().unwrap();
-        }
-        let (mut wal, recovered) = SegmentedWal::open(directory.path(), config).unwrap();
-        assert_eq!(recovered, entries);
-        let replacement = entry(764, 2);
-        wal.replace_suffix(&replacement).unwrap();
-        drop(wal);
-        let (_, recovered) = SegmentedWal::open(directory.path(), config).unwrap();
-        assert_eq!(recovered, [&entries[..763], &[replacement]].concat());
-    }
-
-    #[test]
-    fn incompressible_blocks_keep_the_plain_record_encoding() {
-        const COMMAND_BYTES: usize = 32 * 1024;
-        let directory = tempdir().unwrap();
-        let config = Config {
-            segment_bytes: 256 * 1024,
-            ..Config::default()
-        };
-        let mut random = 17_u64;
-        let entries: Vec<_> = (1..=4)
-            .map(|index| {
-                let mut command = Vec::with_capacity(COMMAND_BYTES);
-                for _ in 0..COMMAND_BYTES / size_of::<u64>() {
-                    random ^= random << 13;
-                    random ^= random >> 7;
-                    random ^= random << 17;
-                    command.extend_from_slice(&random.to_le_bytes());
-                }
-                Entry {
-                    index,
-                    term: 1,
-                    command: command.into(),
-                }
-            })
-            .collect();
-        let mut wal =
-            SegmentedWal::open_indexed(directory.path(), config, WalCompression::Lz4).unwrap();
-        wal.append_batch(&entries).unwrap();
-        assert_eq!(
-            wal.stats().appended_bytes,
-            4 * u64::from(wal_record_bytes(COMMAND_BYTES).unwrap())
-        );
-        wal.sync().unwrap();
-        drop(wal);
-        let (_, recovered) = SegmentedWal::open(directory.path(), config).unwrap();
-        assert_eq!(recovered, entries);
-    }
-
-    #[test]
-    fn compressed_checkpoint_recovers_previous_prefix_if_header_or_payload_is_torn() {
-        for corrupt_at in [None, Some(8), Some(block::HEADER_BYTES as u64)] {
-            let directory = tempdir().unwrap();
-            let config = config();
-            let mut wal =
-                SegmentedWal::open_indexed(directory.path(), config, WalCompression::Lz4).unwrap();
-            let entries: Vec<_> = (1..=100).map(|index| entry(index, 1)).collect();
-            wal.append_batch(&entries[..10]).unwrap();
-            assert_eq!(wal.sync().unwrap(), 10);
-            wal.append_batch(&entries[10..]).unwrap();
-            let checkpoint = wal.next_checkpoint_header().unwrap();
-            if let Some(at) = corrupt_at {
-                wal.active
-                    .file
-                    .seek(SeekFrom::Start(checkpoint.batch_start + at))
-                    .unwrap();
-                wal.active.file.write_all(&[0xff]).unwrap();
-            }
-            persist_image_header(&mut wal, checkpoint);
-            drop(wal);
-
-            let mut wal =
-                SegmentedWal::open_indexed(directory.path(), config, WalCompression::Lz4).unwrap();
-            let expected = if corrupt_at.is_none() { 100 } else { 10 };
-            assert_eq!(wal.durable_index(), expected);
-            assert_eq!(
-                wal.entries(1..expected.saturating_add(1)).unwrap(),
-                entries[..usize::try_from(expected).unwrap()]
-            );
-            wal.append_batch(&[entry(expected + 1, 2)]).unwrap();
-            assert_eq!(wal.sync().unwrap(), expected + 1);
-        }
     }
 
     #[test]
