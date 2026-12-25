@@ -50,7 +50,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 WriterLimits {
                     queue_bytes: config.performance.wal_queue_bytes.get(),
                     group_bytes: config.performance.wal_group_bytes.get(),
-                    batch_submissions: config.performance.wal_batch_submissions,
                 },
                 Duration::from_micros(config.performance.wal_group_delay_us),
             )?;

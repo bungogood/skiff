@@ -1067,7 +1067,6 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
             WriterLimits {
                 queue_bytes: max_wal_record_bytes() + record_bytes(96),
                 group_bytes: max_wal_record_bytes(),
-                batch_submissions: true,
             },
             Duration::ZERO,
         )
@@ -1170,7 +1169,6 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
                 WriterLimits {
                     queue_bytes: max_wal_record_bytes() + (QUEUE_ENTRIES - 1) * record,
                     group_bytes: GROUP_ENTRIES * record,
-                    batch_submissions: true,
                 },
                 Duration::ZERO,
             )

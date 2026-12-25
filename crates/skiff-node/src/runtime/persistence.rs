@@ -18,7 +18,6 @@ const LAB_LOG_ENTRIES: LogIndex = 262_144;
 pub(crate) struct WriterLimits {
     pub(crate) queue_bytes: usize,
     pub(crate) group_bytes: usize,
-    pub(crate) batch_submissions: bool,
 }
 
 pub(crate) fn max_wal_record_bytes() -> usize {
@@ -308,7 +307,6 @@ pub(crate) struct Writer {
     requests: Sender<Request>,
     completions: Receiver<Result<Completion, RuntimeError>>,
     staged: Vec<QueuedWrite>,
-    batch_submissions: bool,
     pending: usize,
     pending_bytes: usize,
     byte_headroom_limit: usize,
@@ -370,7 +368,6 @@ impl Writer {
             requests,
             completions,
             staged: Vec::new(),
-            batch_submissions: limits.batch_submissions,
             pending: 0,
             pending_bytes: 0,
             byte_headroom_limit,
@@ -398,7 +395,10 @@ impl Persistence for Writer {
         let barrier = write.is_barrier();
         let bytes = write.bytes();
         let queued = QueuedWrite { write, bytes };
-        if self.batch_submissions && !barrier {
+        if barrier {
+            self.flush()?;
+            self.send_request(Request::One(queued))?;
+        } else {
             if self.staged.is_empty() {
                 self.staged.reserve_exact(SUBMISSION_BATCH);
             }
@@ -406,11 +406,6 @@ impl Persistence for Writer {
             if self.staged.len() == SUBMISSION_BATCH {
                 self.flush()?;
             }
-        } else {
-            if barrier {
-                self.flush()?;
-            }
-            self.send_request(Request::One(queued))?;
         }
         self.pending += 1;
         self.pending_bytes += bytes;
@@ -544,7 +539,6 @@ mod tests {
             WriterLimits {
                 queue_bytes: max_wal_record_bytes() + 128,
                 group_bytes: 112,
-                batch_submissions: true,
             },
             Duration::from_secs(30),
         )
@@ -599,7 +593,6 @@ mod tests {
             WriterLimits {
                 queue_bytes: 4096,
                 group_bytes: 4096,
-                batch_submissions: true,
             },
             Duration::from_secs(30),
         )
