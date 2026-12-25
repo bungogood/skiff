@@ -971,9 +971,11 @@ drop burst. This isolates waste from the premature probe in
 this pair; it does not identify the trigger in every slow run.
 [Resolved-send watermark with fake storage](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-venera-1798079246-pause-fake-sent-1600000ps-60s-drain%2Fskiff-node&var-window=5s&from=1798079246032&to=1798079309242).
 
-### Multicast live and TCP repair
+### Retired comparison: multicast live and TCP repair
 
-The hybrid is a separate transport mode:
+The hybrid results below used `udp-multicast-tcp`, available at `d091bed`.
+Current builds use `udp-multicast` for one-copy live traffic with UDP repair,
+or `tcp` for point-to-point traffic. The historical config was:
 
 ```toml
 [transport]

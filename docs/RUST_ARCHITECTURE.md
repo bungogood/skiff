@@ -1479,8 +1479,9 @@ Use `mode = "udp-multicast"` in `[transport]` for multicast on a private
 network, or `mode = "tcp"` for point-to-point replication. Both run the
 same Raft and payload code. Plain multicast defaults to selective recovery;
 an explicitly configured second repair group retains its periodic default.
-The loopback example still defaults to UDP unicast. The alternate repair
-policies and hybrid transport remain available for existing comparisons.
+The loopback example still defaults to UDP unicast. The alternate UDP repair
+policies remain available for comparisons. The former `udp-multicast-tcp`
+experiment is available in commit `d091bed`.
 QUIC is not implemented.
 
 Set `storage` at the top level of each node's TOML:

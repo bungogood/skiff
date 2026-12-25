@@ -85,15 +85,8 @@ fn run_node(
         MulticastRepair::SelectiveDirected => node.with_multicast_selective_repair(true),
         MulticastRepair::SelectiveRecovery => node.with_multicast_recovery_hold(),
     };
-    let tcp_repair = open_tcp_repair(&config, peers.values().copied())?;
-    if tcp_repair.is_some() {
-        node = node.with_multicast_tcp_recovery();
-    }
-    let profile_name = tcp_repair
-        .as_ref()
-        .map_or(profile.as_str(), |_| "udp-multicast-tcp");
     let storage_mode = config.storage.as_str();
-    let telemetry = Telemetry::from_env(config.node_id, profile_name, storage_mode)?;
+    let telemetry = Telemetry::from_env(config.node_id, profile.as_str(), storage_mode)?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::with_application(
         node,
@@ -110,9 +103,6 @@ fn run_node(
         telemetry.clone(),
         BlockApplication::default(),
     )?;
-    if let Some(tcp_repair) = tcp_repair {
-        runtime = runtime.with_tcp_repair(tcp_repair);
-    }
     if let Some(rate) = config.performance.udp_pace_mbps {
         runtime = runtime.with_udp_pacing(
             rate,
@@ -168,17 +158,6 @@ fn finish_run(
     }
 }
 
-fn open_tcp_repair(
-    config: &NodeConfig,
-    peers: impl IntoIterator<Item = SocketAddr>,
-) -> Result<Option<TcpTransport>, skiff_transport::Error> {
-    if let Transport::UdpMulticastTcp { interface, .. } = config.transport {
-        TcpTransport::bind((interface, config.bind.port()).into(), peers).map(Some)
-    } else {
-        Ok(None)
-    }
-}
-
 fn open_transport(
     config: &NodeConfig,
     peers: impl IntoIterator<Item = SocketAddr>,
@@ -195,15 +174,12 @@ fn open_transport(
             UdpTransport::bind(config.bind)?,
         ),
         Transport::UdpMulticast {
-            group, interface, ..
-        }
-        | Transport::UdpMulticastTcp { group, interface } => {
+            group,
+            interface,
+            repair,
+        } => {
             let mut transport = UdpTransport::bind_multicast_v4(config.bind, group, interface)?;
-            if let Transport::UdpMulticast {
-                repair: Some(repair),
-                ..
-            } = config.transport
-            {
+            if let Some(repair) = repair {
                 transport = transport.with_repair_multicast(repair.group, repair.interface)?;
             }
             (

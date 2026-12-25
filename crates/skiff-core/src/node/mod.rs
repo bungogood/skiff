@@ -115,15 +115,6 @@ impl Node {
         self
     }
 
-    /// Emits every selective gap repair as a peer-specific send.
-    #[must_use]
-    pub fn with_multicast_tcp_recovery(mut self) -> Self {
-        self.multicast
-            .get_or_insert_with(LiveStream::default)
-            .repair = MulticastRepairPolicy::Tcp;
-        self
-    }
-
     #[must_use]
     pub fn multicast_selective_repair(&self) -> bool {
         self.multicast.as_ref().is_some_and(LiveStream::selective)

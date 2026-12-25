@@ -11,7 +11,7 @@ use skiff_transport::protocol::{
     self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES, WireDomain,
 };
 use skiff_transport::{
-    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, TcpTransport,
+    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
 
 use crate::telemetry::Telemetry;
@@ -253,11 +253,6 @@ enum AppendRoute {
 
 type AppendReply = (NodeId, Message);
 
-struct TcpRepair {
-    transport: TcpTransport,
-    prefer_read: bool,
-}
-
 pub(crate) struct Runtime<
     T: DatagramTransport,
     S: Persistence,
@@ -265,7 +260,6 @@ pub(crate) struct Runtime<
 > {
     node: Node,
     transport: T,
-    tcp_repair: Option<TcpRepair>,
     storage: S,
     wire_domain: WireDomain,
     peers: BTreeMap<NodeId, SocketAddr>,
@@ -274,7 +268,6 @@ pub(crate) struct Runtime<
     repair_group: Option<SocketAddr>,
     application: A,
     inbound: VecDeque<ReceivedDatagram>,
-    inbound_tcp_repair: bool,
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
     submitted_log: Option<Event>,
@@ -363,7 +356,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut runtime = Self {
             node,
             transport,
-            tcp_repair: None,
             storage,
             wire_domain,
             peers,
@@ -372,7 +364,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             repair_group: None,
             application,
             inbound: VecDeque::new(),
-            inbound_tcp_repair: false,
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
             submitted_log: None,
@@ -409,14 +400,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             catch_up,
             deferred_retries: 0,
             priority_repairs_sent: 0,
-        });
-        self
-    }
-
-    pub(crate) fn with_tcp_repair(mut self, transport: TcpTransport) -> Self {
-        self.tcp_repair = Some(TcpRepair {
-            transport,
-            prefer_read: false,
         });
         self
     }
@@ -609,7 +592,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.malformed_datagram();
                 continue;
             };
-            if primary_source.is_none() || self.inbound_tcp_repair {
+            if primary_source.is_none() {
                 let Message::AppendEntries { entry: Some(_), .. } = &message else {
                     self.inbound_appends.clear();
                     self.telemetry.malformed_datagram();
@@ -649,32 +632,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_inbound(&mut self) -> Result<(), RuntimeError> {
-        let udp = &mut self.transport as &mut dyn DatagramTransport;
-        let poll =
-            |transport: &mut dyn DatagramTransport, inbound: &mut VecDeque<_>| match transport
-                .try_receive_into(RECEIVE_BATCH, MAX_DATAGRAM_BYTES, inbound)
-            {
-                Ok(()) | Err(TransportError::WouldBlock) => Ok(()),
-                Err(error) => Err(RuntimeError::new(format!("receive failed: {error}"))),
-            };
-        self.inbound_tcp_repair = false;
-        let Some(tcp) = self.tcp_repair.as_mut() else {
-            return poll(udp, &mut self.inbound);
-        };
-        // Bound each turn and alternate first choice so a repair stream
-        // cannot starve live traffic or Raft control.
-        tcp.prefer_read = !tcp.prefer_read;
-        let prefer_tcp = tcp.prefer_read;
-        let tcp = &mut tcp.transport as &mut dyn DatagramTransport;
-        let (first, second) = if prefer_tcp { (tcp, udp) } else { (udp, tcp) };
-        poll(first, &mut self.inbound)?;
-        if self.inbound.is_empty() {
-            poll(second, &mut self.inbound)?;
-            self.inbound_tcp_repair = !prefer_tcp;
-        } else {
-            self.inbound_tcp_repair = prefer_tcp;
+        match self
+            .transport
+            .try_receive_into(RECEIVE_BATCH, MAX_DATAGRAM_BYTES, &mut self.inbound)
+        {
+            Ok(()) | Err(TransportError::WouldBlock) => Ok(()),
+            Err(error) => Err(RuntimeError::new(format!("receive failed: {error}"))),
         }
-        Ok(())
     }
 
     fn receive_message(
@@ -1113,24 +1077,21 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             } else {
                 self.outbound.len()
             };
-            let (start, sent) = self.handoff_outbound(count)?;
+            let sent = self.handoff_outbound(count)?;
             if sent == 0 {
                 return Ok(());
             }
             let observe = self.telemetry.enabled();
             let (mut sent_bytes, mut logical_deliveries) = (0, 0);
             let (mut live_bytes, mut gap_bytes, mut replay_bytes) = (0, 0, 0);
-            let (mut udp_repair_bytes, mut tcp_repair_bytes) = (0, 0);
-            for outbound in self.outbound.range(start..start + sent) {
+            let mut udp_repair_bytes = 0;
+            for outbound in self.outbound.range(..sent) {
                 let bytes = outbound.frame.len();
                 sent_bytes += bytes;
                 logical_deliveries += outbound.logical_deliveries;
                 if observe {
                     match outbound.kind {
                         OutboundKind::MulticastLive => live_bytes += bytes,
-                        _ if self.tcp_repair.is_some() && outbound.directed_repair() => {
-                            tcp_repair_bytes += bytes;
-                        }
                         _ if multicast && outbound.directed_repair() => {
                             udp_repair_bytes += bytes;
                         }
@@ -1147,12 +1108,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 gap_bytes,
                 replay_bytes,
                 udp_repair_bytes,
-                tcp_repair_bytes,
             );
             if self.telemetry.enabled()
                 && let Some(queued_at) = self
                     .outbound
-                    .range(start..start + sent)
+                    .range(..sent)
                     .filter_map(|frame| frame.queued_at)
                     .min()
             {
@@ -1163,7 +1123,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.telemetry
                         .paced_send_lateness(now.saturating_duration_since(pacing.next_send));
                 }
-                let repairs = sent.min(self.priority_repair_outbound.saturating_sub(start));
+                let repairs = sent.min(self.priority_repair_outbound);
                 self.priority_repair_outbound -= repairs;
                 if repairs != 0 {
                     self.telemetry.priority_repairs_sent(repairs);
@@ -1174,7 +1134,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     pacing.priority_repairs_sent += repairs;
                 }
             }
-            self.retire_sent(start, sent);
+            self.retire_sent(sent);
             if sending_urgent {
                 self.urgent_outbound -= sent;
             } else if let Some(pacing) = &mut self.udp_pacing {
@@ -1197,45 +1157,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(())
     }
 
-    fn handoff_outbound(&mut self, count: usize) -> Result<(usize, usize), RuntimeError> {
-        let mut start = 0;
-        let mut count = count.min(self.outbound.len());
-        if let Some(tcp) = &mut self.tcp_repair {
-            let repairs = self
-                .outbound
-                .iter()
-                .take_while(|item| item.directed_repair())
-                .count();
-            if repairs != 0 {
-                let batch = Self::outbound_datagrams(&self.outbound, 0, repairs.min(count));
-                let sent = tcp
-                    .transport
-                    .try_send_backpressured(&batch)
-                    .map_err(|error| {
-                        RuntimeError::new(format!("TCP repair send failed: {error}"))
-                    })?;
-                if sent != 0 {
-                    return Ok((0, sent));
-                }
-                // TCP backpressure must not block the UDP lane. Both
-                // transports are still charged to the same pacer.
-                start = repairs;
-            }
-            count = self
-                .outbound
-                .iter()
-                .skip(start)
-                .take(count)
-                .take_while(|item| !item.directed_repair())
-                .count();
-        }
-        if count == 0 {
-            return Ok((0, 0));
-        }
-        let batch = Self::outbound_datagrams(&self.outbound, start, count);
+    fn handoff_outbound(&mut self, count: usize) -> Result<usize, RuntimeError> {
+        let batch: Vec<_> = self
+            .outbound
+            .range(..count.min(self.outbound.len()))
+            .map(|item| Datagram {
+                destination: item.destination,
+                bytes: &item.frame,
+            })
+            .collect();
         match self.transport.try_send(&batch) {
-            Err(TransportError::WouldBlock) => Ok((start, 0)),
-            Ok(sent) if sent <= count => Ok((start, sent)),
+            Err(TransportError::WouldBlock) => Ok(0),
+            Ok(sent) if sent <= batch.len() => Ok(sent),
             Ok(_) => Err(RuntimeError::new(
                 "transport returned an invalid send count",
             )),
@@ -1243,26 +1176,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
     }
 
-    fn outbound_datagrams(
-        outbound: &VecDeque<Outbound>,
-        start: usize,
-        count: usize,
-    ) -> Vec<Datagram<'_>> {
-        outbound
-            .range(start..start + count)
-            .map(|item| Datagram {
-                destination: item.destination,
-                bytes: &item.frame,
-            })
-            .collect()
-    }
-
-    fn retire_sent(&mut self, start: usize, sent: usize) {
-        for outbound in self.outbound.drain(start..start + sent) {
+    fn retire_sent(&mut self, sent: usize) {
+        for outbound in self.outbound.drain(..sent) {
             if let Some(range) = outbound.append_range {
                 if outbound.kind == OutboundKind::MulticastLive {
                     self.node.live_send_resolved(range.term, range.through);
-                } else if self.tcp_repair.is_none() || !outbound.directed_repair() {
+                } else {
                     let peer = self.sources.get(&outbound.destination).copied();
                     self.node
                         .repair_handed_off(range.term, peer, range.first, range.through);

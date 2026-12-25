@@ -141,7 +141,6 @@ pub(super) enum MulticastRepairPolicy {
     Selective,
     Directed,
     RecoveryHold,
-    Tcp,
 }
 
 #[derive(Debug, Default)]
@@ -161,11 +160,7 @@ impl LiveStream {
     }
 
     pub(super) fn hold_for_recovery(&self) -> bool {
-        [
-            MulticastRepairPolicy::RecoveryHold,
-            MulticastRepairPolicy::Tcp,
-        ]
-        .contains(&self.repair)
+        self.repair == MulticastRepairPolicy::RecoveryHold
     }
 
     fn sent_through(&self) -> LogIndex {
@@ -801,19 +796,7 @@ impl Node {
             let Some(&(_, _, peer)) = demand.next() else {
                 continue;
             };
-            if live.repair == MulticastRepairPolicy::Tcp {
-                for index in (after + 1)..=through {
-                    let message = Self::append_message(log, term, index - 1, Some(index));
-                    for recipient in
-                        core::iter::once(peer).chain(demand.clone().map(|&(_, _, id)| id))
-                    {
-                        effects.push(Effect::Send {
-                            recipient,
-                            message: message.clone(),
-                        });
-                    }
-                }
-            } else if demand.next().is_some() {
+            if demand.next().is_some() {
                 Self::emit_multicast_ranges(log, term, live, &mut [(after, through)], effects);
             } else {
                 Self::emit_appends(log, term, peer, after, through, effects);
@@ -1091,7 +1074,7 @@ impl Node {
                     }
                     let through = progress.eligible(&self.log, available, window, bytes);
                     if let Some((after, through)) = progress.plan_appends(through, mode) {
-                        if after == through || live.repair == MulticastRepairPolicy::Tcp {
+                        if after == through {
                             Self::emit_appends(&self.log, term, peer, after, through, effects);
                         } else {
                             ranges.push((after, through));
@@ -1177,7 +1160,6 @@ impl Node {
             if let Some((after, through)) = progress.plan_appends(through, mode) {
                 if let Some(live) = &mut self.multicast
                     && after < through
-                    && live.repair != MulticastRepairPolicy::Tcp
                 {
                     Self::emit_multicast_ranges(
                         &self.log,

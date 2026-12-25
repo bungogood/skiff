@@ -66,10 +66,6 @@ pub(crate) enum Transport {
         interface: Ipv4Addr,
         repair: Option<RepairMulticast>,
     },
-    UdpMulticastTcp {
-        group: SocketAddrV4,
-        interface: Ipv4Addr,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -93,7 +89,6 @@ impl Transport {
                 interface,
                 repair,
             } => Some((group, interface, repair)),
-            Self::UdpMulticastTcp { group, interface } => Some((group, interface, None)),
             Self::UdpUnicast {} | Self::Tcp {} => None,
         }
     }
