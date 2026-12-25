@@ -2483,6 +2483,20 @@ CPU-s versus 96.7–97.1.
 Grafana: [64-byte overload](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158739-opaque-command-width-followup-64-819200000-2-12800000ps-60s-drain%2Fskiff-node&from=1798158739000&to=1798158803000),
 [512-byte confirmed](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158804-opaque-command-width-followup-512-819200000-2-1600000ps-60s-drain%2Fskiff-node&from=1798158804000&to=1798158866000).
 
+The 512-byte capacity search confirmed an 844.8 MB/s
+offer twice: 836.75–839.98 MB/s including drain
+(6.69–6.72 Gb/s), with 0.34–0.58 s of drain and
+98.9–99.6% of the offer applied during the final
+third. At 870.4 MB/s offered, final-third apply fell
+to 96.4% and drain grew to 1.72 s. All five trials
+reached full apply with no UDP drops. In the sampled
+844.8–947.2 MB/s trials, the median sender queue
+remained empty, mean leader handoff age was about
+80 µs, and the shared NVMe wrote 1.21 GB/s.
+
+Grafana: [844.8 MB/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798159177-opaque-command-width-512-capacity-1798158913755635317-5-1650000ps-60s-drain%2Fskiff-node&from=1798159177000&to=1798159240000),
+[870.4 MB/s overload](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798159113-opaque-command-width-512-capacity-1798158913755635317-4-1700000ps-60s-drain%2Fskiff-node&from=1798159113000&to=1798159177000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
