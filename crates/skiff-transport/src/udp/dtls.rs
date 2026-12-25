@@ -153,7 +153,6 @@ impl DtlsUdp {
                     engine,
                     connected: false,
                     pinned: false,
-                    next_timeout: now,
                     last_authenticated: now,
                     next_ping: now,
                 });
@@ -161,7 +160,9 @@ impl DtlsUdp {
             let Some(session) = &mut peer.session else {
                 continue;
             };
-            if now >= session.next_timeout && session.engine.handle_timeout(now).is_err()
+            // dimpl uses this call to update the clock for incoming records,
+            // even when its next retransmission timer is still in the future.
+            if session.engine.handle_timeout(now).is_err()
                 || now >= session.next_ping
                     && session.authorized()
                     && !session.announce(self.group.as_ref(), now)
@@ -428,7 +429,6 @@ struct Session {
     engine: Dtls,
     connected: bool,
     pinned: bool,
-    next_timeout: Instant,
     last_authenticated: Instant,
     next_ping: Instant,
 }
@@ -481,10 +481,7 @@ impl Session {
                     self.last_authenticated = now;
                     application(self.connected, self.pinned, data)?;
                 }
-                Output::Timeout(next) => {
-                    self.next_timeout = next;
-                    return Ok(true);
-                }
+                Output::Timeout(_) => return Ok(true),
                 Output::CloseNotify | Output::BufferTooSmall { .. } => return Ok(false),
                 _ => {}
             }
