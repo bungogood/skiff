@@ -533,7 +533,6 @@ wal_queue_bytes = 262144
 wal_group_bytes = 65536
 replication_window = 32768
 wal_group_delay_us = 0
-wal_batch_submissions = false
 ```
 
 For IPv4 UDP on a 1450-byte IP MTU, set `append_frame_bytes = 1422` on
@@ -576,8 +575,7 @@ full receive batch and has room for more writes, it polls again without a
 Remove `wal_prepare_ahead`, `wal_queue_entries`, and `wal_group_entries` from
 older configs. The single ordered writer uses the WAL byte budgets.
 
-Set `wal_batch_submissions = true` to send up to 64 consecutive writes as one
-runtime-to-writer queue item. The runtime flushes partial submissions at the
+The runtime sends up to 64 consecutive writes as one queue item. It flushes partial submissions at the
 end of each receive or proposal turn, before polling storage, and before a
 barrier. This does not add a timer or change the WAL group limits, and staged
 entries consume the same writer credits as queued entries.
@@ -784,8 +782,8 @@ Each multicast data or repair frame is charged once at the sender,
 regardless of how many followers receive it.
 The runtime releases up to 32 frames per paced batch. Votes, ACKs,
 receipts and gap requests don't wait behind a paced batch. Pacing is off
-by default. The paced queue is bounded at 32 MiB and 32,768 frames;
-overflow is counted in `skiff.network.paced_queue.drops` and recovered
+by default. The paced queue charges encoded bytes plus queue metadata
+against a 32 MiB budget. Overflow is counted in `skiff.network.paced_queue.drops` and recovered
 through ordinary Raft retries.
 
 The UDP pacer preserves its schedule after a slightly late wake. Each

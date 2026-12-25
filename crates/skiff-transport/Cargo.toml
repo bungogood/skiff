@@ -17,7 +17,6 @@ pkg-config = { version = "0.3", optional = true }
 bytes = { workspace = true, features = ["std"] }
 crc32c.workspace = true
 libc.workspace = true
-lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 skiff-core = { path = "../skiff-core" }
 socket2.workspace = true
 thiserror.workspace = true

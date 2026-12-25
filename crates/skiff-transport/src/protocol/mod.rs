@@ -19,7 +19,7 @@ pub const MAX_DATAGRAM_BYTES: usize = 1452;
 pub const APPEND_OVERHEAD_BYTES: usize = COMMON_BYTES + 4 * INDEX_BYTES;
 /// Maximum command size when one entry occupies a complete datagram.
 pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
-/// Minimum configurable frame limit, including the legacy compressed batch header.
+/// Minimum configurable frame limit, allowing for the largest batch header and a command length.
 pub const MIN_APPEND_FRAME_BYTES: usize = BATCH_OVERHEAD + INDEX_BYTES + LENGTH_BYTES;
 
 const MAGIC: &[u8; 4] = b"SKIF";
@@ -50,8 +50,6 @@ const CRC_BYTES: usize = size_of::<u32>();
 const COMMON_BYTES: usize = TAG_BYTES + INDEX_BYTES + CRC_BYTES;
 const LENGTH_BYTES: usize = size_of::<u16>();
 const BATCH_OVERHEAD: usize = COMMON_BYTES + 3 * INDEX_BYTES + LENGTH_BYTES;
-const COMPRESSED_FLAG: u8 = 0x80;
-const MAX_EXPANDED_FRAME_BYTES: usize = 6 * MAX_DATAGRAM_BYTES;
 // Equal-size empty commands take no payload bytes; bound decode work separately.
 const MAX_BATCH_ENTRIES: u16 = 256;
 
@@ -439,59 +437,29 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
 /// Returns an error for an invalid version, kind, size, checksum, or message body.
 pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
     let mut rest = VecDeque::new();
-    let first = decode_packet_into(frame, &mut rest)?;
+    let first = decode_packet_in(frame, &mut rest, WireDomain::Disk)?;
     Ok((first, rest.into()))
 }
 
-/// Decodes a packet, reusing the caller's buffer for the remaining appends.
+/// Decodes a packet in the expected storage domain, reusing the caller's buffer
+/// for the remaining appends.
 ///
 /// # Errors
 ///
-/// Returns an error for malformed frames, leaving `rest` empty.
-pub fn decode_packet_into(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
-    decode_packet_with(frame, rest, true, WireDomain::Disk)
-}
-
-/// Decodes a packet carrying opaque append bytes without wire decompression.
-///
-/// # Errors
-///
-/// Returns an error for malformed or wire-compressed frames, leaving `rest` empty.
-pub fn decode_plain_packet_into(
+/// Returns an error for malformed frames or frames from another storage domain,
+/// leaving `rest` empty.
+pub fn decode_packet_in(
     frame: Frame,
     rest: &mut VecDeque<Message>,
-) -> Result<Message, Error> {
-    decode_plain_packet_in(frame, rest, WireDomain::Disk)
-}
-
-/// Decodes an opaque packet only if it belongs to the expected storage domain.
-///
-/// # Errors
-///
-/// Returns the same errors as [`decode_plain_packet_into`], including an
-/// identity error for another storage domain.
-pub fn decode_plain_packet_in(
-    frame: Frame,
-    rest: &mut VecDeque<Message>,
-    domain: WireDomain,
-) -> Result<Message, Error> {
-    decode_packet_with(frame, rest, false, domain)
-}
-
-fn decode_packet_with(
-    frame: Frame,
-    rest: &mut VecDeque<Message>,
-    allow_compression: bool,
     domain: WireDomain,
 ) -> Result<Message, Error> {
     rest.clear();
-    decode_packet_inner(frame, rest, allow_compression, domain).inspect_err(|_| rest.clear())
+    decode_packet_inner(frame, rest, domain).inspect_err(|_| rest.clear())
 }
 
 fn decode_packet_inner(
     frame: Frame,
     rest: &mut VecDeque<Message>,
-    allow_compression: bool,
     domain: WireDomain,
 ) -> Result<Message, Error> {
     let bytes = frame.as_ref();
@@ -506,42 +474,14 @@ fn decode_packet_inner(
         return Err(Error::Checksum);
     }
     let kind = bytes[TAG_BYTES - 1];
-    let (inherited, variable) = match kind & !COMPRESSED_FLAG {
+    let (inherited, variable) = match kind {
         DATA_BATCH_CURRENT_FIXED => (false, false),
         DATA_BATCH_CURRENT_VARIABLE => (false, true),
         DATA_BATCH_INHERITED_FIXED => (true, false),
         DATA_BATCH_INHERITED_VARIABLE => (true, true),
         _ => return decode_single(frame, kind, payload_end),
     };
-    if kind & COMPRESSED_FLAG == 0 {
-        decode_batch(&frame, payload_end, inherited, variable, rest)
-    } else if allow_compression {
-        let expanded = unpack_legacy_batch(&bytes[..payload_end], inherited)?;
-        decode_batch(&expanded, expanded.len(), inherited, variable, rest)
-    } else {
-        Err(Error::InvalidFields)
-    }
-}
-
-fn unpack_legacy_batch(bytes: &[u8], inherited: bool) -> Result<Frame, Error> {
-    let header_len = batch_header_len(inherited);
-    if bytes.len() < header_len + LENGTH_BYTES {
-        return Err(Error::InvalidLength);
-    }
-    let (header, mut compressed) = bytes.split_at(header_len);
-    let expanded = usize::from(compressed.get_u16());
-    if expanded == 0 || header_len + expanded + CRC_BYTES > MAX_EXPANDED_FRAME_BYTES {
-        return Err(Error::InvalidLength);
-    }
-    let mut plain = Vec::with_capacity(header_len + expanded);
-    plain.extend_from_slice(header);
-    plain.resize(header_len + expanded, 0);
-    let decoded = lz4_flex::block::decompress_into(compressed, &mut plain[header_len..])
-        .map_err(|_| Error::InvalidFields)?;
-    if decoded != expanded {
-        return Err(Error::InvalidLength);
-    }
-    Ok(plain.into())
+    decode_batch(&frame, payload_end, inherited, variable, rest)
 }
 
 fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, Error> {

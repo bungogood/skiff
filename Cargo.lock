@@ -972,7 +972,6 @@ dependencies = [
  "cc",
  "crc32c",
  "libc",
- "lz4_flex",
  "pkg-config",
  "skiff-core",
  "socket2",

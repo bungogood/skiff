@@ -25,10 +25,8 @@ pub(crate) use persistence::{
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
 const PROPOSAL_BATCH: usize = 256;
-const MAX_OUTBOUND_DATAGRAMS: usize = 1024;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PACED_OUTBOUND_DATAGRAMS: usize = 32_768;
 const PACED_SEND_BATCH: usize = 32;
 const PACED_PRIORITY_REPAIRS: usize = PACED_SEND_BATCH / 4;
 const PACED_FRAME_OVERHEAD: usize = 70;
@@ -197,6 +195,11 @@ impl OutboundKind {
 }
 
 impl Outbound {
+    // Charge every queued destination, even if encoding shares its frame.
+    const fn queued_bytes(frame_bytes: usize, frames: usize) -> usize {
+        frame_bytes.saturating_add(frames.saturating_mul(size_of::<Self>()))
+    }
+
     fn directed_repair(&self) -> bool {
         (self.kind == OutboundKind::GapRepair || self.kind == OutboundKind::Append)
             && !self.destination.ip().is_multicast()
@@ -574,7 +577,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.unauthenticated_datagram();
                 continue;
             };
-            let Ok(message) = protocol::decode_plain_packet_in(
+            let Ok(message) = protocol::decode_packet_in(
                 datagram.bytes,
                 &mut self.inbound_appends,
                 self.wire_domain,
@@ -1200,7 +1203,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     < PACED_PRIORITY_REPAIRS
             });
         let queued_at = self.telemetry.enabled().then(Instant::now);
-        let (max_datagrams, max_bytes) = if self.udp_pacing.is_some() {
+        let max_bytes = if self.udp_pacing.is_some() {
             // Preserve room for control and a bounded set of exact repairs.
             let reserve = if urgent {
                 0
@@ -1209,17 +1212,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             } else {
                 PACED_SEND_BATCH + PACED_PRIORITY_REPAIRS
             };
-            (
-                MAX_PACED_OUTBOUND_DATAGRAMS - reserve,
-                MAX_PACED_OUTBOUND_BYTES - reserve * MAX_DATAGRAM_BYTES,
-            )
+            MAX_PACED_OUTBOUND_BYTES - Outbound::queued_bytes(reserve * MAX_DATAGRAM_BYTES, reserve)
         } else {
-            (MAX_OUTBOUND_DATAGRAMS, MAX_OUTBOUND_BYTES)
+            MAX_OUTBOUND_BYTES
         };
+        let frames = self.outbound.len();
         let lane = if urgent {
             0..self.urgent_outbound
         } else {
-            self.urgent_outbound..self.outbound.len()
+            self.urgent_outbound..frames
         };
         if heartbeat
             && let Some(existing) = self.outbound.range_mut(lane).rev().find(|outbound| {
@@ -1237,13 +1238,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .checked_sub(existing.logical_deliveries)
                 .and_then(|total| total.checked_add(logical_deliveries))
                 .ok_or_else(|| RuntimeError::new("outbound logical delivery count overflow"))?;
-            if next_bytes > max_bytes && next_bytes > self.outbound_bytes {
+            let queued_bytes = Outbound::queued_bytes(next_bytes, frames);
+            if queued_bytes > max_bytes && next_bytes > self.outbound_bytes {
                 if self.udp_pacing.is_some() {
                     self.telemetry.paced_queue_drop();
                     return Ok(());
                 }
                 return Err(RuntimeError::new(format!(
-                    "outbound byte limit exceeded: {next_bytes} > {max_bytes}"
+                    "outbound byte limit exceeded: {queued_bytes} > {max_bytes}"
                 )));
             }
             existing.frame = frame;
@@ -1254,7 +1256,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(());
         }
 
-        let Some(next_bytes) = self.reserve_outbound(frame.len(), max_datagrams, max_bytes)? else {
+        let Some(next_bytes) = self.reserve_outbound(frame.len(), max_bytes)? else {
             if kind == OutboundKind::MulticastLive
                 && let Some(range) = append_range
             {
@@ -1298,35 +1300,30 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn reserve_outbound(
         &mut self,
         bytes: usize,
-        max_datagrams: usize,
         max_bytes: usize,
     ) -> Result<Option<usize>, RuntimeError> {
         // A large replication effect can exceed the queue even on a writable
         // socket. Send the queued prefix before applying the backlog limit.
-        if self.outbound.len() >= max_datagrams
-            || self.outbound_bytes.saturating_add(bytes) > max_bytes
-        {
+        let queued_bytes = |runtime: &Self| {
+            Outbound::queued_bytes(
+                runtime.outbound_bytes.saturating_add(bytes),
+                runtime.outbound.len() + 1,
+            )
+        };
+        if queued_bytes(self) > max_bytes {
             self.flush_outbound()?;
         }
-        let next_bytes = self.outbound_bytes.saturating_add(bytes);
-        if self.udp_pacing.is_some()
-            && (self.outbound.len() >= max_datagrams || next_bytes > max_bytes)
-        {
-            self.telemetry.paced_queue_drop();
-            return Ok(None);
-        }
-        if self.outbound.len() >= max_datagrams {
+        let queued_bytes = queued_bytes(self);
+        if queued_bytes > max_bytes {
+            if self.udp_pacing.is_some() {
+                self.telemetry.paced_queue_drop();
+                return Ok(None);
+            }
             return Err(RuntimeError::new(format!(
-                "outbound datagram limit exceeded: {} >= {max_datagrams}",
-                self.outbound.len()
+                "outbound byte limit exceeded: {queued_bytes} > {max_bytes}"
             )));
         }
-        if next_bytes > max_bytes {
-            return Err(RuntimeError::new(format!(
-                "outbound byte limit exceeded: {next_bytes} > {max_bytes}"
-            )));
-        }
-        Ok(Some(next_bytes))
+        Ok(Some(self.outbound_bytes + bytes))
     }
 
     pub(crate) fn observe_metrics(&self) {
@@ -1387,12 +1384,13 @@ mod tests {
     use skiff_storage::{MemoryStorage, Storage};
     use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, WireDomain};
     use skiff_transport::{
-        Datagram, DatagramTransport, Error as TransportError, ReceivedDatagram, SimulatedNetwork,
+        Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
+        SimulatedNetwork,
     };
 
     use super::{
-        MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_OUTBOUND_DATAGRAMS, OutboundKind,
-        PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
+        MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, Outbound, OutboundKind, PACED_PRIORITY_REPAIRS,
+        PACED_SEND_BATCH, Runtime, RuntimeConfig, TransportProfile,
     };
     use crate::telemetry::Telemetry;
 
@@ -1564,51 +1562,28 @@ mod tests {
     }
 
     #[test]
-    fn outbound_queue_enforces_count_and_byte_limits_while_transport_blocks() {
+    fn outbound_queue_charges_payload_and_metadata_while_transport_blocks() {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
-        let mut count_runtime = runtime(WouldBlockTransport);
-        for _ in 0..MAX_OUTBOUND_DATAGRAMS {
-            count_runtime
-                .enqueue_packet(destination, vec![0].into(), OutboundKind::Append, 1)
-                .unwrap();
+        for size in [1, MAX_DATAGRAM_BYTES] {
+            let mut runtime = runtime(WouldBlockTransport);
+            let fits = MAX_OUTBOUND_BYTES / Outbound::queued_bytes(size, 1);
+            let frame: Frame = vec![0; size].into();
+            for _ in 0..fits {
+                runtime
+                    .enqueue_packet(destination, frame.clone(), OutboundKind::Append, 1)
+                    .unwrap();
+            }
+            runtime.flush_outbound().unwrap();
+            assert_eq!(runtime.outbound.len(), fits);
+            assert_eq!(runtime.outbound_bytes, fits * size);
+            assert!(
+                runtime
+                    .enqueue_packet(destination, frame, OutboundKind::Append, 1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outbound byte limit exceeded")
+            );
         }
-        count_runtime.flush_outbound().unwrap();
-        assert_eq!(count_runtime.outbound.len(), MAX_OUTBOUND_DATAGRAMS);
-        assert_eq!(count_runtime.outbound_bytes, MAX_OUTBOUND_DATAGRAMS);
-        assert!(
-            count_runtime
-                .enqueue_packet(destination, vec![0].into(), OutboundKind::Append, 1)
-                .unwrap_err()
-                .to_string()
-                .contains("outbound datagram limit exceeded")
-        );
-
-        let mut byte_runtime = runtime(WouldBlockTransport);
-        for _ in 0..MAX_OUTBOUND_BYTES / MAX_DATAGRAM_BYTES {
-            byte_runtime
-                .enqueue_packet(
-                    destination,
-                    vec![0; MAX_DATAGRAM_BYTES].into(),
-                    OutboundKind::Append,
-                    1,
-                )
-                .unwrap();
-        }
-        byte_runtime.flush_outbound().unwrap();
-        let retained_bytes = (MAX_OUTBOUND_BYTES / MAX_DATAGRAM_BYTES) * MAX_DATAGRAM_BYTES;
-        assert_eq!(byte_runtime.outbound_bytes, retained_bytes);
-        assert!(
-            byte_runtime
-                .enqueue_packet(
-                    destination,
-                    vec![0; MAX_DATAGRAM_BYTES].into(),
-                    OutboundKind::Append,
-                    1
-                )
-                .unwrap_err()
-                .to_string()
-                .contains("outbound byte limit exceeded")
-        );
     }
 
     #[test]

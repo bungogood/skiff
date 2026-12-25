@@ -4,7 +4,7 @@ use skiff_core::{Entry, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
     APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, WireDomain,
-    decode, decode_packet, decode_packet_into, decode_plain_packet_in, encode, encode_in,
+    decode, decode_packet, decode_packet_in, encode, encode_in,
 };
 
 const CHECKSUM_BYTES: usize = 4;
@@ -82,7 +82,7 @@ fn storage_domains_isolate_control_and_data_frames() {
                 (packet.clone(), append(0), Some(append(1))),
             ] {
                 let mut rest = std::collections::VecDeque::from([vote.clone()]);
-                let decoded = decode_plain_packet_in(packet, &mut rest, receiver);
+                let decoded = decode_packet_in(packet, &mut rest, receiver);
                 if sender == receiver {
                     assert_eq!(decoded.unwrap(), expected);
                     assert_eq!(rest.pop_front(), tail);
@@ -302,11 +302,11 @@ fn switching_to_variable_lengths_keeps_every_command() {
         rewrite_checksum(bytes);
     });
     assert_eq!(
-        decode_packet_into(late_error, &mut reuse),
+        decode_packet_in(late_error, &mut reuse, WireDomain::Disk),
         Err(Error::InvalidLength)
     );
     assert!(reuse.is_empty());
-    let first = decode_packet_into(frame, &mut reuse).unwrap();
+    let first = decode_packet_in(frame, &mut reuse, WireDomain::Disk).unwrap();
     assert_eq!(reuse.capacity(), capacity);
     let rest = reuse.into_iter();
     assert!(std::iter::once(first).chain(rest).eq(messages));
@@ -355,11 +355,13 @@ fn compact_empty_commands_cannot_expand_an_unbounded_number_of_records() {
     assert_eq!(count, 256);
     assert_eq!(frame.len(), 44);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
-    let malformed = edit(frame, |bytes| {
-        bytes[38..40].copy_from_slice(&u16::MAX.to_be_bytes());
-        rewrite_checksum(bytes);
-    });
-    assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
+    for count in [1u16, 257, u16::MAX] {
+        let malformed = edit(frame.clone(), |bytes| {
+            bytes[38..40].copy_from_slice(&count.to_be_bytes());
+            rewrite_checksum(bytes);
+        });
+        assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
+    }
 }
 
 #[test]
@@ -407,103 +409,6 @@ fn smaller_frame_limit_bounds_plain_batches() {
     assert_eq!(frame.len(), 44 + 43 * 32);
     let (first, rest) = decode_packet(frame).unwrap();
     assert!(std::iter::once(first).chain(rest).eq((1..=43).map(append)));
-}
-
-// A fixed v8 header followed by a test-supplied raw command block. This also
-// allows constructing compressed frames beyond the historical encoder's limits.
-fn legacy_batch(kind: u8, count: u16, commands: &[u8]) -> Frame {
-    let mut bytes = b"SKIF\x08".to_vec();
-    bytes.push(kind);
-    for field in [9u64, 3, 7, 2] {
-        bytes.extend_from_slice(&field.to_be_bytes());
-    }
-    bytes.extend_from_slice(&count.to_be_bytes());
-    if matches!(kind, 0x8c | 0x8d) {
-        bytes.extend_from_slice(&(1u64 << 40).to_be_bytes());
-    }
-    bytes.extend_from_slice(&u16::try_from(commands.len()).unwrap().to_be_bytes());
-    bytes.extend(lz4_flex::block::compress(commands));
-    bytes.extend([0; CHECKSUM_BYTES]);
-    rewrite_checksum(&mut bytes);
-    bytes.into()
-}
-
-#[test]
-fn legacy_compressed_batches_decode_only_through_the_legacy_path() {
-    for (kind, term, payload, second) in [
-        (0x8a, 9, b"firstnext!".as_slice(), b"next!".as_slice()),
-        (0x8b, 9, b"\0\x05first\0\x04next", b"next"),
-        (0x8c, 1 << 40, b"firstnext!", b"next!"),
-        (0x8d, 1 << 40, b"\0\x05first\0\x04next", b"next"),
-    ] {
-        let frame = legacy_batch(kind, 2, payload);
-        let (first, rest) = decode_packet(frame.clone()).unwrap();
-        let append = |index, prev_log_term, command| Message::AppendEntries {
-            term: 9,
-            prev_log_index: index - 1,
-            prev_log_term,
-            leader_commit: 2,
-            entry: Some(entry(index, term, command)),
-        };
-        assert_eq!(first, append(4, 7, b"first"));
-        assert_eq!(rest, [append(5, term, second)]);
-        let mut rest = std::collections::VecDeque::from([first]);
-        assert_eq!(
-            decode_plain_packet_in(frame, &mut rest, WireDomain::Disk),
-            Err(Error::InvalidFields)
-        );
-        assert!(rest.is_empty());
-    }
-}
-
-#[test]
-fn legacy_compressed_batches_reject_bad_lengths_and_truncated_blocks() {
-    let frame = legacy_batch(0x8a, 2, &[0x5a; 64]);
-    for length in [0u16, 65, u16::MAX] {
-        let invalid = edit(frame.clone(), |bytes| {
-            bytes[40..42].copy_from_slice(&length.to_be_bytes());
-            rewrite_checksum(bytes);
-        });
-        assert_eq!(decode_packet(invalid), Err(Error::InvalidLength));
-    }
-    let truncated = edit(frame, |bytes| {
-        bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
-        rewrite_checksum(bytes);
-    });
-    assert!(decode_packet(truncated).is_err());
-}
-
-#[test]
-fn legacy_compressed_batches_bound_expansion_command_size_and_count() {
-    // 44-byte batch overhead plus nine length prefixes and commands uses 6 MTUs.
-    for last_len in [650u16, 651] {
-        let mut commands = Vec::new();
-        for len in [1000u16; 8].into_iter().chain([last_len]) {
-            commands.extend_from_slice(&len.to_be_bytes());
-            commands.resize(commands.len() + usize::from(len), 0x5a);
-        }
-        let decoded = decode_packet(legacy_batch(0x8b, 9, &commands));
-        if last_len == 650 {
-            assert_eq!(decoded.unwrap().1.len(), 8);
-        } else {
-            assert_eq!(decoded, Err(Error::InvalidLength));
-        }
-    }
-    assert_eq!(
-        decode_packet(legacy_batch(0x8a, 2, &vec![0; 2 * (MAX_COMMAND_BYTES + 1)])),
-        Err(Error::InvalidLength)
-    );
-    assert_eq!(
-        decode_packet(legacy_batch(0x8a, 256, &[0; 256]))
-            .unwrap()
-            .1
-            .len(),
-        255
-    );
-    for count in [1, 257] {
-        let frame = legacy_batch(0x8a, count, &vec![0; usize::from(count)]);
-        assert_eq!(decode_packet(frame), Err(Error::InvalidLength));
-    }
 }
 
 #[test]
@@ -593,19 +498,19 @@ fn unsupported_version_is_rejected() {
 
 #[test]
 fn unknown_kind_is_rejected() {
-    let encoded = edit(
-        encode(&Message::VoteResponse {
-            term: 2,
-            granted: false,
-        })
-        .unwrap(),
-        |bytes| {
-            bytes[5] = u8::MAX;
+    let encoded = encode(&Message::VoteResponse {
+        term: 2,
+        granted: false,
+    })
+    .unwrap();
+    // The former compressed batch kinds are no longer part of the wire format.
+    for kind in [0x8a, 0x8b, 0x8c, 0x8d, u8::MAX] {
+        let malformed = edit(encoded.clone(), |bytes| {
+            bytes[5] = kind;
             rewrite_checksum(bytes);
-        },
-    );
-
-    assert_eq!(decode(encoded), Err(Error::UnknownKind));
+        });
+        assert_eq!(decode(malformed), Err(Error::UnknownKind));
+    }
 }
 
 #[test]
