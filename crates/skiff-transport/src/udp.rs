@@ -165,16 +165,6 @@ impl DatagramTransport for UdpTransport {
         Ok(sent)
     }
 
-    fn try_receive(
-        &mut self,
-        max_datagrams: usize,
-        max_datagram_bytes: usize,
-    ) -> Result<Vec<ReceivedDatagram>, Error> {
-        let mut received = VecDeque::new();
-        self.try_receive_into(max_datagrams, max_datagram_bytes, &mut received)?;
-        Ok(received.into())
-    }
-
     fn try_receive_into(
         &mut self,
         max_datagrams: usize,
@@ -244,7 +234,7 @@ fn received_frame(
     bytes.truncate(length.min(max_datagram_bytes));
     ReceivedDatagram {
         source,
-        bytes: bytes.into(),
+        bytes,
         truncated: truncated || length > max_datagram_bytes,
     }
 }

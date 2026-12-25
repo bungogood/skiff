@@ -511,7 +511,7 @@ fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, 
                 let command = if payload.is_empty() {
                     bytes::Bytes::new()
                 } else {
-                    let mut command = frame.into_bytes();
+                    let mut command = frame;
                     command.truncate(payload_end);
                     command.advance(APPEND_OVERHEAD_BYTES - CRC_BYTES);
                     command
@@ -607,7 +607,7 @@ fn decode_batch(
             return Err(Error::InvalidLength);
         }
         let start = payload_end - payload.len();
-        let command = frame.slice(start..start + len).into_bytes();
+        let command = frame.slice(start..start + len);
         payload.advance(len);
         let index = prev_log_index.checked_add(1).ok_or(Error::InvalidEntries)?;
         let message = Message::AppendEntries {

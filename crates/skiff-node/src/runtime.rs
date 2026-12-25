@@ -1396,11 +1396,13 @@ mod tests {
             Err(TransportError::WouldBlock)
         }
 
-        fn try_receive(
+        fn try_receive_into(
             &mut self,
             _max_datagrams: usize,
             _max_datagram_bytes: usize,
-        ) -> Result<Vec<ReceivedDatagram>, TransportError> {
+            received: &mut VecDeque<ReceivedDatagram>,
+        ) -> Result<(), TransportError> {
+            received.clear();
             Err(TransportError::WouldBlock)
         }
     }
@@ -1419,11 +1421,13 @@ mod tests {
             Ok(sent)
         }
 
-        fn try_receive(
+        fn try_receive_into(
             &mut self,
             _max_datagrams: usize,
             _max_datagram_bytes: usize,
-        ) -> Result<Vec<ReceivedDatagram>, TransportError> {
+            received: &mut VecDeque<ReceivedDatagram>,
+        ) -> Result<(), TransportError> {
+            received.clear();
             Err(TransportError::WouldBlock)
         }
     }

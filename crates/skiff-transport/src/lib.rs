@@ -16,7 +16,6 @@ mod udp;
 use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
-use std::ops::Range;
 
 use bytes::Bytes;
 
@@ -24,69 +23,8 @@ pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 pub use tcp::TcpTransport;
 pub use udp::UdpTransport;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// An immutable, cheaply cloned datagram frame.
-pub struct Frame(Bytes);
-
-impl Frame {
-    /// Copies a byte slice into a new frame.
-    #[must_use]
-    pub fn copy_from_slice(bytes: &[u8]) -> Self {
-        Self(Bytes::copy_from_slice(bytes))
-    }
-
-    /// Returns the frame length in bytes.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns whether the frame is empty.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Returns a shared view into this frame without copying payload bytes.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the range is out of bounds or does not begin before its end.
-    #[must_use]
-    pub fn slice(&self, range: Range<usize>) -> Self {
-        Self(self.0.slice(range))
-    }
-
-    /// Returns the underlying shared bytes.
-    #[must_use]
-    pub fn bytes(&self) -> &Bytes {
-        &self.0
-    }
-
-    /// Consumes the frame and returns its shared bytes.
-    #[must_use]
-    pub fn into_bytes(self) -> Bytes {
-        self.0
-    }
-}
-
-impl AsRef<[u8]> for Frame {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl From<Bytes> for Frame {
-    fn from(bytes: Bytes) -> Self {
-        Self(bytes)
-    }
-}
-
-impl From<Vec<u8>> for Frame {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
-    }
-}
+pub type Frame = Bytes;
 
 #[derive(Debug, thiserror::Error)]
 /// An error produced by a transport implementation.
@@ -149,36 +87,29 @@ pub trait DatagramTransport {
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,
-    ) -> Result<Vec<ReceivedDatagram>, Error>;
+    ) -> Result<Vec<ReceivedDatagram>, Error> {
+        let mut received = VecDeque::new();
+        self.try_receive_into(max_datagrams, max_datagram_bytes, &mut received)?;
+        Ok(received.into())
+    }
 
     /// Receives into a reusable batch, replacing its previous contents.
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::try_receive`].
+    /// Returns an I/O or configuration error, or [`Error::WouldBlock`] when no
+    /// datagram is available.
     fn try_receive_into(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<(), Error> {
-        received.clear();
-        received.extend(self.try_receive(max_datagrams, max_datagram_bytes)?);
-        Ok(())
-    }
+    ) -> Result<(), Error>;
 }
 
 impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
         (**self).try_send(datagrams)
-    }
-
-    fn try_receive(
-        &mut self,
-        max_datagrams: usize,
-        max_datagram_bytes: usize,
-    ) -> Result<Vec<ReceivedDatagram>, Error> {
-        (**self).try_receive(max_datagrams, max_datagram_bytes)
     }
 
     fn try_receive_into(

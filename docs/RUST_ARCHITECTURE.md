@@ -163,16 +163,19 @@ cluster must use the same payload format. Sender identity is established by
 the runtime's exact configured source address mapping; cryptographic peer
 authentication is not implemented.
 
-Command payloads use immutable, reference-counted `Bytes`, and transport payloads
-use `Frame`. Core log/message clones and frame clones share their allocations.
-Portable receive allocates a buffer and copies from the kernel once; ownership of
-that allocation passes into `Frame`, and decode slices the command from it without
-another payload copy. Encoding allocates a contiguous datagram and copies an
-entry command into it once. WAL append encodes records directly into a reusable
-segment write buffer, copying each command once. Recovery transfers each owned
-record allocation into `Bytes` and
-slices the command without a second recovery copy. Receive-buffer reuse is not
-implemented.
+`Frame` is an alias for `Bytes`. Core log entries, messages, and received
+frames can share backing allocations. UDP receives into a reusable slab;
+TCP transfers its completed frame buffer to the decoder. In both cases
+decoding slices command bodies without another payload copy. The normal
+socket path still copies data from the kernel. A retained UDP payload can
+keep a slab alive, so profile retained bytes as well as allocation counts.
+
+Encoding copies command bodies into a contiguous frame. WAL append copies
+them into a reusable segment write buffer. Startup WAL validation scans
+with a reusable record buffer and keeps only sparse positions. A history
+lookup transfers buffers for the records it returns into `Bytes` and
+slices out the command. Fixed-size headers are decoded into scalar fields;
+they do not need a shared allocation or a borrowed struct overlay.
 
 An immutable entry record is a candidate for sharing across the wire and WAL.
 It would carry the index, entry term, length, payload, and record checksum. A

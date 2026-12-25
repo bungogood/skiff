@@ -27,7 +27,7 @@ fn rewrite_checksum(bytes: &mut [u8]) {
 }
 
 fn edit(frame: Frame, update: impl FnOnce(&mut Vec<u8>)) -> Frame {
-    let mut bytes = frame.into_bytes().to_vec();
+    let mut bytes = frame.into();
     update(&mut bytes);
     bytes.into()
 }

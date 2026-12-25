@@ -197,11 +197,13 @@ impl DatagramTransport for SimulatedTransport {
         Ok(datagrams.len())
     }
 
-    fn try_receive(
+    fn try_receive_into(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,
-    ) -> Result<Vec<ReceivedDatagram>, Error> {
+        received: &mut VecDeque<ReceivedDatagram>,
+    ) -> Result<(), Error> {
+        received.clear();
         validate_receive_limits(max_datagrams, max_datagram_bytes)?;
         let mut state = self.network.state.borrow_mut();
         let queue = state
@@ -211,7 +213,6 @@ impl DatagramTransport for SimulatedTransport {
         if queue.is_empty() {
             return Err(Error::WouldBlock);
         }
-        let mut received = Vec::with_capacity(max_datagrams);
         while received.len() < max_datagrams {
             let Some(mut datagram) = queue.pop_front() else {
                 break;
@@ -220,8 +221,8 @@ impl DatagramTransport for SimulatedTransport {
                 datagram.bytes = datagram.bytes.slice(0..max_datagram_bytes);
                 datagram.truncated = true;
             }
-            received.push(datagram);
+            received.push_back(datagram);
         }
-        Ok(received)
+        Ok(())
     }
 }
