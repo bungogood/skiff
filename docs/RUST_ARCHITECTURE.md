@@ -566,7 +566,8 @@ full receive batch and has room for more writes, it polls again without a
 Remove `wal_prepare_ahead`, `wal_queue_entries`, and `wal_group_entries` from
 older configs. The single ordered writer uses the WAL byte budgets.
 
-The runtime sends up to 64 consecutive writes as one queue item. It flushes
+The runtime groups consecutive writes into queue items bounded by
+`wal_group_bytes`, charging actual encoded record sizes. It flushes
 partial submissions at the end of each receive or proposal turn, before
 polling storage, and before a barrier. Staged entries consume the same
 writer byte credits as queued entries.
@@ -1192,8 +1193,8 @@ per node. The following are ranges from two completed bursts per setting:
 In the zero-delay memory control, batched handoff also reduced follower
 completion groups from roughly 47k–49k to 6.4k–6.6k per burst, and leader
 admission-to-apply p99 moved from 5.1–6.5 ms to 2.0–4.8 ms. The durable
-results vary in direction across the matched runs. The setting remains
-opt-in.
+results vary in direction across the matched runs. Those trials used a
+64-write handoff; the current handoff uses encoded bytes.
 
 A local three-node UDP loopback sweep of the previous two-sync WAL with 65,536 queued 1,368-byte proposals
 and a fixed 8,192-write queue measured these medians over three runs per profile:

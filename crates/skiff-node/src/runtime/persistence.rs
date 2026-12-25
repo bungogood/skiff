@@ -13,8 +13,6 @@ use crate::telemetry::Telemetry;
 
 pub(crate) use lab::LabPersistence;
 
-const SUBMISSION_BATCH: usize = 64;
-
 #[derive(Clone, Copy)]
 pub(crate) struct WriterLimits {
     pub(crate) queue_bytes: usize,
@@ -251,6 +249,8 @@ pub(crate) struct Writer {
     requests: Sender<Request>,
     completions: Receiver<Result<Completion, RuntimeError>>,
     staged: Vec<QueuedWrite>,
+    staged_bytes: usize,
+    group_bytes: usize,
     pending: usize,
     pending_bytes: usize,
     byte_headroom_limit: usize,
@@ -312,6 +312,8 @@ impl Writer {
             requests,
             completions,
             staged: Vec::new(),
+            staged_bytes: 0,
+            group_bytes: limits.group_bytes,
             pending: 0,
             pending_bytes: 0,
             byte_headroom_limit,
@@ -343,11 +345,12 @@ impl Persistence for Writer {
             self.flush()?;
             self.send_request(Request::One(queued))?;
         } else {
-            if self.staged.is_empty() {
-                self.staged.reserve_exact(SUBMISSION_BATCH);
+            if bytes > self.group_bytes - self.staged_bytes {
+                self.flush()?;
             }
             self.staged.push(queued);
-            if self.staged.len() == SUBMISSION_BATCH {
+            self.staged_bytes += bytes;
+            if self.staged_bytes >= self.group_bytes {
                 self.flush()?;
             }
         }
@@ -358,6 +361,7 @@ impl Persistence for Writer {
     }
 
     fn flush(&mut self) -> Result<(), RuntimeError> {
+        self.staged_bytes = 0;
         match self.staged.len() {
             0 => Ok(()),
             1 => {
@@ -496,6 +500,8 @@ mod tests {
                 ))
                 .unwrap();
         }
+        assert_eq!(writer.staged.len(), 2);
+        assert_eq!(writer.staged_bytes, 80);
         assert!(!writer.ready());
         let completion = writer.poll(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(completion.bytes, 72);

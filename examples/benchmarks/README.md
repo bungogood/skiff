@@ -1,7 +1,9 @@
 # Durable capacity search
 
 `find_capacity.py` drives a fixed-rate benchmark runner from a single
-command. It starts at the requested offer, raises the rate until the
+command. Offers and results use raw user bytes per second. The controller
+converts each offer to whole commands per second for the fixed-width runner.
+It starts at the requested offer, raises the rate until the
 slowest voter falls behind, narrows the observed range, and retests its
 highest clean rate. Each trial starts a fresh cluster through the
 supplied runner. It does not change Raft behavior or the production
@@ -9,14 +11,7 @@ admission policy.
 
 The runner command receives `{label}`, `{rate}`, and `{seconds}`. For
 each trial it must create `*-{label}-{rate}ps-*-drain` under `--artifacts`.
-For the original runner, write `run.json`, `metrics.json`, and the leader's `1.log`. The run
-record supplies `count`, `command_bytes`, `offer_seconds`, and `voters`.
-The metrics file must contain the Prometheus range series
-`skiff_log_apply_index`, keyed by voter `instance`, and `1.log` must
-include `bench_offer_start_unix_ns=<unix nanoseconds>`.
-
-Runners that measure user-command apply directly can instead write
-`summary.json` with `rate`, `seconds`, `target`, `command_bytes`,
+Write `summary.json` with `rate` in commands/s, `seconds`, `target` in commands, `command_bytes`,
 `voters`, `apply_targets` (completion timestamps keyed by voter),
 `finish_s` (elapsed to the last voter), `applied_at_end` (the slowest
 voter's command count), and `final_third_fraction`. Use this contract
@@ -29,13 +24,14 @@ trial:
 
 ```sh
 python3 examples/benchmarks/find_capacity.py \
-    --artifacts /path/to/runs --min 400000 --start 600000 --max 900000 \
+    --artifacts /path/to/runs --command-bytes 256 \
+    --min 102400000 --start 153600000 --max 230400000 --step 6400000 \
     --seconds 60 --confirm-seconds 180 \
     -- python3 /path/to/runner.py /path/to/skiff-node '{label}' \
     --rate '{rate}' --seconds '{seconds}' --voters 3 --command-bytes 256
 ```
 
-A clean trial applies at least 98% of offered commands by the end of
+A clean trial applies at least 98% of offered user bytes by the end of
 the window, applies at least 98% of the final third's offer during that
 third, and fully drains within two seconds. A watchdog or missing voter
 ends the search as incomplete. The JSONL records preserve individual
@@ -44,7 +40,7 @@ machine has a fixed threshold. Use `--confirm-seconds` to reserve a
 longer window for confirming the best candidate. If it fails, the
 search treats that offer as overloaded and can try lower rates within
 the remaining trial budget. The output distinguishes the confirmed
-offer from commands applied per second including drain, and records
+offer from user bytes applied per second including drain, and records
 the final-third apply rate for each trial. For durable claims, use real
 voters and real storage; the controller cannot infer durability from
 a runner's binary.
