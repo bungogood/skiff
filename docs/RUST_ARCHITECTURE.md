@@ -52,6 +52,24 @@ The canonical RPC model contains `RequestVote`, `VoteResponse`, `AppendEntries`,
 and `AppendResponse`. Heartbeats are empty `AppendEntries` messages. The core
 emits individual appends; the runtime can pack them together for transmission.
 
+Within `node`, `log.rs` handles the hot tail and durable history; `commit.rs`
+contains the pure commit rules; `progress.rs` feeds those rules with local and
+peer progress and requests application. Transport and storage stay outside
+`Node::step`.
+
+### Release baseline
+
+Focus on fixed membership, disk-backed commit and restart, one-copy UDP
+multicast with bounded repair, and disk-backed TCP where multicast is
+unavailable. Volatile profiles, AF_XDP, and DPDK are lab tools.
+
+The release gates are evidence for committed-prefix safety through elections
+and restart, real filesystem crash/recovery tests, and repeated three-host
+private-link runs with loss and a slow voter. Deployment needs a trusted
+private network: configured endpoint checks and CRCs do not authenticate peers.
+The benchmark's no-op apply path does not validate an application's durable
+state or client retry semantics.
+
 ## Storage
 
 The `Storage` interface is shared by `MemoryStorage` and `FileStorage`. It covers
@@ -517,7 +535,6 @@ replication_window = 32768
 wal_queue_entries = 4096
 wal_group_entries = 4096
 wal_group_delay_us = 0
-wal_prepare_ahead = false
 wal_batch_submissions = false
 ```
 
@@ -560,16 +577,8 @@ that size in both directions; the kernel can cap it. When the runtime reads a
 full receive batch and has room for more writes, it polls again without a
 1 ms idle wait.
 
-Set `wal_prepare_ahead = true` to test two-stage WAL writes. A preparation
-thread encodes incoming records as they enter the next group. A partial group
-can keep filling during the previous sync even after the group delay expires;
-if the disk becomes ready without another arrival, the preparer checks again
-after up to 250 microseconds. At most two reusable encoded buffers exist, and
-the same entry and byte credits cover both. The storage writer alone appends records,
-publishes checkpoints, and executes hard-state and suffix-replacement
-barriers. A group crossing a segment boundary uses the normal rotation
-path. An I/O failure stops publication before any subsequent group can
-produce a durable completion.
+The two-stage `wal_prepare_ahead` experiment was removed. Delete that setting
+from older configs to use the single ordered writer.
 
 Set `wal_batch_submissions = true` to send up to 64 consecutive writes as one
 runtime-to-writer queue item. The runtime flushes partial submissions at the
@@ -659,7 +668,7 @@ concurrency. These traces used the serial WAL writer: the runtime could
 queue new entries during sync, but the writer assembled and encoded the
 next WAL group only after that sync returned.
 
-An A/B of incremental `wal_prepare_ahead` used the wide byte profile, 4 ms
+An A/B of the former prepare-ahead writer used the wide byte profile, 4 ms
 delay, sync-first replication, and two 524,288-entry bursts with 32-byte
 commands per setting. With preparation enabled, **91–97%** of sampled
 encodes happened during the previous group's sync call (one sample per 16
@@ -672,7 +681,7 @@ entries). All nodes finished all four runs.
 
 Preparation moved encoding off the serial path, but the prepared runs had
 more checkpoints and spent longer in those calls on the shared filesystem.
-The experiment remains opt-in pending measurements on separate disks.
+The single ordered writer is now the only runtime WAL path.
 
 ### Isolating shared-filesystem checkpoint cost
 
@@ -1501,7 +1510,8 @@ resource attribute; lab completions do not emit WAL write or sync samples.
 
 ## Lean Verification
 
-`./verification/verify.sh` translates selected Rust functions and checks
+`./verification/verify.sh` regenerates the Lean translation from the current
+Rust checkout, checks the proofs, then runs the workspace tests. It checks
 [`Recovery.lean`](../verification/Recovery.lean),
 [`Progress.lean`](../verification/Progress.lean), and
 [`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
@@ -1513,6 +1523,8 @@ publication contract, the model proves that a copy survives fewer disk
 losses than there are certified copies. This is a statement about the
 evidence at publication, not a proof that a reachable Rust leader constructs
 such a certificate or that a later leader preserves it.
+The model also proves that a commit majority and an election majority drawn
+from the same fixed membership share a voter.
 It requires Charon
 (`bea3fcc27f625ee05ffe2a1acd1d761e8d2f32b9`) and Aeneas
 (`6aaefc2be07fd1dc53a4074c383c29b33ff369fb`) on `PATH`, or specified via the
@@ -1537,24 +1549,26 @@ history shows that the witnessed log contents are a prefix of the published
 log across append, publication, and restart. Restart discards recorded
 matches, so the follower must establish fresh match evidence before replying.
 
-Lean also checks the leader's production commit-candidate bound: no matter how
-far the reported quorum index advances, the candidate cannot pass the leader's
-local durable index. With `replicate_before_sync = true`, the submitted prefix
+Lean also checks the leader's commit update: it preserves the previous commit
+or advances to the bounded candidate, which must be in the current term and
+covered by local durability and the reported quorum index. With
+`replicate_before_sync = true`, the submitted prefix
 can be sent once it is queued for the WAL. `LogSubmitted` advances only the
 sendable prefix; `LogDurable` is the storage completion. The corollary
 `unsynced_entry_stays_above_commit_candidate` spells out the bound for an
 entry that is queued or in flight even if the remote quorum has ACKed it.
-The proof takes the quorum index as input; it does not verify quorum
-selection, the current-term check, or leader completeness.
+The proof takes the quorum index and the candidate's term lookup as inputs;
+it does not verify quorum selection, the lookup, or leader completeness.
 
 The history theorem assumes that acceptance established the matching contents
 and that storage published the stated prefix. Connecting those assumptions to
 the full `Node::step` and `Node::recover` transitions is the next proof
 boundary, followed by using the acknowledgments to prove leader quorum
 commit. The history models durable suffix replacement by retaining a prefix and
-discarding recorded matches. The core's check that the cut cannot remove its
-committed entries, and the crash behavior of the truncation intent itself,
-are not yet connected to these Lean theorems.
+discarding recorded matches. Lean checks that the Rust replacement gate only
+permits a cut after commit, with a conflicting term and a fully synced old
+revision. The completion transition and crash behavior of the truncation
+intent are outside that proof.
 Concrete WAL recovery and socket behavior are checked separately.
 
 `MemoryStorage` models a restart that retains its synced prefix in memory;

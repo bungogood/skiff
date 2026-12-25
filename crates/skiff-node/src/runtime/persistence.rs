@@ -1,12 +1,10 @@
 use std::num::NonZeroUsize;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use skiff_core::{Entry, Event, HardState, LogIndex, LogRevision};
-use skiff_storage::{MemoryStorage, PreparedLog, Storage, wal_record_bytes};
+use skiff_storage::{MemoryStorage, Storage, wal_record_bytes};
 use skiff_transport::protocol::{MAX_COMMAND_BYTES, WireDomain};
 
 use super::RuntimeError;
@@ -27,7 +25,6 @@ pub(crate) struct WriterLimits {
     pub(crate) group_entries: NonZeroUsize,
     pub(crate) queue_bytes: usize,
     pub(crate) group_bytes: usize,
-    pub(crate) prepare_ahead: bool,
     pub(crate) batch_submissions: bool,
 }
 
@@ -116,28 +113,20 @@ impl GroupCollector {
         }
     }
 
-    fn next_group(
-        &mut self,
-        disk_ready: impl Fn() -> bool,
-        mut append: impl FnMut(Entry) -> Result<(), RuntimeError>,
-    ) -> Result<Option<WriteGroup>, RuntimeError> {
+    fn next_group(&mut self, batch: &mut Vec<Entry>) -> Option<WriteGroup> {
         let waiting_since = Instant::now();
-        let Some(QueuedWrite { write, mut bytes }) = self
+        let QueuedWrite { write, mut bytes } = self
             .next
             .take()
-            .or_else(|| self.receive(Receiver::recv).ok())
-        else {
-            return Ok(None);
-        };
+            .or_else(|| self.receive(Receiver::recv).ok())?;
         let Write::Append(revision, entry) = write else {
-            return Ok(Some(WriteGroup::Barrier(write)));
+            return Some(WriteGroup::Barrier(write));
         };
         let started = Instant::now();
-        append(entry)?;
-        let mut entries = 1;
+        batch.push(entry);
         let min_record_bytes = record_bytes(0);
         let reason = loop {
-            if entries >= self.entries {
+            if batch.len() >= self.entries {
                 break "entry_cap";
             }
             if self.bytes.saturating_sub(bytes) < min_record_bytes {
@@ -147,20 +136,12 @@ impl GroupCollector {
                 Ok(write) => write,
                 Err(TryRecvError::Empty) => {
                     let remaining = self.delay.saturating_sub(started.elapsed());
-                    if remaining.is_zero() && disk_ready() {
+                    if remaining.is_zero() {
                         break "input_timeout";
                     }
-                    // With a previous sync still in flight, keep a partial
-                    // group open for arriving records. Bound the handoff
-                    // wait when the disk becomes idle without another arrival.
-                    let wait = if remaining.is_zero() {
-                        Duration::from_micros(250)
-                    } else {
-                        remaining
-                    };
-                    match self.receive(|incoming| incoming.recv_timeout(wait)) {
+                    match self.receive(|incoming| incoming.recv_timeout(remaining)) {
                         Ok(write) => write,
-                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Timeout) => break "input_timeout",
                         Err(RecvTimeoutError::Disconnected) => break "disconnected",
                     }
                 }
@@ -172,8 +153,7 @@ impl GroupCollector {
                     bytes: entry_bytes,
                 } if other == revision && entry_bytes <= self.bytes - bytes => {
                     bytes += entry_bytes;
-                    append(entry)?;
-                    entries += 1;
+                    batch.push(entry);
                 }
                 write => {
                     let reason = match &write.write {
@@ -186,7 +166,7 @@ impl GroupCollector {
                 }
             }
         };
-        Ok(Some(WriteGroup::Appends {
+        Some(WriteGroup::Appends {
             revision,
             bytes,
             collection: CollectionTiming {
@@ -195,18 +175,8 @@ impl GroupCollector {
                 started,
                 finished: Instant::now(),
             },
-        }))
+        })
     }
-}
-
-enum DiskWrite {
-    Appends {
-        revision: LogRevision,
-        bytes: usize,
-        batch: PreparedLog,
-        collection: CollectionTiming,
-    },
-    Barrier(Write),
 }
 
 type Completed = Result<Completion, RuntimeError>;
@@ -394,44 +364,31 @@ impl Writer {
             bytes: limits.group_bytes,
             delay: group_delay,
         };
-        if limits.prepare_ahead {
-            spawn_prepared_writer(storage, groups, outgoing)?;
-        } else {
-            thread::Builder::new()
-                .name("skiff-storage".into())
-                .spawn(move || {
-                    let mut batch = Vec::with_capacity(groups.entries);
-                    while let Some(group) = groups
-                        .next_group(
-                            || true,
-                            |entry| {
-                                batch.push(entry);
-                                Ok(())
-                            },
-                        )
-                        .expect("infallible inline collection")
-                    {
-                        let result = match group {
-                            WriteGroup::Appends {
-                                revision,
-                                bytes,
-                                collection,
-                            } => {
-                                let handoff = collection.finished.elapsed();
-                                let result = persist_appends(&mut storage, revision, &batch, bytes)
-                                    .map(|completion| completion.collected(collection, handoff));
-                                batch.clear();
-                                result
-                            }
-                            WriteGroup::Barrier(write) => persist_one(&mut storage, write),
-                        };
-                        let failed = result.is_err();
-                        if outgoing.send(result).is_err() || failed {
-                            break;
+        thread::Builder::new()
+            .name("skiff-storage".into())
+            .spawn(move || {
+                let mut batch = Vec::with_capacity(groups.entries);
+                while let Some(group) = groups.next_group(&mut batch) {
+                    let result = match group {
+                        WriteGroup::Appends {
+                            revision,
+                            bytes,
+                            collection,
+                        } => {
+                            let handoff = collection.finished.elapsed();
+                            let result = persist_appends(&mut storage, revision, &batch, bytes)
+                                .map(|completion| completion.collected(collection, handoff));
+                            batch.clear();
+                            result
                         }
+                        WriteGroup::Barrier(write) => persist_one(&mut storage, write),
+                    };
+                    let failed = result.is_err();
+                    if outgoing.send(result).is_err() || failed {
+                        break;
                     }
-                })?;
-        }
+                }
+            })?;
         Ok(Self {
             requests,
             completions,
@@ -457,112 +414,6 @@ impl Writer {
                 TrySendError::Full(_) => RuntimeError::new("storage queue capacity exceeded"),
             })
     }
-}
-
-fn spawn_prepared_writer<S: Storage + Send + 'static>(
-    mut storage: S,
-    mut groups: GroupCollector,
-    outgoing: SyncSender<Completed>,
-) -> std::io::Result<()> {
-    // One group in the disk writer and one in preparation. The rendezvous
-    // preserves the ordering of barriers and cannot accumulate ready groups.
-    let (prepared, disk) = mpsc::sync_channel(0);
-    let (recycle, buffers) = mpsc::sync_channel(2);
-    let completed = Arc::new(AtomicUsize::new(0));
-    let disk_completed = Arc::clone(&completed);
-    let capacity = groups.bytes.min(groups.entries * max_wal_record_bytes());
-    thread::Builder::new()
-        .name("skiff-storage".into())
-        .spawn(move || {
-            while let Ok(write) = disk.recv() {
-                let result = match write {
-                    Ok(DiskWrite::Appends {
-                        revision,
-                        bytes,
-                        batch,
-                        collection,
-                    }) => {
-                        let handoff = collection.finished.elapsed();
-                        let result = persist_group(
-                            &mut storage,
-                            revision,
-                            batch.entries().len(),
-                            bytes,
-                            |storage| storage.append_prepared_log(&batch),
-                        )
-                        .map(|completion| completion.collected(collection, handoff));
-                        if result.is_ok() {
-                            // The preparer may already have closed the request stream.
-                            let _ = recycle.send(batch);
-                        }
-                        result
-                    }
-                    Ok(DiskWrite::Barrier(write)) => persist_one(&mut storage, write),
-                    Err(error) => Err(error),
-                };
-                let failed = result.is_err();
-                let sent = outgoing.send(result);
-                disk_completed.fetch_add(1, Ordering::Relaxed);
-                if sent.is_err() || failed {
-                    break;
-                }
-            }
-        })?;
-    thread::Builder::new()
-        .name("skiff-wal-prepare".into())
-        .spawn(move || {
-            let mut batch = PreparedLog::with_capacity(groups.entries, capacity);
-            let mut spare = Some(PreparedLog::with_capacity(groups.entries, capacity));
-            let mut submitted = 0;
-            loop {
-                let group = match groups.next_group(
-                    || completed.load(Ordering::Relaxed) == submitted,
-                    |entry| {
-                        batch
-                            .push(entry)
-                            .map_err(|error| RuntimeError::storage("WAL preparation", error))
-                    },
-                ) {
-                    Ok(Some(group)) => group,
-                    Ok(None) => break,
-                    Err(error) => {
-                        let _ = prepared.send(Err(error));
-                        break;
-                    }
-                };
-                match group {
-                    WriteGroup::Appends {
-                        revision,
-                        bytes,
-                        collection,
-                    } => {
-                        if prepared
-                            .send(Ok(DiskWrite::Appends {
-                                revision,
-                                bytes,
-                                batch,
-                                collection,
-                            }))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        let Some(reused) = spare.take().or_else(|| buffers.recv().ok()) else {
-                            break;
-                        };
-                        batch = reused;
-                        batch.clear();
-                    }
-                    WriteGroup::Barrier(write) => {
-                        if prepared.send(Ok(DiskWrite::Barrier(write))).is_err() {
-                            break;
-                        }
-                    }
-                }
-                submitted += 1;
-            }
-        })?;
-    Ok(())
 }
 
 impl Persistence for Writer {
@@ -679,26 +530,16 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
     })
 }
 
-fn persist_appends<S: Storage>(
-    storage: &mut S,
+fn persist_appends(
+    storage: &mut impl Storage,
     revision: LogRevision,
     batch: &[Entry],
     bytes: usize,
 ) -> Completed {
-    persist_group(storage, revision, batch.len(), bytes, |storage| {
-        storage.append_log(batch)
-    })
-}
-
-fn persist_group<S: Storage>(
-    storage: &mut S,
-    revision: LogRevision,
-    writes: usize,
-    bytes: usize,
-    append: impl FnOnce(&mut S) -> Result<(), S::Error>,
-) -> Completed {
     let started = Instant::now();
-    append(storage).map_err(|error| RuntimeError::storage("log append", error))?;
+    storage
+        .append_log(batch)
+        .map_err(|error| RuntimeError::storage("log append", error))?;
     let through = storage
         .sync_log()
         .map_err(|error| RuntimeError::storage("log synchronization", error))?;
@@ -706,7 +547,7 @@ fn persist_group<S: Storage>(
         event: Event::LogDurable { revision, through },
         elapsed: started.elapsed(),
         durable: Some(through),
-        writes,
+        writes: batch.len(),
         bytes,
         checkpoint_sync_ns: storage.last_checkpoint_sync_ns(),
         finished: Instant::now(),
@@ -717,66 +558,10 @@ fn persist_group<S: Storage>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
-
     use bytes::Bytes;
     use skiff_storage::MemoryStorage;
 
     use super::*;
-
-    #[test]
-    fn a_busy_disk_does_not_seal_a_partial_prepared_group() {
-        let (requests, incoming) = mpsc::sync_channel(2);
-        let queue = |index| {
-            let entry = Entry {
-                index,
-                term: 1,
-                command: Bytes::new(),
-            };
-            requests
-                .send(Request::One(QueuedWrite {
-                    write: Write::Append(LogRevision::INITIAL, entry),
-                    bytes: record_bytes(0),
-                }))
-                .unwrap();
-        };
-        let mut groups = GroupCollector {
-            incoming,
-            chunk: Vec::new().into_iter(),
-            next: None,
-            entries: 8,
-            bytes: 4096,
-            delay: Duration::ZERO,
-        };
-        queue(1);
-        let busy = Cell::new(true);
-        let mut entries = Vec::new();
-        let group = groups
-            .next_group(
-                || {
-                    if busy.replace(false) {
-                        queue(2);
-                        false
-                    } else {
-                        true
-                    }
-                },
-                |entry| {
-                    entries.push(entry.index);
-                    Ok(())
-                },
-            )
-            .unwrap();
-        let Some(WriteGroup::Appends {
-            bytes, collection, ..
-        }) = group
-        else {
-            panic!("expected one group of appends");
-        };
-        assert_eq!(entries, [1, 2]);
-        assert_eq!(bytes, 2 * record_bytes(0));
-        assert_eq!(collection.reason, "input_timeout");
-    }
 
     #[test]
     fn encoded_bytes_split_groups_and_release_queue_credit_on_completion() {
@@ -787,7 +572,6 @@ mod tests {
                 group_entries: 16.try_into().unwrap(),
                 queue_bytes: max_wal_record_bytes() + 128,
                 group_bytes: 112,
-                prepare_ahead: true,
                 batch_submissions: true,
             },
             Duration::from_secs(30),
@@ -845,7 +629,6 @@ mod tests {
                 group_entries: 8.try_into().unwrap(),
                 queue_bytes: 4096,
                 group_bytes: 4096,
-                prepare_ahead: true,
                 batch_submissions: true,
             },
             Duration::from_secs(30),
