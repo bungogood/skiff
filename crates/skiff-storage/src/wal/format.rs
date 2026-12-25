@@ -6,9 +6,9 @@ use skiff_core::{Entry, LogIndex};
 
 use crate::Error;
 
-pub(crate) const SEGMENT_HEADER_BYTES: u64 = 4096;
 pub(crate) const SEGMENT_HEADER_LEN: usize = 4096;
-const SEGMENT_HEADER_LEN_U32: u32 = 4096;
+pub(crate) const SEGMENT_HEADER_BYTES: u64 = SEGMENT_HEADER_LEN as u64;
+const SEGMENT_HEADER_LEN_U32: u32 = SEGMENT_HEADER_LEN as u32;
 pub(crate) const HEADER_SLOT_BYTES: usize = 128;
 const SEGMENT_MAGIC: &[u8; 8] = b"SKIFFWAL";
 const SEGMENT_VERSION: u32 = 2;

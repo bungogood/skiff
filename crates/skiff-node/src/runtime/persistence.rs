@@ -1,18 +1,19 @@
+mod lab;
+
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_core::{Entry, Event, HardState, LogIndex, LogRevision};
-use skiff_storage::{MemoryStorage, Storage, wal_record_bytes};
+use skiff_core::{Entry, Event, HardState, LogRevision};
+use skiff_storage::{Storage, wal_record_bytes};
 use skiff_transport::protocol::{MAX_COMMAND_BYTES, WireDomain};
 
 use super::RuntimeError;
 use crate::telemetry::Telemetry;
 
+pub(crate) use lab::LabPersistence;
+
 const SUBMISSION_BATCH: usize = 64;
-// A volatile node has no archived log reader or snapshot path. Stop the lab
-// run before it can retain an unbounded log or discard entries needed for repair.
-const LAB_LOG_ENTRIES: LogIndex = 262_144;
 
 #[derive(Clone, Copy)]
 pub(crate) struct WriterLimits {
@@ -243,59 +244,6 @@ pub(crate) trait Persistence {
 impl<S: Storage> Persistence for S {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
         persist_one(self, write).map(Some)
-    }
-}
-
-pub(crate) enum LabPersistence {
-    Memory(MemoryStorage),
-    None,
-}
-
-impl Persistence for LabPersistence {
-    fn wire_domain(&self) -> WireDomain {
-        match self {
-            Self::Memory(_) => WireDomain::Memory,
-            Self::None => WireDomain::NoStorage,
-        }
-    }
-
-    fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
-        if let Write::Append(_, entry) | Write::ReplaceSuffix(_, entry) = &write
-            && entry.index > LAB_LOG_ENTRIES
-        {
-            return Err(RuntimeError::new(
-                "volatile lab log reached its entry limit",
-            ));
-        }
-        let completion = match self {
-            Self::Memory(storage) => {
-                let mut completion = persist_one(storage, write)?;
-                completion.elapsed = None;
-                completion
-            }
-            Self::None => {
-                // The core still owns the live log. Only implement the
-                // completion interface here; never keep a second copy.
-                let event = match write {
-                    Write::HardState(state) => Event::HardStatePersisted(state),
-                    Write::Append(revision, entry) => Event::LogDurable {
-                        revision,
-                        through: entry.index,
-                    },
-                    Write::ReplaceSuffix(revision, _) => Event::LogSuffixReplaced(revision),
-                };
-                Completion {
-                    event,
-                    elapsed: None,
-                    writes: 0,
-                    bytes: 0,
-                    checkpoint_sync_ns: None,
-                    finished: Instant::now(),
-                    collection: None,
-                }
-            }
-        };
-        Ok(Some(completion))
     }
 }
 
