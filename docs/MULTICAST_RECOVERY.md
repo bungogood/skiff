@@ -2441,8 +2441,33 @@ modestly improved overloaded goodput, without
 demonstrating clean capacity at this offer.
 Grafana: [0.5 ms](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798157831-opaque-disk-wal-short-2-500-3300000ps-60s-drain%2Fskiff-node&from=1798157831000&to=1798157896000).
 
-Grafana: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
+Earlier Grafana runs: [256 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152218-opaque-live-1000000ps-60s-sock-8192KiB-pace1200%2Fskiff-node&from=1798152218000&to=1798152280000),
 [332.8 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798152343-opaque-live-1300000ps-60s-sock-8192KiB-pace1800%2Fskiff-node&from=1798152343000&to=1798152405000).
+
+### Chicago: equal byte rates with 64- and 512-byte commands
+
+Two isolated minute-long runs per size and offer used
+the packing worker, 64 KiB raw ingress, 4.0 Gb/s
+catch-up pacing, and 1.0 ms WAL collection. Both sizes
+delivered 639.96 MB/s with about 3.3–3.4 ms of drain
+at the 640 MB/s offer. At 793.6 MB/s offered:
+
+| Command size | Offered commands/s | Goodput including drain (MB/s) | Drain (ms) | Leader CPU-s | WAL body GB/voter | UDP datagrams received/voter (followers, millions) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 B | 12.4M | 791.96–792.83 | 58–124 | 102.12–103.40 | 24.02 | 18.20 |
+| 256 B (earlier control) | 3.1M | 789.90–790.68 | 222–281 | 95.08–95.97 | 22.64 | 18.42–18.43 |
+| 512 B | 1.55M | 793.53–793.55 | 4–5 | 93.91–94.24 | 22.03 | 18.94 |
+
+All trials reached full apply at all three voters with
+zero UDP drops. The 64-byte runs carried eight times
+as many commands as the 512-byte runs at the same
+user-byte offer, with about 9% more WAL body bytes
+and fewer UDP datagrams. These are synthetic,
+compressible commands; the packet and WAL ratios
+depend on their encoding.
+
+Grafana: [64-byte repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158432-opaque-command-width-1798158056-64-793600000-7-12400000ps-60s-drain%2Fskiff-node&from=1798158432000&to=1798158494000),
+[512-byte repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798158495-opaque-command-width-1798158056-512-793600000-8-1550000ps-60s-drain%2Fskiff-node&from=1798158495000&to=1798158557000).
 
 ### Chicago: scratch reuse comparison
 
