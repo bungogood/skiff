@@ -2509,6 +2509,25 @@ zero UDP drops. The 844.8 MB/s offer remains the
 highest confirmed rate in this campaign.
 Grafana: [0.5 ms at 870.4 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798159435-opaque-command-width-512-wal870-3-500-1700000ps-60s-drain%2Fskiff-node&from=1798159435000&to=1798159499000).
 
+### Chicago: 128-byte command capacity
+
+The same 64 KiB ingress, 4.0 Gb/s catch-up pace and
+1.0 ms WAL collection profile confirmed 6.2M
+128-byte commands/s offered (793.6 MB/s) twice.
+Each voter applied 372M commands, with no UDP drops
+and 0.51–0.52 s of drain. Through the slowest voter,
+drain-inclusive goodput was 6.147–6.148M commands/s
+(786.82–786.93 MB/s). A 6.4M commands/s offer fell
+behind, applying 96.2% of the final third's offer
+during that window and draining in 1.61 s.
+
+Each confirmed run wrote 23.42 GB of WAL body per
+voter. The shared NVMe wrote about 1.23 GB/s while
+the leader handed off about 405 MB/s of live
+multicast data before packet overhead. The median
+sender queue was empty even at 6.4M commands/s.
+Grafana: [6.2M commands/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798160052-opaque-command-width-128-capacity-1798159780600296835-5-6200000ps-60s-drain%2Fskiff-node&from=1798160052000&to=1798160115000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
