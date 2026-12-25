@@ -576,6 +576,43 @@ fn gap_repair_is_bounded_and_does_not_advance_commit() {
 }
 
 #[test]
+fn plain_gap_repair_is_byte_bounded_even_for_empty_entries() {
+    let entries = 300u32;
+    let through = u64::from(entries);
+    let mut node = elect(
+        Node::new(1, [2, 3])
+            .unwrap()
+            .with_multicast_stream()
+            .with_replication_window(entries.try_into().unwrap()),
+    );
+    for _ in 0..entries {
+        node.propose(Bytes::new()).unwrap();
+    }
+    let live = node.step(Event::LogDurable {
+        revision: LogRevision::INITIAL,
+        through,
+    });
+    assert!(live_indexes(&live).eq(1..=through));
+
+    assert!(
+        node.step(Event::Received {
+            from: 2,
+            message: Message::AppendGap {
+                term: 1,
+                first: 1,
+                through,
+            },
+        })
+        .is_empty()
+    );
+    let repairs = node.step(Event::FlushRepairs);
+    // Even an empty entry costs ten bytes: 204 fit, but 205 exceed 2 KiB.
+    assert!(repair_indexes(&repairs).eq(1..=204));
+    assert_eq!(node.peer_match_index(2), Some(0));
+    assert_eq!(node.commit_index(), 0);
+}
+
+#[test]
 fn gap_repair_keeps_the_missing_suffix_after_a_durable_ack() {
     for multicast in [false, true] {
         let node = Node::new(1, [2, 3]).unwrap();

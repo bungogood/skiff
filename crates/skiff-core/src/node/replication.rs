@@ -14,7 +14,6 @@ use super::{
 
 const MAX_REORDER_ENTRIES: u16 = 256;
 const MAX_REORDER_BYTES: usize = 256 * 1024;
-const MAX_GAP_REPAIR_ENTRIES: LogIndex = 256;
 const MAX_GAP_REPAIR_BYTES: u64 = 2 * 1024;
 const MAX_SELECTIVE_REPAIR_ENTRIES: LogIndex = 4_096;
 const MAX_SELECTIVE_REPAIR_BYTES: u64 = 192 * 1024;
@@ -684,11 +683,9 @@ impl Node {
             return Vec::new();
         }
         progress.repaired_gap_this_tick = true;
-        let capped = self.log.window_tip(
-            first - 1,
-            through.min(first.saturating_add(MAX_GAP_REPAIR_ENTRIES - 1)),
-            MAX_GAP_REPAIR_BYTES,
-        );
+        let capped = self
+            .log
+            .window_tip(first - 1, through, MAX_GAP_REPAIR_BYTES);
         if self.multicast.is_some() {
             progress.pending_gap = Some((first, capped));
             return Vec::new();
