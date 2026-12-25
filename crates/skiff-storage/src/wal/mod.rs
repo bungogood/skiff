@@ -56,14 +56,15 @@ impl SegmentedWal {
     /// Returns an error when configuration is invalid, storage operations fail,
     /// or an existing segment fails format, checksum, or continuity validation.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
-        Ok(Self::open_scanned(directory.as_ref(), config, None)?.0)
+        Ok(Self::open_scanned(directory.as_ref(), config, None, |_, _| Ok(()))?.0)
     }
 
-    pub(crate) fn open_scanned(
+    pub(crate) fn open_scanned<T>(
         directory: &Path,
         config: Config,
         scan: Option<RecoveryScan>,
-    ) -> Result<(Self, Option<ScannedLog>), Error> {
+        validate: impl FnOnce(&Self, Option<ScannedLog>) -> Result<T, Error>,
+    ) -> Result<(Self, T), Error> {
         let config = config.validate()?;
         let directory = directory.to_path_buf();
         fs::create_dir_all(&directory)?;
@@ -90,8 +91,12 @@ impl SegmentedWal {
             last_checkpoint_sync_ns: None,
             poisoned: false,
         };
+        let validated = validate(&wal, scanned)?;
+        if !segment_paths.is_empty() {
+            segment::stabilize(&mut wal.active.file, wal.active.generation)?;
+        }
         wal.maybe_prepare_next();
-        Ok((wal, scanned))
+        Ok((wal, validated))
     }
 
     /// Reads an explicit half-open range of appended entries.
@@ -453,12 +458,10 @@ fn recover_index(
             bytes_before: byte_end,
         };
         if active {
-            let mut file = segment::reopen(path)?;
-            segment::stabilize(&mut file, header)?;
             let active = ActiveSegment {
                 id: header.id,
                 first_index: header.first_index,
-                file,
+                file: segment::reopen(path)?,
                 write_offset: header.write_offset,
                 generation: header.generation,
             };
@@ -554,7 +557,9 @@ mod tests {
             current_term: 1,
             voted_for: None,
         });
-        let (wal, scanned) = SegmentedWal::open_scanned(dir.path(), config(), Some(scan)).unwrap();
+        let (wal, scanned) =
+            SegmentedWal::open_scanned(dir.path(), config(), Some(scan), |_, scanned| Ok(scanned))
+                .unwrap();
         let (scan, recovered_tail) = scanned.unwrap();
         let node = Node::recover_from_scan(
             1,

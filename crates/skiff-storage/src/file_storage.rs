@@ -28,7 +28,7 @@ impl FileStorage {
     /// corruption failures. An initialized directory missing its hard state
     /// or committed WAL segments is rejected rather than treated as a new node.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
-        Ok(Self::open_storage(directory.as_ref(), config, false)?.0)
+        Ok(Self::open_storage(directory.as_ref(), config, false, |_, _| Ok(()))?.0)
     }
 
     /// Opens storage and validates Raft's durable prefix in one scan.
@@ -43,25 +43,26 @@ impl FileStorage {
         peers: impl IntoIterator<Item = NodeId>,
     ) -> Result<(Self, Node), Error> {
         let directory = directory.as_ref();
-        let (storage, scanned) = Self::open_storage(directory, config, true)?;
-        let (scan, tail) =
-            scanned.ok_or_else(|| Error::corruption(directory, 0, "missing Raft recovery scan"))?;
-        let node = Node::recover_from_scan(
-            id,
-            peers,
-            scan,
-            storage.wal.durable_index(),
-            tail,
-            Box::new(storage.wal.reader()),
-        )?;
-        Ok((storage, node))
+        Self::open_storage(directory, config, true, |wal, scanned| {
+            let (scan, tail) = scanned
+                .ok_or_else(|| Error::corruption(directory, 0, "missing Raft recovery scan"))?;
+            Ok(Node::recover_from_scan(
+                id,
+                peers,
+                scan,
+                wal.durable_index(),
+                tail,
+                Box::new(wal.reader()),
+            )?)
+        })
     }
 
-    fn open_storage(
+    fn open_storage<T>(
         directory: &Path,
         config: Config,
         recover_node: bool,
-    ) -> Result<(Self, Option<ScannedLog>), Error> {
+        validate: impl FnOnce(&SegmentedWal, Option<ScannedLog>) -> Result<T, Error>,
+    ) -> Result<(Self, T), Error> {
         let initialized = read_manifest(directory)?;
         if initialized && !crate::wal::has_committed_segments(directory)? {
             return Err(Error::MissingWalSegments {
@@ -75,11 +76,11 @@ impl FileStorage {
             HardStateStore::open(directory)?
         };
         let scan = recover_node.then(|| RecoveryScan::new(hard_state.state()));
-        let (wal, scanned) = SegmentedWal::open_scanned(directory, config, scan)?;
+        let (wal, validated) = SegmentedWal::open_scanned(directory, config, scan, validate)?;
         if !initialized {
             publish_manifest(directory)?;
         }
-        Ok((Self { wal, hard_state }, scanned))
+        Ok((Self { wal, hard_state }, validated))
     }
 }
 

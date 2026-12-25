@@ -163,6 +163,8 @@ fn raft_validation_uses_only_the_physically_selected_checkpoint() {
         } else {
             // Valid checksum bytes must not make the future term acceptable,
             // or cause fallback to an older, semantically valid checkpoint.
+            let segment = directory.path().join("segment-00000000000000000000.wal");
+            let before = fs::read(&segment).unwrap();
             let Err(Error::Recovery(RecoveryError::EntryTermAfterHardState {
                 index: 2,
                 entry_term: 3,
@@ -171,6 +173,7 @@ fn raft_validation_uses_only_the_physically_selected_checkpoint() {
             else {
                 panic!("a valid checkpoint with an invalid Raft term must fail recovery");
             };
+            assert_eq!(fs::read(segment).unwrap(), before);
         }
     }
 }

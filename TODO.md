@@ -4,6 +4,29 @@ Keep one deterministic, `no_std` consensus core. The runtime owns storage,
 transport, timers, and application execution. Compare performance changes
 under the same quorum and durability rules.
 
+## Review fixes, in order
+
+- [x] Validate the selected WAL checkpoint before stabilizing it. Rejected
+  Raft recovery must leave the checkpoint bytes unchanged.
+- [ ] Reject decreasing entry terms in both recovery paths. Check the
+  invariant in the extracted scan proof and in public recovery tests.
+- [ ] Make Lean results importable from a separate module. Distinguish
+  extracted Rust contracts, abstract models, and proofs connecting them.
+  Pin and verify the extraction tools in CI, check axiom dependencies, and
+  automate mutations that exercise callers as well as predicates.
+- [ ] Connect deferred ACKs to exact log-prefix evidence across stale
+  completions, suffix replacement, and restart. Construct a certificate from
+  the leader's actual quorum selection, then prove election preservation.
+- [ ] Verify the DTLS admission call sites, session transitions, and
+  classifier-to-decoder agreement rather than just the Boolean predicates.
+- [ ] Measure timer delay and lock hold times under cold WAL repair. Make
+  history reads and failures explicit at the core boundary.
+- [ ] Make outbound capacity handling consistent across transports. Measure
+  queued, consumed, dropped, and transmitted work separately.
+- [ ] Test crash boundaries around publication, rotation, and truncation on
+  Linux storage fault fixtures. Document what the checkpoint slots and
+  filesystem syncs actually guarantee.
+
 ## Next: repair and backpressure
 
 - [x] Model MoldUDP-style receipt hints, durable ACKs, and repair deadlines

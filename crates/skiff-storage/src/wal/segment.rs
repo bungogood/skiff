@@ -224,12 +224,12 @@ pub(super) fn read_record(
     decode_record(path, offset, buffer)
 }
 
-pub(super) fn stabilize(file: &mut File, recovered: SegmentHeader) -> Result<(), Error> {
+pub(super) fn stabilize(file: &mut File, generation: u64) -> Result<(), Error> {
     // A process restart can see dirty kernel pages. Sync the chosen prefix
     // before invalidating the other slot, which may be the only stable one.
     file.sync_data()?;
     // Do not leave a discarded checkpoint available when reusing its offsets.
-    let other_slot = (1 - recovered.generation % 2) * HEADER_SLOT_BYTES as u64;
+    let other_slot = (1 - generation % 2) * HEADER_SLOT_BYTES as u64;
     file.seek(SeekFrom::Start(other_slot))?;
     file.write_all(&[0; HEADER_SLOT_BYTES])?;
     file.sync_data()?;
