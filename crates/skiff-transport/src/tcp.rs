@@ -1,9 +1,14 @@
+mod tls;
+
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, IoSlice, Read, Write};
+use std::io::{self, BufRead, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use rustls::{ClientConnection, ServerConnection, Stream};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use tls::Tls;
 
 use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
 
@@ -22,6 +27,7 @@ pub struct TcpTransport {
     hello: [u8; HELLO_BYTES],
     peers: BTreeMap<SocketAddr, Outgoing>,
     incoming: VecDeque<Incoming>,
+    tls: Option<Tls>,
 }
 
 impl TcpTransport {
@@ -33,6 +39,33 @@ impl TcpTransport {
     pub fn bind(
         bind: SocketAddr,
         peers: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<Self, Error> {
+        Self::bind_inner(bind, peers, None)
+    }
+
+    /// Starts a TLS 1.3 listener requiring mutual authentication and a unique
+    /// pinned leaf certificate per peer endpoint. The local leaf must support
+    /// client and server authentication and contain the listening IP as an IP SAN.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid PEM credentials, invalid endpoints, or bind failure.
+    pub fn bind_tls<P: AsRef<Path>>(
+        bind: SocketAddr,
+        ca: &Path,
+        certificate: &Path,
+        private_key: &Path,
+        peers: impl IntoIterator<Item = (SocketAddr, P)>,
+    ) -> Result<Self, Error> {
+        let tls = Tls::load(ca, certificate, private_key, peers)?;
+        let endpoints: Vec<_> = tls.endpoints().collect();
+        Self::bind_inner(bind, endpoints, Some(tls))
+    }
+
+    fn bind_inner(
+        bind: SocketAddr,
+        peers: impl IntoIterator<Item = SocketAddr>,
+        tls: Option<Tls>,
     ) -> Result<Self, Error> {
         let listener = TcpListener::bind(bind)?;
         listener.set_nonblocking(true)?;
@@ -57,6 +90,7 @@ impl TcpTransport {
             hello,
             peers: outgoing,
             incoming: VecDeque::new(),
+            tls,
         })
     }
 
@@ -67,7 +101,10 @@ impl TcpTransport {
 
     fn pump_sends(&mut self, now: Instant) {
         for (&address, peer) in &mut self.peers {
-            if peer.pump(self.local, address, &self.hello, now).is_err() {
+            if peer
+                .pump(self.local, address, &self.hello, now, self.tls.as_ref())
+                .is_err()
+            {
                 // As with lost UDP, Raft retries messages after peer failure.
                 // Never resend a partial TCP frame on the old connection.
                 *peer = Outgoing::new(now + RETRY_DELAY);
@@ -87,7 +124,14 @@ impl TcpTransport {
                         continue;
                     }
                     stream.set_nonblocking(true)?;
-                    self.incoming.push_back(Incoming::new(stream, source, now));
+                    let tls = self
+                        .tls
+                        .as_ref()
+                        .map(Tls::server)
+                        .transpose()?
+                        .map(Box::new);
+                    self.incoming
+                        .push_back(Incoming::new(stream, source, now, tls));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -117,7 +161,9 @@ impl DatagramTransport for TcpTransport {
                     Ok(accepted)
                 };
             };
-            peer.enqueue(datagram.bytes, now);
+            if now >= peer.retry_at {
+                peer.frames.enqueue(datagram.bytes);
+            }
             accepted += 1;
         }
         self.pump_sends(now);
@@ -141,7 +187,7 @@ impl DatagramTransport for TcpTransport {
                 break;
             };
             let old_peer = incoming.peer;
-            match incoming.receive(&self.peers, max_datagram_bytes) {
+            match incoming.receive(&self.peers, max_datagram_bytes, self.tls.as_ref()) {
                 Ok(frame) => {
                     if old_peer.is_none()
                         && let Some(peer) = incoming.peer
@@ -169,10 +215,8 @@ impl DatagramTransport for TcpTransport {
 
 struct Outgoing {
     stream: Option<TcpStream>,
-    queue: VecDeque<Frame>,
-    queued_bytes: usize,
-    hello_offset: usize,
-    frame_offset: usize,
+    tls: Option<Box<ClientConnection>>,
+    frames: SendQueue,
     retry_at: Instant,
     connect_by: Instant,
     connected: bool,
@@ -182,25 +226,11 @@ impl Outgoing {
     fn new(now: Instant) -> Self {
         Self {
             stream: None,
-            queue: VecDeque::new(),
-            queued_bytes: 0,
-            hello_offset: 0,
-            frame_offset: 0,
+            tls: None,
+            frames: SendQueue::default(),
             retry_at: now,
             connect_by: now,
             connected: false,
-        }
-    }
-
-    fn enqueue(&mut self, frame: &Frame, now: Instant) {
-        // Bound each peer independently. On overload, discard the new whole
-        // frame rather than stall peers that can still form a quorum.
-        if now >= self.retry_at
-            && self.queue.len() < QUEUE_FRAMES
-            && self.queued_bytes + frame.len() <= QUEUE_BYTES
-        {
-            self.queued_bytes += frame.len();
-            self.queue.push_back(frame.clone());
         }
     }
 
@@ -210,12 +240,17 @@ impl Outgoing {
         peer: SocketAddr,
         hello: &[u8],
         now: Instant,
+        security: Option<&Tls>,
     ) -> io::Result<()> {
-        if self.queue.is_empty() {
+        if self.frames.queue.is_empty() && !self.tls.as_ref().is_some_and(|tls| tls.wants_write()) {
             return Ok(());
         }
         if self.stream.is_none() {
             self.stream = Some(connect(local, peer)?);
+            self.tls = security
+                .map(|tls| tls.client(peer))
+                .transpose()?
+                .map(Box::new);
             self.connect_by = now + HANDSHAKE_TIMEOUT;
         }
         let stream = self.stream.as_mut().expect("outgoing stream was created");
@@ -235,6 +270,44 @@ impl Outgoing {
             }
             self.connected = true;
         }
+        if let Some(tls) = &mut self.tls {
+            if self.frames.hello_offset == 0 {
+                if !drive_handshake(tls, stream, self.connect_by, now)? {
+                    return Ok(());
+                }
+                if let Some(security) = security {
+                    security.authenticate(peer, tls.peer_certificates())?;
+                }
+            }
+            let mut encrypted = Stream::new(tls.as_mut(), stream);
+            self.frames.write(&mut encrypted, hello)?;
+            ignore_pending(encrypted.flush())?;
+        } else {
+            self.frames.write(stream, hello)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SendQueue {
+    queue: VecDeque<Frame>,
+    queued_bytes: usize,
+    hello_offset: usize,
+    frame_offset: usize,
+}
+
+impl SendQueue {
+    fn enqueue(&mut self, frame: &Frame) {
+        // Bound each peer independently. On overload, discard the new whole
+        // frame rather than stall peers that can still form a quorum.
+        if self.queue.len() < QUEUE_FRAMES && self.queued_bytes + frame.len() <= QUEUE_BYTES {
+            self.queued_bytes += frame.len();
+            self.queue.push_back(frame.clone());
+        }
+    }
+
+    fn write(&mut self, stream: &mut impl Write, hello: &[u8]) -> io::Result<()> {
         for _ in 0..IO_BUDGET {
             let Some(frame) = self.queue.front() else {
                 break;
@@ -285,7 +358,7 @@ fn connect(mut local: SocketAddr, peer: SocketAddr) -> io::Result<TcpStream> {
     Ok(socket.into())
 }
 
-fn write_slices(stream: &mut TcpStream, slices: &[IoSlice<'_>]) -> io::Result<usize> {
+fn write_slices(stream: &mut impl Write, slices: &[IoSlice<'_>]) -> io::Result<usize> {
     match stream.write_vectored(slices) {
         Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero)),
         Err(error)
@@ -300,6 +373,7 @@ fn write_slices(stream: &mut TcpStream, slices: &[IoSlice<'_>]) -> io::Result<us
 
 struct Incoming {
     stream: TcpStream,
+    tls: Option<Box<ServerConnection>>,
     source: SocketAddr,
     peer: Option<SocketAddr>,
     header: [u8; HELLO_BYTES],
@@ -309,9 +383,15 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn new(stream: TcpStream, source: SocketAddr, now: Instant) -> Self {
+    fn new(
+        stream: TcpStream,
+        source: SocketAddr,
+        now: Instant,
+        tls: Option<Box<ServerConnection>>,
+    ) -> Self {
         Self {
             stream,
+            tls,
             source,
             peer: None,
             header: [0; HELLO_BYTES],
@@ -325,9 +405,10 @@ impl Incoming {
         &mut self,
         peers: &BTreeMap<SocketAddr, Outgoing>,
         max_bytes: usize,
+        security: Option<&Tls>,
     ) -> io::Result<Option<ReceivedDatagram>> {
         if self.peer.is_none() {
-            if !read_available(&mut self.stream, &mut self.header, &mut self.offset)? {
+            if !self.read_header(HELLO_BYTES)? {
                 return Ok(None);
             }
             let mut peer = self.source;
@@ -335,11 +416,17 @@ impl Incoming {
             if self.header[..4] != HELLO_MAGIC || !peers.contains_key(&peer) {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
+            if let Some(security) = security {
+                security.authenticate(
+                    peer,
+                    self.tls.as_ref().and_then(|tls| tls.peer_certificates()),
+                )?;
+            }
             self.peer = Some(peer);
             self.offset = 0;
         }
         if self.frame.is_none() {
-            if !read_available(&mut self.stream, &mut self.header[..2], &mut self.offset)? {
+            if !self.read_header(2)? {
                 return Ok(None);
             }
             let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
@@ -351,17 +438,34 @@ impl Incoming {
         }
         let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
         let frame = self.frame.as_mut().expect("read the frame length");
-        let socket = SockRef::from(&self.stream);
-        while frame.len() < length {
-            let filled = frame.len();
-            let received =
-                read_some(|| socket.recv(&mut frame.spare_capacity_mut()[..length - filled]))?;
-            if received == 0 {
-                return Ok(None);
+        if let Some(tls) = &mut self.tls {
+            let mut encrypted = Stream::new(tls.as_mut(), &mut self.stream);
+            while frame.len() < length {
+                let available = match encrypted.fill_buf() {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if available.is_empty() {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                let take = available.len().min(length - frame.len());
+                frame.extend_from_slice(&available[..take]);
+                encrypted.consume(take);
             }
-            // SAFETY: recv initialized this many bytes in the supplied spare
-            // capacity, bounded by the remaining length of this frame.
-            unsafe { frame.set_len(filled + received) };
+        } else {
+            let socket = SockRef::from(&self.stream);
+            while frame.len() < length {
+                let filled = frame.len();
+                let received =
+                    read_some(|| socket.recv(&mut frame.spare_capacity_mut()[..length - filled]))?;
+                if received == 0 {
+                    return Ok(None);
+                }
+                // SAFETY: recv initialized this many bytes in the supplied spare
+                // capacity, bounded by the remaining length of this frame.
+                unsafe { frame.set_len(filled + received) };
+            }
         }
         Ok(Some(ReceivedDatagram {
             source: self.peer.expect("handshake completed"),
@@ -369,10 +473,45 @@ impl Incoming {
             truncated: false,
         }))
     }
+
+    fn read_header(&mut self, length: usize) -> io::Result<bool> {
+        let target = &mut self.header[..length];
+        if let Some(tls) = &mut self.tls {
+            let mut encrypted = Stream::new(tls.as_mut(), &mut self.stream);
+            read_available(&mut encrypted, target, &mut self.offset)
+        } else {
+            read_available(&mut self.stream, target, &mut self.offset)
+        }
+    }
+}
+
+fn drive_handshake(
+    tls: &mut ClientConnection,
+    socket: &mut TcpStream,
+    deadline: Instant,
+    now: Instant,
+) -> io::Result<bool> {
+    if tls.is_handshaking() {
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TCP TLS handshake timed out",
+            ));
+        }
+        ignore_pending(tls.complete_io(socket).map(|_| ()))?;
+    }
+    Ok(!tls.is_handshaking())
+}
+
+fn ignore_pending(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        result => result,
+    }
 }
 
 fn read_available(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     target: &mut [u8],
     offset: &mut usize,
 ) -> io::Result<bool> {

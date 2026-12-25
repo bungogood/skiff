@@ -159,9 +159,9 @@ inside the `SP1` command payload.
 
 Frames are capped at 1,452 bytes across transports for the shared IPv6 MTU
 budget; the node's raw user-command limit is 1,392 bytes. All voters in a
-cluster must use the same payload format. Sender identity is established by
-the runtime's exact configured source address mapping; cryptographic peer
-authentication is not implemented.
+cluster must use the same payload format. The runtime maps configured source
+addresses to voters. The `tcp-tls` transport also authenticates the
+certificate assigned to each endpoint.
 
 `Frame` is an alias for `Bytes`. Core log entries, messages, and received
 frames can share backing allocations. UDP receives into a reusable slab;
@@ -201,7 +201,9 @@ local loopback. The same socket continues to carry unicast control and response
 traffic. The TCP profile uses the same message codec and durability path over
 point-to-point streams. Each frame has a two-byte length prefix. A connection
 announces its listening port so the runtime can map the source IP and port to
-the configured peer; this is an endpoint check, not peer authentication.
+the configured peer. With `tcp-tls`, the preface and frames travel inside
+TLS 1.3; the receiver checks the certificate pin before accepting the endpoint
+claimed by the preface.
 
 ## Runtime
 
@@ -497,6 +499,37 @@ Outgoing connections and queues are bounded per peer. A disconnect or a full
 peer queue can lose Raft frames without blocking the other peers; Raft's
 ordinary retries remain responsible for recovery. TCP does not use
 `udp_socket_buffer_bytes`.
+
+To encrypt and authenticate TCP replication, use `mode = "tcp-tls"` on all
+voters. For example, on voter 1:
+
+```toml
+[transport]
+mode = "tcp-tls"
+ca_file = "pki/cluster-ca.pem"
+cert_file = "pki/node-1.pem"
+key_file = "pki/node-1.key"
+
+[[peers]]
+id = 2
+address = "192.0.2.2:9000"
+tls_cert_file = "pki/node-2-leaf.pem"
+
+[[peers]]
+id = 3
+address = "192.0.2.3:9000"
+tls_cert_file = "pki/node-3-leaf.pem"
+```
+
+Credential paths are relative to the TOML file. Use a dedicated CA, a separate
+private key per voter, and leaf certificates valid for both TLS server and
+client authentication. Each leaf needs the IP used by the other voters to
+connect to it in an IP SAN. The local certificate file is leaf-first, followed
+by any intermediates. Each peer pin file contains only that voter's leaf
+certificate. Peers must have distinct pins. Rotation requires distributing
+the new pins and coordinating restarts. Both sides verify the certificate
+chain and pin; there is no plaintext fallback or TLS 0-RTT. Use separate
+credentials per cluster.
 
 `run_duration_ms` and `proposals` are optional top-level keys. Put them before
 any table headers. Without them the node runs until stopped and has no startup
@@ -1405,7 +1438,7 @@ Not yet implemented:
 
 - persisted commit/application progress and replay;
 - snapshots, compaction, and membership changes;
-- cryptographic peer authentication;
+- cryptographic peer authentication for UDP;
 - a defined command state machine.
 
 ## Deterministic Verification
@@ -1465,12 +1498,36 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
 
 ## Deployment profiles
 
-Use `mode = "udp-multicast"` in `[transport]` for multicast on a private
-network, or `mode = "tcp"` for point-to-point replication. Both run the
-same Raft and payload code. Multicast uses receiver-driven recovery on one
-socket. The loopback example defaults to UDP unicast. The former `udp-multicast-tcp`
-experiment is available in commit `d091bed`.
-QUIC is not implemented.
+Use `mode = "udp-multicast"` in `[transport]` for multicast on a trusted,
+private network, `mode = "tcp-tls"` for mutually authenticated point-to-point
+replication, or `mode = "tcp"` for the plaintext TCP baseline. All run the same
+Raft and payload code. Multicast uses receiver-driven recovery on one socket.
+The loopback example defaults to UDP unicast. The former `udp-multicast-tcp`
+experiment is available in commit `d091bed`. QUIC is not implemented.
+
+### Multicast security design
+
+DTLS sessions are point-to-point. A session can deliver a group key, but it
+does not make one DTLS record decryptable by every receiver. Skiff already
+has a mutually authenticated TCP channel to build on, so adding DTLS solely
+for key delivery would duplicate that work.
+
+A candidate design is to carry votes, ACKs, gap requests, directed repairs,
+and group key distribution over mutually authenticated TLS. Use multicast
+only for live data and shared repairs. An authorized distributor can issue a
+key for each group epoch over TLS and rotate it when the authorized set
+changes. Use a standard AEAD through an established library and authenticate
+the cluster, epoch, sender, and packet sequence with the data. All receivers
+holding the group key could produce valid AEAD tags, so use independent sender
+signatures if multicast packets must prove who sent them. This authenticates
+sender identity; it does not change Raft's crash-fault model.
+
+Before implementing an envelope, specify how receivers learn and retire
+epochs, how restarts avoid nonce reuse even after interrupted persistence,
+and how a replay window tolerates reordered packets and late repair. Treat a
+new repair transmission as a new packet. Budget envelope overhead against
+the MTU and measure it with the 32- and 256-byte workloads. Until that design
+is implemented, both UDP modes require a trusted private network.
 
 Set `data_dir` in each node's TOML. The CLI always uses disk storage;
 term, vote, and log completions follow the disk publication barriers.

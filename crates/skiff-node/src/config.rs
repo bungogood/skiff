@@ -35,11 +35,16 @@ pub(crate) struct NodeConfig {
     pub(crate) proposals: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Transport {
     UdpUnicast {},
     Tcp {},
+    TcpTls {
+        ca_file: PathBuf,
+        cert_file: PathBuf,
+        key_file: PathBuf,
+    },
     UdpMulticast {
         group: SocketAddrV4,
         interface: Ipv4Addr,
@@ -57,6 +62,7 @@ impl Default for Transport {
 pub(crate) struct Peer {
     pub(crate) id: NodeId,
     pub(crate) address: SocketAddr,
+    pub(crate) tls_cert_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +130,21 @@ impl NodeConfig {
             .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
         if let Some(parent) = path.parent() {
             config.data_dir = parent.join(&config.data_dir);
+            if let Transport::TcpTls {
+                ca_file,
+                cert_file,
+                key_file,
+            } = &mut config.transport
+            {
+                *ca_file = parent.join(&*ca_file);
+                *cert_file = parent.join(&*cert_file);
+                *key_file = parent.join(&*key_file);
+                for peer in &mut config.peers {
+                    if let Some(pin) = &mut peer.tls_cert_file {
+                        *pin = parent.join(&*pin);
+                    }
+                }
+            }
         }
         Ok(config)
     }
@@ -170,12 +191,12 @@ impl NodeConfig {
                 "performance.wal_group_delay_us must be at most {MAX_WAL_GROUP_DELAY_US}"
             ));
         }
-        if let Transport::Tcp {} = self.transport
+        if let Transport::Tcp {} | Transport::TcpTls { .. } = self.transport
             && self.performance.udp_socket_buffer_bytes.is_some()
         {
             return Err("performance.udp_socket_buffer_bytes is only valid for UDP".into());
         }
-        if let Transport::Tcp {} = self.transport
+        if let Transport::Tcp {} | Transport::TcpTls { .. } = self.transport
             && self.performance.udp_pace_mbps.is_some()
         {
             return Err("performance.udp_pace_mbps is only valid for UDP".into());
@@ -254,7 +275,7 @@ impl NodeConfig {
                 }
                 SocketAddrV4::new(interface, group.port()).into()
             }
-            Transport::UdpUnicast {} | Transport::Tcp {} => self.bind,
+            Transport::UdpUnicast {} | Transport::Tcp {} | Transport::TcpTls { .. } => self.bind,
         };
         let mut ids = BTreeSet::new();
         let mut addresses = BTreeSet::new();
@@ -265,13 +286,23 @@ impl NodeConfig {
             if !is_unicast(peer.address.ip()) || peer.address.port() == 0 {
                 return Err(format!("peer {} must use a unicast endpoint", peer.id));
             }
-            if let Transport::Tcp {} = self.transport
+            if let Transport::Tcp {} | Transport::TcpTls { .. } = self.transport
                 && peer.address.is_ipv4() != self.bind.is_ipv4()
             {
                 return Err(format!(
                     "peer {} must use the TCP listener's address family",
                     peer.id
                 ));
+            }
+            match (&self.transport, &peer.tls_cert_file) {
+                (Transport::TcpTls { .. }, Some(_)) => {}
+                (Transport::TcpTls { .. }, None) | (_, Some(_)) => {
+                    return Err(format!(
+                        "peer {} must specify tls_cert_file exactly when using tcp-tls",
+                        peer.id
+                    ));
+                }
+                (_, None) => {}
             }
             if let Transport::UdpMulticast { group, .. } = self.transport
                 && (!peer.address.is_ipv4() || peer.address.port() != group.port())
@@ -377,6 +408,30 @@ mod tests {
         ))
         .unwrap();
         assert!(paced.validate().unwrap_err().contains("udp_pace_mbps"));
+    }
+
+    #[test]
+    fn tcp_tls_requires_a_certificate_pin_for_each_peer() {
+        let tls = r#"
+            [transport]
+            mode = "tcp-tls"
+            ca_file = "pki/ca.pem"
+            cert_file = "pki/one.pem"
+            key_file = "pki/one.key"
+        "#;
+        let missing_pin: NodeConfig = toml::from_str(&format!("{UNICAST}\n{tls}")).unwrap();
+        assert!(
+            missing_pin
+                .validate()
+                .unwrap_err()
+                .contains("tls_cert_file")
+        );
+
+        let pinned = UNICAST.replace("9401\" }", "9401\", tls_cert_file = \"pki/two.pem\" }");
+        let config: NodeConfig = toml::from_str(&format!("{pinned}\n{tls}")).unwrap();
+        config.validate().unwrap();
+        let config: NodeConfig = toml::from_str(&pinned).unwrap();
+        assert!(config.validate().unwrap_err().contains("tcp-tls"));
     }
 
     #[test]

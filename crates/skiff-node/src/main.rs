@@ -5,7 +5,6 @@ mod saturation;
 mod telemetry;
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -57,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|peer| (peer.id, peer.address))
         .collect::<BTreeMap<_, _>>();
-    let (profile, transport) = open_transport(&config, peers.values().copied())?;
+    let (profile, transport) = open_transport(&config)?;
     let (storage, node) = FileStorage::open_node(
         config.data_dir.join("payload-v1"),
         Config::default(),
@@ -137,13 +136,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn open_transport(
     config: &NodeConfig,
-    peers: impl IntoIterator<Item = SocketAddr>,
 ) -> Result<(TransportProfile, Box<dyn DatagramTransport>), skiff_transport::Error> {
-    let (profile, transport) = match config.transport {
+    let (profile, transport) = match &config.transport {
         Transport::Tcp {} => {
             return Ok((
                 TransportProfile::Tcp,
-                Box::new(TcpTransport::bind(config.bind, peers)?),
+                Box::new(TcpTransport::bind(
+                    config.bind,
+                    config.peers.iter().map(|peer| peer.address),
+                )?),
+            ));
+        }
+        Transport::TcpTls {
+            ca_file,
+            cert_file,
+            key_file,
+        } => {
+            let pins = config
+                .peers
+                .iter()
+                .map(|peer| {
+                    let pin = peer.tls_cert_file.as_deref().ok_or(
+                        skiff_transport::Error::InvalidInput("TCP TLS peer has no certificate"),
+                    )?;
+                    Ok((peer.address, pin))
+                })
+                .collect::<Result<Vec<_>, skiff_transport::Error>>()?;
+            return Ok((
+                TransportProfile::TcpTls,
+                Box::new(TcpTransport::bind_tls(
+                    config.bind,
+                    ca_file,
+                    cert_file,
+                    key_file,
+                    pins,
+                )?),
             ));
         }
         Transport::UdpUnicast {} => (
@@ -152,9 +179,9 @@ fn open_transport(
         ),
         Transport::UdpMulticast { group, interface } => (
             TransportProfile::UdpMulticast {
-                group: group.into(),
+                group: (*group).into(),
             },
-            UdpTransport::bind_multicast_v4(config.bind, group, interface)?,
+            UdpTransport::bind_multicast_v4(config.bind, *group, *interface)?,
         ),
     };
     if let Some(bytes) = config.performance.udp_socket_buffer_bytes {

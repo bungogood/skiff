@@ -35,6 +35,7 @@ pub(crate) enum TransportProfile {
     UdpUnicast,
     UdpMulticast { group: SocketAddr },
     Tcp,
+    TcpTls,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +53,7 @@ impl TransportProfile {
             Self::UdpUnicast => "udp-unicast",
             Self::UdpMulticast { .. } => "udp-multicast",
             Self::Tcp => "tcp",
+            Self::TcpTls => "tcp-tls",
         }
     }
 }
@@ -340,7 +342,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
         let node = match config.transport_profile {
             TransportProfile::UdpMulticast { .. } => node.with_multicast_stream(),
-            TransportProfile::UdpUnicast | TransportProfile::Tcp => node,
+            TransportProfile::UdpUnicast | TransportProfile::Tcp | TransportProfile::TcpTls => node,
         };
         let now = Instant::now();
         let election_span_ms = (election_max - election_min).as_millis().saturating_add(1);
@@ -1030,7 +1032,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
         let multicast = match self.profile {
             TransportProfile::UdpMulticast { .. } => true,
-            TransportProfile::Tcp | TransportProfile::UdpUnicast => false,
+            TransportProfile::Tcp | TransportProfile::TcpTls | TransportProfile::UdpUnicast => {
+                false
+            }
         };
         while !self.outbound.is_empty() {
             let now = Instant::now();
