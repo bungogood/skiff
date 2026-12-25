@@ -149,7 +149,7 @@ type Completed = Result<Completion, RuntimeError>;
 
 pub(crate) struct Completion {
     event: Event,
-    elapsed: Option<Duration>,
+    elapsed: Duration,
     writes: usize,
     bytes: usize,
     checkpoint_sync_ns: Option<u64>,
@@ -159,9 +159,9 @@ pub(crate) struct Completion {
 
 impl Completion {
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
-        let Some(elapsed) = self.elapsed.filter(|_| telemetry.enabled()) else {
+        if !telemetry.enabled() {
             return self.event;
-        };
+        }
         if let Some(collection) = self.collection {
             telemetry.wal_group_timing(
                 collection.reason,
@@ -171,9 +171,9 @@ impl Completion {
             );
         }
         if let Event::HardStatePersisted(_) = &self.event {
-            telemetry.hard_state_persisted(elapsed);
+            telemetry.hard_state_persisted(self.elapsed);
         } else {
-            telemetry.log_persisted(elapsed, self.writes as u64, self.bytes);
+            telemetry.log_persisted(self.elapsed, self.writes as u64, self.bytes);
             if let Some(sync_ns) = self.checkpoint_sync_ns {
                 telemetry.wal_checkpoint(sync_ns);
             }
@@ -413,7 +413,7 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
     };
     Ok(Completion {
         event,
-        elapsed: Some(started.elapsed()),
+        elapsed: started.elapsed(),
         writes: 1,
         bytes,
         checkpoint_sync_ns: None,
@@ -437,7 +437,7 @@ fn persist_appends(
         .map_err(|error| RuntimeError::storage("log synchronization", error))?;
     Ok(Completion {
         event: Event::LogDurable { revision, through },
-        elapsed: Some(started.elapsed()),
+        elapsed: started.elapsed(),
         writes: batch.len(),
         bytes,
         checkpoint_sync_ns: storage.last_checkpoint_sync_ns(),

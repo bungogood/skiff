@@ -5,31 +5,26 @@ import Mathlib.Util.AssertNoSorry
 
 namespace Skiff.StorageContract
 
-inductive Mode where
-  | disk | memory | none
-  deriving DecidableEq
-
 structure Ack (Entry : Type) where
   sender : Nat
-  mode : Mode
+  diskIdentity : Bool
   entries : List Entry
 
--- Abstract the checked wire domain and source endpoint. In this model the
--- transport can drop, delay, reorder, and duplicate sent frames.
+-- The disk-only receiver checks the wire identity and source endpoint.
+-- Transport may drop, delay, reorder, and duplicate sent frames.
 def Accepted {Entry : Type} (sent : List (Ack Entry)) (source : Nat)
-    (receiver : Mode) (ack : Ack Entry) : Prop :=
-  ack ∈ sent ∧ ack.sender = source ∧ ack.mode = receiver
+    (ack : Ack Entry) : Prop :=
+  ack ∈ sent ∧ ack.sender = source ∧ ack.diskIdentity = true
 
--- At the evidence point, a disk sender has published this exact prefix.
--- A volatile sender does not make that assertion.
+-- At the evidence point, an ACK with the disk identity asserts this exact prefix.
 def PublicationContract {Entry : Type} (stable : Nat → List Entry)
     (sent : List (Ack Entry)) : Prop :=
-  ∀ ack ∈ sent, ack.mode = .disk → ack.entries <+: stable ack.sender
+  ∀ ack ∈ sent, ack.diskIdentity = true → ack.entries <+: stable ack.sender
 
 theorem accepted_disk_ack_has_stable_prefix {Entry : Type}
     {stable : Nat → List Entry} {sent : List (Ack Entry)}
     (contract : PublicationContract stable sent)
-    {source : Nat} {ack : Ack Entry} (accepted : Accepted sent source .disk ack) :
+    {source : Nat} {ack : Ack Entry} (accepted : Accepted sent source ack) :
     ack.entries <+: stable source := by
   obtain ⟨sent_ack, source, domain⟩ := accepted
   simpa only [source] using contract ack sent_ack domain
@@ -42,7 +37,7 @@ theorem certified_prefix_survives_disk_loss {Entry : Type}
     {stable : Nat → List Entry} {sent : List (Ack Entry)}
     (contract : PublicationContract stable sent)
     (voters lost : Finset Nat) (committed : List Entry)
-    (certified : ∀ source ∈ voters, ∃ ack, Accepted sent source .disk ack ∧ ack.entries = committed)
+    (certified : ∀ source ∈ voters, ∃ ack, Accepted sent source ack ∧ ack.entries = committed)
     (fewer_losses : lost.card < voters.card) :
     ∃ source ∈ voters, source ∉ lost ∧ committed <+: stable source := by
   classical
