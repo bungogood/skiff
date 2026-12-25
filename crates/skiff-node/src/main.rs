@@ -5,6 +5,7 @@ mod saturation;
 mod telemetry;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use payload::BlockApplication;
 use runtime::{Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
 use skiff_storage::{Config, FileStorage};
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
-use skiff_transport::{DatagramTransport, TcpTransport, UdpTransport};
+use skiff_transport::{DatagramTransport, EncryptedUdp, TcpTransport, UdpTransport};
 use telemetry::Telemetry;
 
 #[derive(Parser)]
@@ -78,7 +79,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    let telemetry = Telemetry::from_env(config.node_id, profile.as_str())?;
+    let telemetry = Telemetry::from_env(
+        config.node_id,
+        profile.as_str(config.udp_key_file().is_some()),
+    )?;
     let (election_min, election_max) = config.election_timeout_range();
     let mut runtime = Runtime::with_application(
         node,
@@ -90,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             heartbeat_interval: config.heartbeat_interval(),
             transport_profile: profile,
             replicate_before_sync: config.performance.replicate_before_sync,
-            append_frame_bytes: config.performance.append_frame_bytes,
+            append_frame_bytes: config.append_frame_bytes(),
         },
         telemetry.clone(),
         BlockApplication::default(),
@@ -99,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime = runtime.with_udp_pacing(rate);
     }
     let duration = config.run_duration();
-    let max_payload = config.performance.append_frame_bytes - APPEND_OVERHEAD_BYTES;
+    let max_payload = config.append_frame_bytes() - APPEND_OVERHEAD_BYTES;
     let run_result = if let Some(seconds) = cli.saturate_seconds {
         let offer = Duration::from_secs(u64::from(seconds.get()));
         if duration.is_some_and(|duration| offer >= duration) {
@@ -137,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn open_transport(
     config: &NodeConfig,
 ) -> Result<(TransportProfile, Box<dyn DatagramTransport>), skiff_transport::Error> {
-    let (profile, transport) = match &config.transport {
+    let (profile, transport, local, group) = match &config.transport {
         Transport::Tcp {} => {
             return Ok((
                 TransportProfile::Tcp,
@@ -173,19 +177,37 @@ fn open_transport(
                 )?),
             ));
         }
-        Transport::UdpUnicast {} => (
+        Transport::UdpUnicast { .. } => (
             TransportProfile::UdpUnicast,
             UdpTransport::bind(config.bind)?,
+            config.bind,
+            None,
         ),
-        Transport::UdpMulticast { group, interface } => (
+        Transport::UdpMulticast {
+            group, interface, ..
+        } => (
             TransportProfile::UdpMulticast {
                 group: (*group).into(),
             },
             UdpTransport::bind_multicast_v4(config.bind, *group, *interface)?,
+            SocketAddrV4::new(*interface, group.port()).into(),
+            Some((*group).into()),
         ),
     };
     if let Some(bytes) = config.performance.udp_socket_buffer_bytes {
         transport.set_buffer_sizes(bytes.get())?;
+    }
+    if let Some(key_file) = config.udp_key_file() {
+        return Ok((
+            profile,
+            Box::new(EncryptedUdp::new(
+                transport,
+                local,
+                group,
+                config.peers.iter().map(|peer| peer.address),
+                key_file,
+            )?),
+        ));
     }
     Ok((profile, Box::new(transport)))
 }

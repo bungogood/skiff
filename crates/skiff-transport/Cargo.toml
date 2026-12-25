@@ -15,12 +15,15 @@ pkg-config = { version = "0.3", optional = true }
 
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
+chacha20poly1305 = { version = "0.10", default-features = false }
 crc32c.workspace = true
+getrandom = "0.3"
 libc.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 skiff-core = { path = "../skiff-core" }
 socket2.workspace = true
 thiserror.workspace = true
+zeroize = "1"
 
 [lints]
 workspace = true

@@ -160,8 +160,9 @@ inside the `SP1` command payload.
 Frames are capped at 1,452 bytes across transports for the shared IPv6 MTU
 budget; the node's raw user-command limit is 1,392 bytes. All voters in a
 cluster must use the same payload format. The runtime maps configured source
-addresses to voters. The `tcp-tls` transport also authenticates the
-certificate assigned to each endpoint.
+addresses to voters. The `tcp-tls` transport authenticates the certificate
+assigned to each endpoint. UDP can authenticate packets using a shared
+cluster key.
 
 `Frame` is an alias for `Bytes`. Core log entries, messages, and received
 frames can share backing allocations. UDP receives into a reusable slab;
@@ -1438,7 +1439,7 @@ Not yet implemented:
 
 - persisted commit/application progress and replay;
 - snapshots, compaction, and membership changes;
-- cryptographic peer authentication for UDP;
+- per-voter cryptographic identity for UDP;
 - a defined command state machine.
 
 ## Deterministic Verification
@@ -1498,14 +1499,46 @@ CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-unknown-linux-gnu-gcc \
 
 ## Deployment profiles
 
-Use `mode = "udp-multicast"` in `[transport]` for multicast on a trusted,
-private network, `mode = "tcp-tls"` for mutually authenticated point-to-point
+Use `mode = "udp-multicast"` in `[transport]` for multicast on a private
+network, `mode = "tcp-tls"` for mutually authenticated point-to-point
 replication, or `mode = "tcp"` for the plaintext TCP baseline. All run the same
 Raft and payload code. Multicast uses receiver-driven recovery on one socket.
 The loopback example defaults to UDP unicast. The former `udp-multicast-tcp`
 experiment is available in commit `d091bed`. QUIC is not implemented.
 
-### Multicast security design
+### Encrypted UDP
+
+Set `key_file = "pki/udp.key"` in `[transport]` for either `udp-multicast` or
+`udp-unicast`. Generate one fresh key per cluster with `openssl rand -out
+pki/udp.key 32`, restrict file access, and provision that same file securely
+on every voter. The file must contain exactly 32 raw bytes; relative paths
+are resolved from the TOML file. Encrypted unicast needs a concrete bind IP.
+Use the configured peer endpoints directly, without address translation.
+
+With a key configured, the single UDP socket encrypts **all** Raft traffic,
+including multicast replication and unicast control and repairs. There is
+no plaintext fallback. This uses XChaCha20-Poly1305 with a random per-process
+nonce prefix and a checked packet counter. Fresh repairs and retry attempts
+get new counters. The authenticated envelope adds 53 bytes and reduces the
+maximum inner frame from 1,452 to 1,399 bytes; pacing includes the extra
+bytes. Transport handoff counters still report inner frame bytes. Use the
+reduced frame budget for entries before migrating an existing
+log, since oversized entries cannot be sent through this profile.
+
+Voters must keep their wall clocks synchronized within one second and avoid
+backward clock steps across restarts. The receiver rejects stale packets and
+duplicates using a bounded per-sender replay window. A restarted receiver
+waits for packet timestamps beyond the startup clock-skew allowance, so it
+can discard initial traffic for up to three seconds with synchronized clocks
+within that bound. Raft retries that traffic.
+
+This protects against parties without the group key. Every member can
+authenticate packets as any other member; use `tcp-tls` if you need separate
+voter identities today. Key rotation requires provisioning a new key and
+coordinating restarts. Unencrypted UDP still requires a trusted private
+network.
+
+### Future multicast key distribution
 
 DTLS sessions are point-to-point. A session can deliver a group key, but it
 does not make one DTLS record decryptable by every receiver. Skiff already
@@ -1522,12 +1555,9 @@ holding the group key could produce valid AEAD tags, so use independent sender
 signatures if multicast packets must prove who sent them. This authenticates
 sender identity; it does not change Raft's crash-fault model.
 
-Before implementing an envelope, specify how receivers learn and retire
-epochs, how restarts avoid nonce reuse even after interrupted persistence,
-and how a replay window tolerates reordered packets and late repair. Treat a
-new repair transmission as a new packet. Budget envelope overhead against
-the MTU and measure it with the 32- and 256-byte workloads. Until that design
-is implemented, both UDP modes require a trusted private network.
+Before adding dynamic distribution, specify how receivers learn and retire
+epochs and how a rolling rotation interacts with membership and repair.
+The provisioned-key mode does not establish TLS sessions or distribute keys.
 
 Set `data_dir` in each node's TOML. The CLI always uses disk storage;
 term, vote, and log completions follow the disk publication barriers.

@@ -21,7 +21,7 @@ use bytes::Bytes;
 
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 pub use tcp::TcpTransport;
-pub use udp::UdpTransport;
+pub use udp::{EncryptedUdp, UDP_ENCRYPTION_OVERHEAD, UdpTransport};
 
 /// An immutable, cheaply cloned datagram frame.
 pub type Frame = Bytes;
@@ -69,6 +69,11 @@ pub struct ReceivedDatagram {
 
 /// A nonblocking, message-oriented transport.
 pub trait DatagramTransport {
+    /// Extra bytes added to each datagram payload for UDP pacing.
+    fn datagram_overhead(&self) -> usize {
+        0
+    }
+
     /// Attempts to send an ordered prefix of the supplied datagrams.
     ///
     /// # Errors
@@ -108,6 +113,10 @@ pub trait DatagramTransport {
 }
 
 impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
+    fn datagram_overhead(&self) -> usize {
+        (**self).datagram_overhead()
+    }
+
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
         (**self).try_send(datagrams)
     }

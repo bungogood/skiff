@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use skiff_core::NodeId;
+use skiff_transport::UDP_ENCRYPTION_OVERHEAD;
 use skiff_transport::protocol::{
     APPEND_OVERHEAD_BYTES, MAX_DATAGRAM_BYTES, MIN_APPEND_FRAME_BYTES,
 };
@@ -38,7 +39,9 @@ pub(crate) struct NodeConfig {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Transport {
-    UdpUnicast {},
+    UdpUnicast {
+        key_file: Option<PathBuf>,
+    },
     Tcp {},
     TcpTls {
         ca_file: PathBuf,
@@ -48,12 +51,13 @@ pub(crate) enum Transport {
     UdpMulticast {
         group: SocketAddrV4,
         interface: Ipv4Addr,
+        key_file: Option<PathBuf>,
     },
 }
 
 impl Default for Transport {
     fn default() -> Self {
-        Self::UdpUnicast {}
+        Self::UdpUnicast { key_file: None }
     }
 }
 
@@ -130,6 +134,16 @@ impl NodeConfig {
             .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
         if let Some(parent) = path.parent() {
             config.data_dir = parent.join(&config.data_dir);
+            if let Transport::UdpUnicast {
+                key_file: Some(key),
+            }
+            | Transport::UdpMulticast {
+                key_file: Some(key),
+                ..
+            } = &mut config.transport
+            {
+                *key = parent.join(&*key);
+            }
             if let Transport::TcpTls {
                 ca_file,
                 cert_file,
@@ -239,7 +253,7 @@ impl NodeConfig {
             ));
         }
         let max_command_bytes =
-            crate::payload::max_command_bytes(frame_bytes - APPEND_OVERHEAD_BYTES);
+            crate::payload::max_command_bytes(self.append_frame_bytes() - APPEND_OVERHEAD_BYTES);
         if let Some((index, proposal)) = self
             .proposals
             .iter()
@@ -255,6 +269,24 @@ impl NodeConfig {
         Ok(())
     }
 
+    pub(crate) fn udp_key_file(&self) -> Option<&Path> {
+        match &self.transport {
+            Transport::UdpUnicast { key_file } | Transport::UdpMulticast { key_file, .. } => {
+                key_file.as_deref()
+            }
+            Transport::Tcp {} | Transport::TcpTls { .. } => None,
+        }
+    }
+
+    pub(crate) fn append_frame_bytes(&self) -> usize {
+        let maximum = if self.udp_key_file().is_some() {
+            MAX_DATAGRAM_BYTES - UDP_ENCRYPTION_OVERHEAD
+        } else {
+            MAX_DATAGRAM_BYTES
+        };
+        self.performance.append_frame_bytes.min(maximum)
+    }
+
     fn validate_network(&self) -> Result<(), String> {
         if self.bind.port() == 0
             || self.bind.ip().is_multicast()
@@ -262,20 +294,28 @@ impl NodeConfig {
         {
             return Err("bind must use a local or wildcard address and a nonzero port".into());
         }
-        let local_endpoint = match self.transport {
-            Transport::UdpMulticast { group, interface } => {
+        let local_endpoint = match &self.transport {
+            Transport::UdpMulticast {
+                group, interface, ..
+            } => {
                 if self.bind.ip() != Ipv4Addr::UNSPECIFIED || self.bind.port() != group.port() {
                     return Err("multicast bind must use 0.0.0.0 and the group port".into());
                 }
                 if !group.ip().is_multicast() {
                     return Err("transport.group must use an IPv4 multicast address".into());
                 }
-                if !is_unicast(interface.into()) {
+                if !is_unicast((*interface).into()) {
                     return Err("transport.interface must be a local unicast IPv4 address".into());
                 }
-                SocketAddrV4::new(interface, group.port()).into()
+                SocketAddrV4::new(*interface, group.port()).into()
             }
-            Transport::UdpUnicast {} | Transport::Tcp {} | Transport::TcpTls { .. } => self.bind,
+            Transport::UdpUnicast { key_file } => {
+                if key_file.is_some() && !is_unicast(self.bind.ip()) {
+                    return Err("encrypted UDP unicast requires a concrete bind IP".into());
+                }
+                self.bind
+            }
+            Transport::Tcp {} | Transport::TcpTls { .. } => self.bind,
         };
         let mut ids = BTreeSet::new();
         let mut addresses = BTreeSet::new();
@@ -345,6 +385,7 @@ fn is_unicast(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{NodeConfig, Transport};
+    use skiff_transport::UDP_ENCRYPTION_OVERHEAD;
     use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
     const UNICAST: &str = r#"
@@ -373,10 +414,25 @@ mod tests {
     "#;
 
     #[test]
+    fn encrypted_udp_reserves_envelope_bytes_and_requires_a_source_ip() {
+        let encrypted =
+            format!("{UNICAST}\n[transport]\nmode = \"udp-unicast\"\nkey_file = \"udp.key\"");
+        let config: NodeConfig = toml::from_str(&encrypted).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.append_frame_bytes() + UDP_ENCRYPTION_OVERHEAD,
+            skiff_transport::protocol::MAX_DATAGRAM_BYTES
+        );
+        let wildcard = encrypted.replace("127.0.0.1:9400", "0.0.0.0:9400");
+        let config: NodeConfig = toml::from_str(&wildcard).unwrap();
+        assert!(config.validate().unwrap_err().contains("concrete bind IP"));
+    }
+
+    #[test]
     fn defaults_to_unicast_and_default_timing() {
         let config: NodeConfig = toml::from_str(UNICAST).unwrap();
         config.validate().unwrap();
-        let Transport::UdpUnicast {} = config.transport else {
+        let Transport::UdpUnicast { key_file: None } = config.transport else {
             panic!("expected the default unicast profile");
         };
         let (min, max) = config.election_timeout_range();
@@ -438,7 +494,10 @@ mod tests {
     fn loads_multicast_and_partial_timing() {
         let config: NodeConfig = toml::from_str(MULTICAST).unwrap();
         config.validate().unwrap();
-        let Transport::UdpMulticast { group, interface } = config.transport else {
+        let Transport::UdpMulticast {
+            group, interface, ..
+        } = config.transport
+        else {
             panic!("expected the configured multicast profile");
         };
         assert_eq!(group.to_string(), "239.192.0.1:9400");

@@ -48,12 +48,14 @@ pub(crate) struct RuntimeConfig {
 }
 
 impl TransportProfile {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::UdpUnicast => "udp-unicast",
-            Self::UdpMulticast { .. } => "udp-multicast",
-            Self::Tcp => "tcp",
-            Self::TcpTls => "tcp-tls",
+    pub(crate) const fn as_str(self, encrypted_udp: bool) -> &'static str {
+        match (self, encrypted_udp) {
+            (Self::UdpUnicast, false) => "udp-unicast",
+            (Self::UdpUnicast, true) => "udp-unicast-encrypted",
+            (Self::UdpMulticast { .. }, false) => "udp-multicast",
+            (Self::UdpMulticast { .. }, true) => "udp-multicast-encrypted",
+            (Self::Tcp, _) => "tcp",
+            (Self::TcpTls, _) => "tcp-tls",
         }
     }
 }
@@ -209,11 +211,12 @@ struct UdpPacing {
     next_send: Instant,
     deferred_retries: u8,
     priority_repairs_sent: usize,
+    datagram_overhead: usize,
 }
 
 impl UdpPacing {
     fn send_time(&self, bytes: usize, datagrams: usize) -> Duration {
-        let wire_bytes = bytes + datagrams * PACED_FRAME_OVERHEAD;
+        let wire_bytes = bytes + datagrams * (PACED_FRAME_OVERHEAD + self.datagram_overhead);
         let ns = (wire_bytes as u64 * 8_000).div_ceil(u64::from(self.megabits_per_second.get()));
         Duration::from_nanos(ns)
     }
@@ -385,6 +388,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             next_send: Instant::now(),
             deferred_retries: 0,
             priority_repairs_sent: 0,
+            datagram_overhead: self.transport.datagram_overhead(),
         });
         self
     }

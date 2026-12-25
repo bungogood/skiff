@@ -1,5 +1,8 @@
 //! Portable nonblocking UDP transport.
 
+mod security;
+pub use security::{EncryptedUdp, UDP_ENCRYPTION_OVERHEAD};
+
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
