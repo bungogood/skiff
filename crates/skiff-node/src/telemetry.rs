@@ -39,7 +39,6 @@ struct Instruments {
     wal_group_duration_ns: Histogram<u64>,
     wal_collection_ns: Histogram<u64>,
     wal_input_wait_ns: Histogram<u64>,
-    wal_handoff_ns: Histogram<u64>,
     wal_pickup_ns: Histogram<u64>,
     wal_group_bytes: Histogram<u64>,
     wal_sync_duration_ns: Histogram<u64>,
@@ -108,7 +107,6 @@ impl Telemetry {
                     | "skiff.wal.group.duration"
                     | "skiff.wal.collection.duration"
                     | "skiff.wal.input_wait.duration"
-                    | "skiff.wal.handoff.duration"
                     | "skiff.wal.completion_pickup.duration"
                     | "skiff.wal.sync.duration"
                     | "skiff.network.outbound.oldest_sent.duration" => vec![
@@ -257,11 +255,6 @@ impl Telemetry {
                 &meter,
                 "skiff.wal.input_wait.duration",
                 "Time the WAL collector spent obtaining the first append in a group",
-            ),
-            wal_handoff_ns: duration_histogram(
-                &meter,
-                "skiff.wal.handoff.duration",
-                "Time from completing a WAL group collection to starting disk work",
             ),
             wal_pickup_ns: duration_histogram(
                 &meter,
@@ -495,7 +488,6 @@ impl Telemetry {
         reason: &'static str,
         input_wait: Duration,
         collection: Duration,
-        handoff: Duration,
         pickup: Duration,
     ) {
         if let Some(inner) = &self.inner {
@@ -503,7 +495,6 @@ impl Telemetry {
                 .wal_collection_ns
                 .record(duration_ns(collection), &[KeyValue::new("reason", reason)]);
             inner.wal_input_wait_ns.record(duration_ns(input_wait), &[]);
-            inner.wal_handoff_ns.record(duration_ns(handoff), &[]);
             inner.wal_pickup_ns.record(duration_ns(pickup), &[]);
         }
     }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skiff_core::{
@@ -17,12 +17,10 @@ use skiff_transport::{
 use crate::telemetry::Telemetry;
 
 mod persistence;
-mod pipeline_trace;
 use persistence::Write;
 pub(crate) use persistence::{
     LabPersistence, Persistence, Writer, WriterLimits, max_wal_record_bytes,
 };
-use pipeline_trace::PipelineTrace;
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
@@ -181,63 +179,6 @@ struct AppendRange {
     through: LogIndex,
 }
 
-#[derive(Default)]
-struct GapTrace {
-    reports: u8,
-    live: Option<AppendRange>,
-    last_live_skip: Option<(LogIndex, LogIndex)>,
-}
-
-impl GapTrace {
-    fn handed_off(&mut self, range: AppendRange) {
-        if let Some(previous) = self.live
-            && previous.term == range.term
-            && range.first > previous.through.saturating_add(1)
-        {
-            self.last_live_skip = Some((previous.through + 1, range.first - 1));
-        }
-        self.live = Some(range);
-    }
-
-    fn report(&mut self, direction: &str, peer: NodeId, message: &Message) {
-        if self.reports == 8 {
-            return;
-        }
-        let Message::AppendGap {
-            term,
-            first,
-            through,
-        } = message
-        else {
-            return;
-        };
-        self.reports += 1;
-        let time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let live_through = self
-            .live
-            .filter(|range| range.term == *term)
-            .map(|range| range.through);
-        let udp = std::fs::read_to_string("/proc/net/snmp").unwrap_or_default();
-        let mut fields = udp.lines().filter_map(|line| line.strip_prefix("Udp: "));
-        let rcvbuf_errors = fields
-            .next()
-            .zip(fields.next())
-            .and_then(|(header, values)| {
-                header
-                    .split_whitespace()
-                    .zip(values.split_whitespace())
-                    .find_map(|(name, value)| (name == "RcvbufErrors").then_some(value))
-            });
-        eprintln!(
-            "gap_trace unix_ns={time} direction={direction} peer={peer} term={term} first={first} through={through} live_through={live_through:?} last_live_skip={:?} udp_rcvbuf_errors={rcvbuf_errors:?}",
-            self.last_live_skip,
-        );
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OutboundKind {
     Append,
@@ -353,8 +294,6 @@ pub(crate) struct Runtime<
     election_deadline: Instant,
     heartbeat_deadline: Instant,
     telemetry: Telemetry,
-    gap_trace: Option<GapTrace>,
-    pipeline_trace: Option<PipelineTrace>,
 }
 
 #[cfg(test)]
@@ -453,9 +392,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             election_deadline: now,
             heartbeat_deadline: now + heartbeat_interval,
             telemetry,
-            gap_trace: std::env::var_os("SKIFF_TRACE_FIRST_GAPS").map(|_| GapTrace::default()),
-            pipeline_trace: std::env::var_os("SKIFF_TRACE_PIPELINE")
-                .map(|_| PipelineTrace::default()),
         };
         runtime.reset_election_timer(now);
         runtime.observe_metrics();
@@ -636,7 +572,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Some(effects) = self.node.resume_append() {
                 processed += 1;
                 saw_append = true;
-                self.trace_follower_admission();
                 self.execute_receive_effects(effects, &mut reply)?;
                 continue;
             }
@@ -761,7 +696,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         match self.node.accept_next_append(from, message) {
             Ok((revision, entry)) => {
                 *reset_election = true;
-                self.trace_follower_admission();
                 if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
                     let effects = self.node.step(completion.report(&self.telemetry));
                     self.execute_receive_effects(effects, reply)?;
@@ -770,37 +704,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             Err(message) => {
                 let kind = if let Message::AppendGap { .. } = message {
-                    if let Some(trace) = &mut self.gap_trace {
-                        trace.report("received", from, &message);
-                    }
                     OutboundKind::GapRepair
                 } else {
                     OutboundKind::Append
                 };
-                let accepted_ack = match &message {
-                    Message::AppendResponse { accepted, .. } => *accepted,
-                    _ => false,
-                };
                 let effects = self.node.step(Event::Received { from, message });
-                self.trace_follower_admission();
-                if accepted_ack
-                    && let Some(trace) = &mut self.pipeline_trace
-                    && let Some(index) = self.node.peer_match_index(from)
-                {
-                    trace.acknowledged(from, index);
-                }
                 self.queue_effects(effects.into(), Some(reply), kind)
             }
-        }
-    }
-
-    fn trace_follower_admission(&mut self) {
-        if let Some(trace) = &mut self.pipeline_trace
-            && self.node.role() == Role::Follower
-        {
-            trace
-                .received
-                .record(self.node.last_log_index(), Duration::ZERO);
         }
     }
 
@@ -866,9 +776,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Some(completion) = completion? else {
             return Ok(false);
         };
-        if let Some(trace) = &mut self.pipeline_trace {
-            completion.trace_durable(&mut trace.synced);
-        }
         let event = completion.report(&self.telemetry);
         self.deliver(event)?;
         Ok(true)
@@ -909,9 +816,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     Write::ReplaceSuffix(revision, entry)
                 }
                 Effect::Send { recipient, message } => {
-                    if let Some(trace) = &mut self.gap_trace {
-                        trace.report("reported", recipient, &message);
-                    }
                     if let Some(reply) = receive_reply.as_deref_mut()
                         && self.defer_append_reply(reply, recipient, &message)?
                     {
@@ -1169,14 +1073,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             ),
             _ => unreachable!("matched a multicast effect"),
         };
-        if kind == OutboundKind::MulticastLive
-            && let Some(trace) = &mut self.pipeline_trace
-            && let Message::AppendEntries {
-                entry: Some(entry), ..
-            } = &message
-        {
-            trace.eligible.record(entry.index, Duration::ZERO);
-        }
         let route = AppendRoute::Group(destination, kind);
         if let Some((current, batch)) = pending
             && *current == route
@@ -1365,12 +1261,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         for outbound in self.outbound.drain(start..start + sent) {
             if let Some(range) = outbound.append_range {
                 if outbound.kind == OutboundKind::MulticastLive {
-                    if let Some(trace) = &mut self.pipeline_trace {
-                        trace.handed_off.record(range.through, Duration::ZERO);
-                    }
-                    if let Some(trace) = &mut self.gap_trace {
-                        trace.handed_off(range);
-                    }
                     self.node.live_send_resolved(range.term, range.through);
                 } else if self.tcp_repair.is_none() || !outbound.directed_repair() {
                     let peer = self.sources.get(&outbound.destination).copied();
@@ -1483,12 +1373,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             append_range,
         };
         self.push_outbound(outbound, urgent, priority_repair);
-        if kind == OutboundKind::MulticastLive
-            && let Some(range) = append_range
-            && let Some(trace) = &mut self.pipeline_trace
-        {
-            trace.queued.record(range.through, Duration::ZERO);
-        }
         self.outbound_bytes = next_bytes;
         self.outbound_logical_deliveries = next_logical_deliveries;
         Ok(())

@@ -75,8 +75,7 @@ enum WriteGroup {
 struct CollectionTiming {
     reason: &'static str,
     input_wait: Duration,
-    started: Instant,
-    finished: Instant,
+    elapsed: Duration,
 }
 
 struct GroupCollector {
@@ -161,8 +160,7 @@ impl GroupCollector {
             collection: CollectionTiming {
                 reason,
                 input_wait: started.duration_since(waiting_since),
-                started,
-                finished: Instant::now(),
+                elapsed: started.elapsed(),
             },
         })
     }
@@ -178,29 +176,20 @@ pub(crate) struct Completion {
     bytes: usize,
     checkpoint_sync_ns: Option<u64>,
     finished: Instant,
-    collection: Option<(CollectionTiming, Duration)>,
+    collection: Option<CollectionTiming>,
     disk_io: bool,
 }
 
 impl Completion {
-    pub(super) fn trace_durable(&self, sample: &mut super::pipeline_trace::FrontierSample) {
-        if self.disk_io
-            && let Event::LogDurable { through, .. } = &self.event
-        {
-            sample.record(*through, self.finished.elapsed());
-        }
-    }
-
     pub(super) fn report(self, telemetry: &Telemetry) -> Event {
         if !self.disk_io {
             return self.event;
         }
-        if let Some((collection, handoff)) = self.collection {
+        if let Some(collection) = self.collection {
             telemetry.wal_group_timing(
                 collection.reason,
                 collection.input_wait,
-                collection.finished.duration_since(collection.started),
-                handoff,
+                collection.elapsed,
                 self.finished.elapsed(),
             );
         }
@@ -215,8 +204,8 @@ impl Completion {
         self.event
     }
 
-    fn collected(mut self, collection: CollectionTiming, handoff: Duration) -> Self {
-        self.collection = Some((collection, handoff));
+    fn collected(mut self, collection: CollectionTiming) -> Self {
+        self.collection = Some(collection);
         self
     }
 }
@@ -364,9 +353,8 @@ impl Writer {
                             bytes,
                             collection,
                         } => {
-                            let handoff = collection.finished.elapsed();
                             let result = persist_appends(&mut storage, revision, &batch, bytes)
-                                .map(|completion| completion.collected(collection, handoff));
+                                .map(|completion| completion.collected(collection));
                             batch.clear();
                             result
                         }
@@ -577,7 +565,7 @@ mod tests {
         assert!(!writer.ready());
         let completion = writer.poll(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(completion.bytes, 72);
-        assert_eq!(completion.collection.as_ref().unwrap().0.reason, "byte_cap");
+        assert_eq!(completion.collection.as_ref().unwrap().reason, "byte_cap");
         assert_eq!(
             completion.event,
             Event::LogDurable {
