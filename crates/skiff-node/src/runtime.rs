@@ -1122,17 +1122,27 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn handoff_outbound(&mut self, count: usize) -> Result<usize, RuntimeError> {
-        let batch: Vec<_> = self
-            .outbound
-            .range(..count.min(self.outbound.len()))
-            .map(|item| Datagram {
-                destination: item.destination,
-                bytes: &item.frame,
-            })
-            .collect();
-        match self.transport.try_send(&batch) {
+        let count = count.min(self.outbound.len());
+        let mut datagrams = self.outbound.range(..count).map(|item| Datagram {
+            destination: item.destination,
+            bytes: &item.frame,
+        });
+        let Some(first) = datagrams.next() else {
+            return Ok(0);
+        };
+        let result = if count <= PACED_SEND_BATCH {
+            let mut batch = [first; PACED_SEND_BATCH];
+            for (slot, datagram) in batch[1..count].iter_mut().zip(datagrams) {
+                *slot = datagram;
+            }
+            self.transport.try_send(&batch[..count])
+        } else {
+            let batch: Vec<_> = std::iter::once(first).chain(datagrams).collect();
+            self.transport.try_send(&batch)
+        };
+        match result {
             Err(TransportError::WouldBlock) => Ok(0),
-            Ok(sent) if sent <= batch.len() => Ok(sent),
+            Ok(sent) if sent <= count => Ok(sent),
             Ok(_) => Err(RuntimeError::new(
                 "transport returned an invalid send count",
             )),
