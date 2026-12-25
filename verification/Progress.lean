@@ -40,8 +40,21 @@ theorem leader_commit_candidate_safe (localDurable quorum : U64) :
   · simp [candidate]
   · simp [candidate]
 
+-- Sending is allowed ahead of the local sync. Even if remote ACKs cover
+-- that entry, the commit calculation cannot include it until local sync.
+theorem unsynced_entry_stays_above_commit_candidate (localDurable quorum entry candidate : U64)
+    (pendingSync : localDurable.val < entry.val)
+    (computed : Skiff.node.progress.leader_commit_candidate localDurable quorum = .ok candidate) :
+    candidate.val < entry.val := by
+  obtain ⟨bound, ran, atMostLocal, _⟩ := leader_commit_candidate_safe localDurable quorum
+  rw [computed] at ran
+  simp at ran
+  rw [ran]
+  exact lt_of_le_of_lt atMostLocal pendingSync
+
 assert_no_sorry follower_commit_index_spec
 assert_no_sorry follower_commit_index_safe
 assert_no_sorry leader_commit_candidate_safe
+assert_no_sorry unsynced_entry_stays_above_commit_candidate
 
 end Skiff.Progress

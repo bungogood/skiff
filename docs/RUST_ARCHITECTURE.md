@@ -1539,8 +1539,13 @@ matches, so the follower must establish fresh match evidence before replying.
 
 Lean also checks the leader's production commit-candidate bound: no matter how
 far the reported quorum index advances, the candidate cannot pass the leader's
-local durable index. That proof takes the quorum index as input; it does not
-verify quorum selection, the current-term check, or leader completeness.
+local durable index. With `replicate_before_sync = true`, the submitted prefix
+can be sent once it is queued for the WAL. `LogSubmitted` advances only the
+sendable prefix; `LogDurable` is the storage completion. The corollary
+`unsynced_entry_stays_above_commit_candidate` spells out the bound for an
+entry that is queued or in flight even if the remote quorum has ACKed it.
+The proof takes the quorum index as input; it does not verify quorum
+selection, the current-term check, or leader completeness.
 
 The history theorem assumes that acceptance established the matching contents
 and that storage published the stated prefix. Connecting those assumptions to

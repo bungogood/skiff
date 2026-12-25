@@ -5,6 +5,21 @@ the leader send each batch once to the whole group instead of sending a copy
 to each follower. Followers report gaps and acknowledge writes point-to-point.
 Raft still waits for a quorum to persist a batch before it commits.
 
+## What the proofs cover
+
+The leader can send a batch while its local WAL write is still pending.
+Submitting the write makes the batch eligible to send; only a completed
+sync advances local durability. A follower's receipt can help repair a gap,
+but only a durable ACK counts toward the quorum. The leader's commit
+candidate is the smaller of its own durable index and the quorum's durable
+index. Even if a remote quorum syncs first, the leader cannot commit past
+its own synced prefix.
+
+Lean checks that bound against the Rust calculation and checks the
+follower's ACK gate. The full failover proof is still open: we need to connect
+quorum selection to the exact stored entries and show that every later leader
+retains the committed prefix. See [what is proved and assumed](docs/RUST_ARCHITECTURE.md#lean-verification).
+
 ## Run it
 
 With [rustup](https://rustup.rs/) installed:
