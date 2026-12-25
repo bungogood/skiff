@@ -2497,6 +2497,18 @@ remained empty, mean leader handoff age was about
 Grafana: [844.8 MB/s repeat](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798159177-opaque-command-width-512-capacity-1798158913755635317-5-1650000ps-60s-drain%2Fskiff-node&from=1798159177000&to=1798159240000),
 [870.4 MB/s overload](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798159113-opaque-command-width-512-capacity-1798158913755635317-4-1700000ps-60s-drain%2Fskiff-node&from=1798159113000&to=1798159177000).
 
+A matched 1.0 → 0.5 → 0.5 → 1.0 ms WAL
+collection comparison at the 870.4 MB/s offer
+improved drain-inclusive goodput from 845.68–846.45
+to 849.01–850.34 MB/s, and shortened drain from
+1.70–1.75 to 1.42–1.51 s. Final-third apply rose
+from 96.3–96.4% to 96.8–97.0%, below the 98%
+criterion. All four trials applied 102M commands
+per voter with identical WAL body byte totals and
+zero UDP drops. The 844.8 MB/s offer remains the
+highest confirmed rate in this campaign.
+Grafana: [0.5 ms at 870.4 MB/s](http://127.0.0.1:3000/d/skiff-raft-progress?var-job=skiff-chicago-1798159435-opaque-command-width-512-wal870-3-500-1700000ps-60s-drain%2Fskiff-node&from=1798159435000&to=1798159499000).
+
 ### Chicago: scratch reuse comparison
 
 At 1.3M/s (332.8 MB/s offered), the alternating codec
