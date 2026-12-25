@@ -1510,6 +1510,7 @@ resource attribute; lab completions do not emit WAL write or sync samples.
 `./verification/verify.sh` regenerates the Lean translation from the current
 Rust checkout, checks the proofs, then runs the workspace tests. It checks
 [`Recovery.lean`](../verification/Recovery.lean),
+[`Election.lean`](../verification/Election.lean),
 [`Progress.lean`](../verification/Progress.lean), and
 [`AppendAck.lean`](../verification/AppendAck.lean). It also builds the abstract
 storage proof in [`WalPublication.lean`](../verification/WalPublication.lean).
@@ -1531,6 +1532,10 @@ the matching Aeneas library.
 The recovery proofs characterize when the Rust validators accept a recovered
 entry's index and term or a recovered vote. The vote proof takes the caller's
 voter-membership result as input.
+The election proof checks the vote freshness comparison used by Rust: compare
+the last entry's term first, then the index when the terms match. The public
+`Node::recover` and `Node::step` tests also check that the voter persists its
+decision before replying. The proof does not model those persistence effects.
 
 The progress proof checks the commit-index calculation called by the Rust
 follower. Given an already durable previous commit, the index never moves
