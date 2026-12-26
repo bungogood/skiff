@@ -1,7 +1,9 @@
 use std::io;
 
-use bytes::{BufMut, Bytes, BytesMut};
-use lz4_flex::block::{CompressTable, compress_into_with_table, get_maximum_output_size};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use lz4_flex::block::{
+    CompressTable, compress_into_with_table, decompress, get_maximum_output_size,
+};
 use skiff_core::{Entry, LogIndex};
 
 use crate::runtime::{Application, ContiguousApplication, RuntimeError};
@@ -26,6 +28,32 @@ pub(crate) const fn max_command_bytes(max_payload: usize) -> usize {
 struct Header {
     count: usize,
     expanded: usize,
+}
+
+pub(crate) fn unpack(block: &[u8]) -> Result<Vec<Bytes>, RuntimeError> {
+    let invalid = || RuntimeError::new("invalid payload block");
+    let header = Header::read(block).ok_or_else(invalid)?;
+    let encoded = &block[HEADER_BYTES..];
+    let mut body = if block[3] == LZ4 {
+        Bytes::from(decompress(encoded, header.expanded).map_err(|_| invalid())?)
+    } else {
+        Bytes::copy_from_slice(encoded)
+    };
+    if body.len() != header.expanded {
+        return Err(invalid());
+    }
+    let mut commands = Vec::with_capacity(header.count);
+    for _ in 0..header.count {
+        let len = usize::from(body.try_get_u16().map_err(|_| invalid())?);
+        if body.len() < len {
+            return Err(invalid());
+        }
+        commands.push(body.split_to(len));
+    }
+    if !body.is_empty() {
+        return Err(invalid());
+    }
+    Ok(commands)
 }
 
 pub(crate) fn block_user_bytes(block: &Bytes) -> u64 {
@@ -235,12 +263,16 @@ impl Application for BlockApplication {
 mod tests {
     use std::collections::VecDeque;
 
-    use bytes::Buf;
-    use lz4_flex::block::decompress;
     use skiff_core::Message;
     use skiff_transport::protocol::{APPEND_OVERHEAD_BYTES, AppendBatch, decode_packet_into};
 
     use super::*;
+
+    #[test]
+    fn rejects_raw_blocks_with_invalid_command_boundaries() {
+        assert!(unpack(b"SP1\0\0\x01\0\x03\0\x02x").is_err());
+        assert!(unpack(b"SP1\0\0\x01\0\x03\0\0x").is_err());
+    }
 
     #[test]
     fn blocks_fit_the_mtu_and_survive_plain_wire_and_application() {
@@ -290,17 +322,7 @@ mod tests {
                 panic!("expected one append");
             };
             assert_eq!(entry.command, block);
-            let header = Header::read(&block).unwrap();
-            let mut plain = if block[3] == LZ4 {
-                Bytes::from(decompress(&block[HEADER_BYTES..], header.expanded).unwrap())
-            } else {
-                block.slice(HEADER_BYTES..)
-            };
-            for _ in 0..header.count {
-                let len = usize::from(plain.get_u16());
-                decoded.push(plain.split_to(len));
-            }
-            assert!(plain.is_empty());
+            decoded.extend(unpack(&block).unwrap());
             app.apply(&[entry]).unwrap();
         }
         assert_eq!(decoded, commands);

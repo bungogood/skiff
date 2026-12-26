@@ -25,22 +25,30 @@ See [what is proved and assumed](docs/RUST_ARCHITECTURE.md#lean-verification).
 
 ## Run it
 
-With [rustup](https://rustup.rs/) installed:
+With [rustup](https://rustup.rs/) installed, build the distributed KV example
+and start three disk-backed voters on loopback UDP:
 
 ```sh
 git clone https://github.com/bungogood/skiff.git
 cd skiff
-cargo build --locked -p skiff-node
-target/debug/skiff-node -c examples/three-nodes/node-1.toml &
-target/debug/skiff-node -c examples/three-nodes/node-2.toml &
-target/debug/skiff-node -c examples/three-nodes/node-3.toml &
-wait
+cargo build --locked -p skiff-node --example distributed_kv
+demo=$(mktemp -d)
+cp examples/three-nodes/node-*.toml "$demo/"
+target/debug/examples/distributed_kv -c "$demo/node-1.toml" > "$demo/node-1.out" & n1=$!
+target/debug/examples/distributed_kv -c "$demo/node-2.toml" > "$demo/node-2.out" & n2=$!
+target/debug/examples/distributed_kv -c "$demo/node-3.toml" > "$demo/node-3.out" & n3=$!
+wait "$n1" && wait "$n2" && wait "$n3" &&
+  diff "$demo/node-1.out" "$demo/node-2.out" &&
+  diff "$demo/node-1.out" "$demo/node-3.out" &&
+  cat "$demo/node-1.out"
 ```
 
-The example starts three voters on loopback using UDP unicast. On a fresh run,
-each should finish with `applied_commands=3`. The example saves its logs under
-`examples/three-nodes/data/`. To try multicast, see the
-[configuration guide](docs/RUST_ARCHITECTURE.md).
+Each voter should print `x="1"`, `y="2"`, and `z="3"`. Commands such as
+`set x=1` and `delete x` come from the intended leader's TOML; each voter updates
+its local map only when Raft applies the command. There is no client service.
+Use a new demo directory per run and allow 3 GiB for the three preallocated WALs.
+See the [example source](crates/skiff-node/examples/distributed_kv.rs) and the
+[standalone node configuration](docs/RUST_ARCHITECTURE.md#node-configuration).
 
 Use UDP multicast for the main path, or TCP on networks without multicast.
 The node requires disk storage. See [deployment profiles](docs/RUST_ARCHITECTURE.md#deployment-profiles).
