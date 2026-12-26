@@ -300,6 +300,7 @@ pub(crate) struct Runtime<
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
     submitted_log: Option<Event>,
+    busy_poll: bool,
     replicate_before_sync: bool,
     append_frame_bytes: usize,
     outbound: VecDeque<Outbound>,
@@ -395,6 +396,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
             submitted_log: None,
+            busy_poll: false,
             replicate_before_sync: config.replicate_before_sync,
             append_frame_bytes: config.append_frame_bytes,
             outbound: VecDeque::new(),
@@ -414,6 +416,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         runtime.reset_election_timer(now);
         runtime.observe_metrics();
         Ok(runtime)
+    }
+
+    pub(crate) fn with_busy_poll(mut self, enabled: bool) -> Self {
+        self.busy_poll = enabled;
+        self
     }
 
     pub(crate) fn with_udp_pacing(mut self, megabits_per_second: std::num::NonZeroU32) -> Self {
@@ -550,6 +557,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if (receive_needs_poll || (proposal_turn_full && proposals.pending() != Some(0)))
                 && self.storage.ready()
             {
+                continue;
+            }
+            if self.busy_poll {
+                // The next turn polls both storage completions and the socket.
+                std::hint::spin_loop();
                 continue;
             }
             let mut wait = end.map_or(IDLE_SLEEP, |deadline| {
@@ -1415,7 +1427,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::{Duration, Instant};
 
-    use skiff_core::{Effect, Entry, Event, HardState, Message, Node};
+    use skiff_core::{Effect, Entry, Event, HardState, Message, Node, Write};
     use skiff_storage::{MemoryStorage, Storage};
     use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
     use skiff_transport::{
@@ -1425,8 +1437,8 @@ mod tests {
 
     use super::{
         IDLE_SLEEP, MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_PACED_OUTBOUND_BYTES, Outbound,
-        OutboundKind, PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Runtime, RuntimeConfig,
-        TransportProfile,
+        OutboundKind, PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Persistence, Runtime,
+        RuntimeConfig, RuntimeError, TransportProfile, persistence::Completion,
     };
     use crate::telemetry::Telemetry;
 
@@ -1491,6 +1503,42 @@ mod tests {
             Telemetry::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn busy_poll_never_blocks_on_storage_when_the_socket_is_empty() {
+        struct NonblockingStorage;
+
+        impl Persistence for NonblockingStorage {
+            fn submit(&mut self, _write: Write) -> Result<Option<Completion>, RuntimeError> {
+                Ok(None)
+            }
+
+            fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {
+                assert!(timeout.is_zero());
+                Ok(None)
+            }
+        }
+
+        let mut runtime = Runtime::new(
+            Node::new(1, [2]).unwrap(),
+            WouldBlockTransport,
+            NonblockingStorage,
+            BTreeMap::from([(2, "127.0.0.1:9102".parse().unwrap())]),
+            RuntimeConfig {
+                election_timeout: (Duration::from_secs(1), Duration::from_secs(2)),
+                heartbeat_interval: Duration::from_millis(100),
+                transport_profile: TransportProfile::UdpUnicast,
+                replicate_before_sync: false,
+                append_frame_bytes: MAX_DATAGRAM_BYTES,
+            },
+            Telemetry::default(),
+        )
+        .unwrap()
+        .with_busy_poll(true);
+        runtime
+            .run(Some(Duration::from_millis(2)), Vec::new())
+            .unwrap();
     }
 
     #[test]

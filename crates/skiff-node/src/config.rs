@@ -103,6 +103,7 @@ impl Default for Timing {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
+    pub(crate) busy_poll: bool,
     pub(crate) replicate_before_sync: bool,
     pub(crate) append_frame_bytes: usize,
     pub(crate) replication_window: NonZeroU32,
@@ -118,6 +119,7 @@ pub(crate) struct Performance {
 impl Default for Performance {
     fn default() -> Self {
         Self {
+            busy_poll: true,
             replicate_before_sync: false,
             append_frame_bytes: MAX_DATAGRAM_BYTES,
             replication_window: NonZeroU32::new(32_768).unwrap(),
@@ -483,6 +485,7 @@ mod tests {
         let (min, max) = config.election_timeout_range();
         assert_eq!((min.as_millis(), max.as_millis()), (300, 600));
         assert_eq!(config.heartbeat_interval().as_millis(), 100);
+        assert!(config.performance.busy_poll);
     }
 
     #[test]
@@ -571,13 +574,14 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_bytes = 33556480\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000"
+            "{UNICAST}\n[performance]\nbusy_poll = false\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_bytes = 33556480\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000"
         ))
         .unwrap();
         config.validate().unwrap();
         assert!(config.performance.replicate_before_sync);
         assert_eq!(config.performance.replication_window.get(), 524_288);
         assert_eq!(config.performance.wal_group_delay_us, 250_000);
+        assert!(!config.performance.busy_poll);
 
         for (key, invalid) in [
             ("replication_window", 524_289),
