@@ -88,8 +88,12 @@ under the same quorum and durability rules.
   allocation for a short command; compare compact ownership against copying.
   Flush outbound once per bounded turn and compare portable UDP with Linux
   `recvmmsg`/`sendmmsg` at the same packet rate.
-- [ ] Compare Mio socket readiness and writer wakeups with 1 ms polling.
-  Measure idle CPU, timer lateness, and ACK tail latency.
+- [ ] Compare socket and writer readiness with 1 ms polling. The low-load
+  Chicago trace put roughly 1 ms in storage-channel sleeps spanning UDP
+  arrivals. Measure idle CPU, timer lateness, and ACK tail latency.
+- [ ] Evaluate syncing a lone append immediately while collecting queued writes
+  up to the existing byte and time limits under load. Confirm mixed-load
+  latency and throughput with all voters applying the full workload.
 - [ ] Skip clean WAL checkpoints, use positional writes, and profile sequential
   recovery reads and rotation separately from the ordinary append path.
 
