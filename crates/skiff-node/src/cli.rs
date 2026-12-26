@@ -9,7 +9,7 @@ use skiff_storage::{Config, FileStorage};
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
 
-use crate::config::{NodeConfig, Transport};
+use crate::config::{MulticastRx, NodeConfig, Transport};
 use crate::payload::{self, BlockApplication};
 use crate::runtime::{Application, Runtime, RuntimeConfig, TransportProfile, Writer, WriterLimits};
 use crate::saturation;
@@ -201,13 +201,20 @@ fn open_transport(
         Transport::UdpMulticast {
             group,
             interface,
+            bypass,
             ..
         } => {
+            let socket = UdpTransport::bind_multicast_v4(config.bind, *group, *interface)?;
+            let transport = if let Some(bypass) = bypass {
+                open_multicast_rx(socket, *group, bypass)?
+            } else {
+                socket
+            };
             (
                 TransportProfile::UdpMulticast {
                     group: (*group).into(),
                 },
-                UdpTransport::bind_multicast_v4(config.bind, *group, *interface)?,
+                transport,
                 SocketAddrV4::new(*interface, group.port()).into(),
                 Some((*group).into()),
             )
@@ -251,6 +258,58 @@ fn open_transport(
         ));
     }
     Ok((profile, Box::new(transport)))
+}
+
+#[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+fn open_multicast_rx(
+    socket: UdpTransport,
+    group: SocketAddrV4,
+    bypass: &MulticastRx,
+) -> Result<UdpTransport, skiff_transport::Error> {
+    use skiff_transport::bypass::Receiver;
+    use std::ffi::CString;
+    use std::io;
+
+    let receiver = match bypass {
+        #[cfg(feature = "af-xdp")]
+        MulticastRx::AfXdp {
+            device,
+            queue,
+            map,
+            zero_copy,
+        } => {
+            let device = CString::new(device.as_bytes()).map_err(io::Error::other)?;
+            let map = CString::new(map.as_os_str().as_encoded_bytes()).map_err(io::Error::other)?;
+            Receiver::af_xdp(&device, *queue, &map, *zero_copy)?
+        }
+        #[cfg(feature = "dpdk")]
+        MulticastRx::Dpdk { eal_args } => {
+            let arguments = std::iter::once("skiff-node")
+                .chain(eal_args.iter().map(String::as_str))
+                .map(CString::new)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(io::Error::other)?;
+            Receiver::dpdk(&arguments)?
+        }
+        #[cfg(not(all(feature = "af-xdp", feature = "dpdk")))]
+        _ => {
+            return Err(skiff_transport::Error::InvalidInput(
+                "multicast RX backend is not enabled",
+            ));
+        }
+    };
+    Ok(socket.with_multicast_rx(group, receiver))
+}
+
+#[cfg(not(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk"))))]
+fn open_multicast_rx(
+    _socket: UdpTransport,
+    _group: SocketAddrV4,
+    _bypass: &MulticastRx,
+) -> Result<UdpTransport, skiff_transport::Error> {
+    Err(skiff_transport::Error::InvalidInput(
+        "multicast RX bypass is not enabled",
+    ))
 }
 
 fn peer_pins(config: &NodeConfig) -> Result<Vec<(SocketAddr, &Path)>, skiff_transport::Error> {

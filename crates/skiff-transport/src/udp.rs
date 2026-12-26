@@ -1,6 +1,8 @@
 //! Portable nonblocking UDP transport.
 
 mod dtls;
+#[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+mod ingress;
 mod security;
 pub use dtls::{DtlsGroup, DtlsUdp};
 pub use security::UDP_ENCRYPTION_OVERHEAD;
@@ -27,6 +29,8 @@ const RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
 pub struct UdpTransport {
     socket: UdpSocket,
     receive_buffer: BytesMut,
+    #[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+    ingress: Option<ingress::MulticastRx>,
 }
 
 impl UdpTransport {
@@ -71,7 +75,22 @@ impl UdpTransport {
         Ok(Self {
             socket,
             receive_buffer: BytesMut::new(),
+            #[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+            ingress: None,
         })
+    }
+
+    /// Receive multicast data from a Linux bypass queue. UDP still services
+    /// group membership, the directed control path, and all sends.
+    #[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+    #[must_use]
+    pub fn with_multicast_rx(
+        mut self,
+        group: SocketAddrV4,
+        receiver: crate::bypass::Receiver,
+    ) -> Self {
+        self.ingress = Some(ingress::MulticastRx::new(group, receiver));
+        self
     }
 
     #[must_use]
@@ -159,6 +178,10 @@ impl DatagramTransport for UdpTransport {
             capacity,
             &mut self.receive_buffer,
         )?;
+        #[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
+        if let Some(ingress) = &mut self.ingress {
+            ingress.receive(max_datagrams, max_datagram_bytes, received)?;
+        }
         if received.is_empty() {
             Err(Error::WouldBlock)
         } else {

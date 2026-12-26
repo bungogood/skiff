@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
 #include <rte_eal.h>
 #include <rte_errno.h>
 #include <rte_ethdev.h>
@@ -65,14 +66,20 @@ int skiff_dpdk_open(int argc, char **argv, void **context)
         break;
     }
 
+    struct rte_eth_dev_info info = {0};
+    result = rte_eth_dev_info_get(probe->port, &info);
+    if (result)
+        goto fail;
+    // AF_XDP requires paired queues even when the application only receives.
+    bool paired = info.driver_name && strcmp(info.driver_name, "net_af_xdp") == 0;
     const struct rte_eth_conf conf = {0};
-    result = rte_eth_dev_configure(probe->port, 1, 0, &conf);
+    result = rte_eth_dev_configure(probe->port, 1, paired ? 1 : 0, &conf);
     if (result)
         goto fail;
     probe->configured = true;
 
     uint16_t rx_desc = 256;
-    uint16_t tx_desc = 0;
+    uint16_t tx_desc = paired ? 256 : 0;
     result = rte_eth_dev_adjust_nb_rx_tx_desc(probe->port, &rx_desc, &tx_desc);
     if (result)
         goto fail;
@@ -88,6 +95,11 @@ int skiff_dpdk_open(int argc, char **argv, void **context)
     result = rte_eth_rx_queue_setup(probe->port, 0, rx_desc, socket, NULL, probe->pool);
     if (result)
         goto fail;
+    if (paired) {
+        result = rte_eth_tx_queue_setup(probe->port, 0, tx_desc, socket, NULL);
+        if (result)
+            goto fail;
+    }
     result = rte_eth_dev_start(probe->port);
     if (result)
         goto fail;

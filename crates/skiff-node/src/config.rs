@@ -52,7 +52,54 @@ pub(crate) enum Transport {
         group: SocketAddrV4,
         interface: Ipv4Addr,
         dtls: Option<DtlsConfig>,
+        bypass: Option<MulticastRx>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum MulticastRx {
+    AfXdp {
+        device: String,
+        queue: u32,
+        map: PathBuf,
+        zero_copy: bool,
+    },
+    Dpdk {
+        eal_args: Vec<String>,
+    },
+}
+
+impl MulticastRx {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::AfXdp {
+                device,
+                queue,
+                map,
+                zero_copy,
+            } => {
+                if device.is_empty() || map.as_os_str().is_empty() || *queue >= 64 {
+                    return Err("AF_XDP requires a device, a pinned map, and queue < 64".into());
+                }
+                let mode = if *zero_copy { "zero-copy" } else { "copy" };
+                if !cfg!(all(target_os = "linux", feature = "af-xdp")) {
+                    return Err(format!(
+                        "AF_XDP {mode} requires Linux and the af-xdp feature"
+                    ));
+                }
+            }
+            Self::Dpdk { eal_args } => {
+                if eal_args.is_empty() {
+                    return Err("DPDK requires explicit eal_args to select its RX port".into());
+                }
+                if !cfg!(all(target_os = "linux", feature = "dpdk")) {
+                    return Err("DPDK requires Linux and the dpdk feature".into());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +192,13 @@ impl NodeConfig {
             .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
         if let Some(parent) = path.parent() {
             config.data_dir = parent.join(&config.data_dir);
+            if let Transport::UdpMulticast {
+                bypass: Some(MulticastRx::AfXdp { map, .. }),
+                ..
+            } = &mut config.transport
+            {
+                *map = parent.join(&*map);
+            }
             if let Transport::TcpTls {
                 ca_file,
                 cert_file,
@@ -321,7 +375,10 @@ impl NodeConfig {
         }
         let local_endpoint = match &self.transport {
             Transport::UdpMulticast {
-                group, interface, ..
+                group,
+                interface,
+                bypass,
+                ..
             } => {
                 if self.bind.ip() != Ipv4Addr::UNSPECIFIED || self.bind.port() != group.port() {
                     return Err("multicast bind must use 0.0.0.0 and the group port".into());
@@ -331,6 +388,9 @@ impl NodeConfig {
                 }
                 if !is_unicast((*interface).into()) {
                     return Err("transport.interface must be a local unicast IPv4 address".into());
+                }
+                if let Some(bypass) = bypass {
+                    bypass.validate()?;
                 }
                 SocketAddrV4::new(*interface, group.port()).into()
             }
@@ -555,6 +615,25 @@ mod tests {
         assert_eq!(config.heartbeat_interval().as_millis(), 100);
         assert_eq!(config.run_duration().unwrap().as_millis(), 10_000);
         assert_eq!(config.proposals, ["vlan20-smoke"]);
+    }
+
+    #[test]
+    fn multicast_bypass_requires_the_selected_build_feature() {
+        let xdp = r#"backend = "af-xdp"
+            device = "eth1"
+            queue = 0
+            map = "/sys/fs/bpf/skiff_xsks"
+            zero_copy = true"#;
+        let dpdk = r#"backend = "dpdk"
+            eal_args = ["--no-pci", "--vdev=net_af_xdp0,iface=eth1"]"#;
+        for (settings, built) in [
+            (xdp, cfg!(all(target_os = "linux", feature = "af-xdp"))),
+            (dpdk, cfg!(all(target_os = "linux", feature = "dpdk"))),
+        ] {
+            let config: NodeConfig =
+                toml::from_str(&format!("{MULTICAST}\n[transport.bypass]\n{settings}")).unwrap();
+            assert_eq!(config.validate().is_ok(), built);
+        }
     }
 
     #[test]

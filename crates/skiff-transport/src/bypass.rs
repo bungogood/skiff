@@ -1,5 +1,4 @@
-//! Linux receive probes. These borrow Ethernet frames from the backend;
-//! they do not participate in Raft or emit datagrams.
+//! Linux receive backends that lend Ethernet frames to the caller.
 
 #[cfg(feature = "af-xdp")]
 use std::ffi::CStr;

@@ -10,6 +10,11 @@
 #include <unistd.h>
 #include <xdp/xsk.h>
 
+/* Linux UAPI value, for sysroots with older libc socket headers. */
+#ifndef SOL_XDP
+#define SOL_XDP 283
+#endif
+
 #define FRAME_SIZE 2048u
 #define FRAME_COUNT 256u
 #define UMEM_SIZE (FRAME_SIZE * FRAME_COUNT)

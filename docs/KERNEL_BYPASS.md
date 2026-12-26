@@ -13,8 +13,8 @@ durable goodput if replication credit, persistence, or apply is limiting.
    and control. Compare XDP counts with socket receive drops, Skiff's
    receive and repair metrics, and NIC queue counters. This measures the
    ingress path without changing the Rust transport or multicast membership.
-2. **AF_XDP in copy mode.** Add an experimental Linux backend implementing
-   [`DatagramTransport`](../crates/skiff-transport/src/lib.rs). Configure
+2. **AF_XDP in copy mode.** Use the experimental Linux multicast receive
+   backend with [`DatagramTransport`](../crates/skiff-transport/src/lib.rs). Configure
    one RX queue per worker and redirect only the desired multicast UDP
    data to its `XSKMAP` entry. Leave IGMP, ARP, and control traffic on
    the kernel path. Keep the existing sockets for send and repair in the
@@ -32,11 +32,11 @@ durable goodput if replication credit, persistence, or apply is limiting.
    prevent the chunk from being reused. Keep control and repair on the
    kernel path until RX proves worthwhile. Zero-copy RX eliminates the
    packet-buffer copy; wire validation and WAL encoding still run.
-4. **DPDK.** Add a separate experimental backend behind the same trait,
-   using a small C shim for EAL, mempool and port setup, and inline
-   `rte_eth_rx_burst`/`rte_eth_tx_burst`. Keep unsafe FFI and mbuf lifetime
-   management confined to the transport crate. Prove the Rust adapter
-   against DPDK's AF_PACKET virtual device first. On physical hardware,
+4. **DPDK.** Use the same receive path with a small C shim for EAL, mempool
+   and port setup, and `rte_eth_rx_burst`. Use DPDK's AF_XDP PMD for an
+   exclusive redirect on a kernel-owned interface; AF_PACKET is suitable
+   for a receive probe, but mirrors packets the socket can also receive.
+   For a future direct-device transmit path on physical hardware,
    reserve hugepages and use a dedicated private port or provider-supported
    VF. Before testing throughput, verify link, MAC/VLAN and IPv4/UDP
    interoperability, multicast addressing, and group membership. If the
@@ -50,6 +50,56 @@ the receiver's durable progress still follows validation and WAL sync.
 Keep send buffers until TX completion where required. Reserve progress
 for control traffic and export ring exhaustion, recycle delays,
 truncation, and fallbacks so buffer pressure is visible.
+
+## Multicast receive in a node
+
+Build `skiff-node` with `--features af-xdp` or `--features dpdk` on Linux.
+Keep `[transport] mode = "udp-multicast"` and any existing DTLS settings.
+Compile the XDP filter below with `SKIFF_GROUP` and `SKIFF_PORT` matching
+the node configuration. Use an isolated private interface and steer the
+multicast flow to the configured RX queue. For a single-queue test, configure
+the interface for one active queue before attaching the program.
+
+```toml
+[transport.bypass]
+backend = "af-xdp"
+device = "PRIVATE_IF"
+queue = 0
+map = "/sys/fs/bpf/skiff_xsks"
+zero_copy = true
+```
+
+Use `zero_copy = false` for guests that support only copy mode. In zero-copy
+mode, the NIC delivers into UMEM; Skiff still copies each accepted UDP
+payload into its owned frame before returning the RX buffer to the driver.
+The node rejects an unsupported mode at startup rather than falling back.
+
+For DPDK AF_XDP, compile the filter with `-Dskiff_xsks=xsks_map` and let
+the PMD attach it. Replace the AF_XDP table with:
+
+```toml
+[transport.bypass]
+backend = "dpdk"
+eal_args = [
+    "-l", "0", "--no-pci", "--no-huge", "--no-telemetry",
+    "--vdev=net_af_xdp0,iface=PRIVATE_IF,force_copy=1,xdp_prog=/path/to/skiff_redirect.o",
+]
+```
+
+Load the AF_XDP and ring-mempool PMDs with EAL `-d` arguments if the
+distribution does not load them automatically. Both backends accept
+untagged, unfragmented IPv4 UDP for the configured multicast endpoint;
+sockets still service multicast membership, directed messages, and every
+send. Leave room in `performance.append_frame_bytes` for IPv4, UDP, and any
+DTLS multicast envelope within the interface MTU. A 1,300-byte cap is
+suitable for the 1,450-byte Chicago VPC MTU. On virtual links where transmit
+checksum offload leaves incomplete checksums visible to XDP, disable that
+offload on the test sender.
+
+In the two-VM Chicago test, multicast arrived on RX queue 2. With AF_XDP
+`queue = 2` or DPDK `start_queue=2`, XDP redirected all three matching
+multicast frames and both disk voters applied all 512 commands. The guest
+supports native XDP with AF_XDP copy mode; forced zero-copy is unsupported.
 
 ## Rust receive probes
 
@@ -122,7 +172,7 @@ References: [Linux AF_XDP](https://docs.kernel.org/networking/af_xdp.html),
 ## Separate experiment: Mio for runtime readiness
 
 [`Runtime::run`](../crates/skiff-node/src/runtime.rs) uses
-bounded turns. When it has no immediate continuation, it
+bounded turns. With `busy_poll = false` and no immediate continuation, it
 waits on the WAL completion channel for up to 1 ms.
 The writer can wake the runtime early, but a newly readable
 socket cannot. This can add idle-to-receive and ACK latency

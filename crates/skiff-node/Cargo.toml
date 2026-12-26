@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+af-xdp = ["skiff-transport/af-xdp"]
+dpdk = ["skiff-transport/dpdk"]
+
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
 clap.workspace = true
