@@ -101,6 +101,17 @@ In the two-VM Chicago test, multicast arrived on RX queue 2. With AF_XDP
 multicast frames and both disk voters applied all 512 commands. The guest
 supports native XDP with AF_XDP copy mode; forced zero-copy is unsupported.
 
+At a matched 35.84 MB/s DTLS offer for 30 seconds, both disk voters applied
+exactly 1,075,200,000 user bytes per run. Including drain, kernel UDP and
+AF_XDP copy each delivered 35.59 MB/s, versus 34.98 MB/s for DPDK AF_XDP copy.
+
+At 100 commands/s with immediate WAL sync and kernel UDP, placing the
+follower reactor on the multicast RX interrupt vCPU and moving its WAL
+writer to the other vCPU reduced median admission-to-leader-apply from
+466–483 µs to 437–459 µs, and p99 from 805–819 µs to 776–781 µs, over two
+runs per placement. Both voters applied all 1,000 commands in each run.
+This was lab CPU placement; Skiff does not set affinity.
+
 ## Rust receive probes
 
 The Linux-only `af-xdp` and `dpdk` Cargo features build the `bypass_rx`
