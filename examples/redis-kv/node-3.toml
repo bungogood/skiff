@@ -1,0 +1,11 @@
+node_id = 3
+bind = "127.0.0.1:9403"
+data_dir = "data/node-3"
+
+[[peers]]
+id = 1
+address = "127.0.0.1:9401"
+
+[[peers]]
+id = 2
+address = "127.0.0.1:9402"

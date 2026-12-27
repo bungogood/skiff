@@ -1,6 +1,6 @@
 module
 
-public import Mathlib.Data.List.Infix
+public import StorageContract
 import Mathlib.Util.AssertNoSorry
 
 @[expose] public section
@@ -65,6 +65,17 @@ theorem recovery_preserves_returned_prefix [DecidableEq Entry]
   induction history with
   | same => simp
   | checkpoint _ checkpoint ih => exact ih.trans (recovery_preserves_stable_prefix checkpoint).1
+
+/-- An acknowledged checkpoint witnesses a stable prefix after any later
+append-only checkpoint history. Suffix replacement has a separate contract. -/
+theorem publishes_after_checkpoints {Entry : Type} [DecidableEq Entry]
+    (final : Nat → Image Entry) :
+    StorageContract.Publishes (fun voter entries =>
+      ∃ stable batch published, entries = stable ++ batch ∧
+        Checkpoint stable batch .returned published ∧ Later published (final voter))
+      (fun voter => recover (final voter)) := by
+  rintro voter entries ⟨stable, batch, published, rfl, synced, later⟩
+  exact recovery_preserves_returned_prefix synced later
 
 /-- After a durable cut, a replacement header cannot publish the obsolete tail
 even if every old record passes its own record checksum. -/

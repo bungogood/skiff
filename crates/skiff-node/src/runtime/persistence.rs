@@ -37,11 +37,6 @@ struct QueuedWrite {
     bytes: usize,
 }
 
-enum Request {
-    One(QueuedWrite),
-    Batch(std::vec::IntoIter<QueuedWrite>),
-}
-
 enum WriteGroup {
     Appends {
         revision: LogRevision,
@@ -58,7 +53,7 @@ struct CollectionTiming {
 }
 
 struct GroupCollector {
-    incoming: Receiver<Request>,
+    incoming: Receiver<Vec<QueuedWrite>>,
     chunk: std::vec::IntoIter<QueuedWrite>,
     next: Option<QueuedWrite>,
     bytes: usize,
@@ -68,19 +63,13 @@ struct GroupCollector {
 impl GroupCollector {
     fn receive<E>(
         &mut self,
-        recv: impl FnOnce(&Receiver<Request>) -> Result<Request, E>,
+        recv: impl FnOnce(&Receiver<Vec<QueuedWrite>>) -> Result<Vec<QueuedWrite>, E>,
     ) -> Result<QueuedWrite, E> {
         if let Some(write) = self.chunk.next() {
             return Ok(write);
         }
-        match recv(&self.incoming)? {
-            Request::One(write) => Ok(write),
-            Request::Batch(mut chunk) => {
-                let first = chunk.next().expect("submitted batches are nonempty");
-                self.chunk = chunk;
-                Ok(first)
-            }
-        }
+        self.chunk = recv(&self.incoming)?.into_iter();
+        Ok(self.chunk.next().expect("submitted batches are nonempty"))
     }
 
     fn next_group(&mut self, batch: &mut Vec<Entry>) -> Option<WriteGroup> {
@@ -223,8 +212,9 @@ impl<S: Storage> Persistence for S {
 }
 
 pub(crate) struct Writer {
-    requests: Sender<Request>,
+    requests: Sender<Vec<QueuedWrite>>,
     completions: Receiver<Result<Completion, RuntimeError>>,
+    worker: thread::JoinHandle<()>,
     staged: Vec<QueuedWrite>,
     staged_bytes: usize,
     group_bytes: usize,
@@ -261,7 +251,7 @@ impl Writer {
             bytes: limits.group_bytes,
             delay: group_delay,
         };
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("skiff-storage".into())
             .spawn(move || {
                 let mut batch = Vec::new();
@@ -288,6 +278,7 @@ impl Writer {
         Ok(Self {
             requests,
             completions,
+            worker,
             staged: Vec::new(),
             staged_bytes: 0,
             group_bytes: limits.group_bytes,
@@ -298,8 +289,22 @@ impl Writer {
         })
     }
 
-    fn send_request(&self, request: Request) -> Result<(), RuntimeError> {
-        self.requests.send(request).map_err(|_| {
+    pub(super) fn finish(mut self) -> Result<(), RuntimeError> {
+        let flushed = self.flush();
+        drop(self.requests);
+        let stopped = self
+            .worker
+            .join()
+            .map_err(|_| RuntimeError::new("storage writer panicked"));
+        flushed.and(stopped)?;
+        self.completions
+            .try_iter()
+            .find_map(Result::err)
+            .map_or(Ok(()), Err)
+    }
+
+    fn send_batch(&self, batch: Vec<QueuedWrite>) -> Result<(), RuntimeError> {
+        self.requests.send(batch).map_err(|_| {
             self.completions
                 .try_iter()
                 .find_map(Result::err)
@@ -320,7 +325,7 @@ impl Persistence for Writer {
         let queued = QueuedWrite { write, bytes };
         if barrier {
             self.flush()?;
-            self.send_request(Request::One(queued))?;
+            self.send_batch(vec![queued])?;
         } else {
             if bytes > self.group_bytes - self.staged_bytes {
                 self.flush()?;
@@ -339,17 +344,11 @@ impl Persistence for Writer {
 
     fn flush(&mut self) -> Result<(), RuntimeError> {
         self.staged_bytes = 0;
-        match self.staged.len() {
-            0 => Ok(()),
-            1 => {
-                let queued = self.staged.pop().expect("one staged request");
-                self.send_request(Request::One(queued))
-            }
-            _ => {
-                let batch = std::mem::take(&mut self.staged);
-                self.send_request(Request::Batch(batch.into_iter()))
-            }
+        if !self.staged.is_empty() {
+            let batch = std::mem::take(&mut self.staged);
+            self.send_batch(batch)?;
         }
+        Ok(())
     }
 
     fn ready(&self) -> bool {
@@ -398,7 +397,7 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
         Write::HardState(state) => {
             storage
                 .persist_hard_state(state)
-                .map_err(|error| RuntimeError::storage("hard-state persistence", error))?;
+                .map_err(|error| RuntimeError::caused_by("hard-state persistence", error))?;
             Event::HardStatePersisted(state)
         }
         Write::Append(revision, entry) => {
@@ -407,7 +406,7 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
         Write::ReplaceSuffix(revision, entry) => {
             storage
                 .replace_log_suffix(&entry)
-                .map_err(|error| RuntimeError::storage("log suffix replacement", error))?;
+                .map_err(|error| RuntimeError::caused_by("log suffix replacement", error))?;
             Event::LogSuffixReplaced(revision)
         }
     };
@@ -431,10 +430,10 @@ fn persist_appends(
     let started = Instant::now();
     storage
         .append_log(batch)
-        .map_err(|error| RuntimeError::storage("log append", error))?;
+        .map_err(|error| RuntimeError::caused_by("log append", error))?;
     let through = storage
         .sync_log()
-        .map_err(|error| RuntimeError::storage("log synchronization", error))?;
+        .map_err(|error| RuntimeError::caused_by("log synchronization", error))?;
     Ok(Completion {
         event: Event::LogDurable { revision, through },
         elapsed: started.elapsed(),

@@ -1,5 +1,11 @@
 # Chicago bare-metal runbook
 
+This runbook records the methodology for the historical transport tests.
+Use the runner and binary from the tested revision (`ed55d64` for the last
+version of the legacy runner). The current
+[application benchmark](../../examples/benchmarks/README.md) uses the public
+client API and measures a different workload.
+
 ## Preflight audit
 
 | Area | Finding |
@@ -38,10 +44,8 @@ test on a private link.
 | TCP encryption overhead | `tcp` versus `tcp-tls` on the same release |
 | UDP encryption overhead | Plain UDP versus `[transport.dtls]` on the same release; compare multicast with multicast and unicast with unicast |
 
-Use each historical revision's matching runner and lockfile. The
-historical baseline does not have the current fixed-rate CLI. Keep its
-saturation comparison separate from matched offers on the current
-revision. For encrypted trials, configure distinct voter certificates
+Use each revision's matching runner and lockfile. Keep saturation
+comparisons separate from matched offers. For encrypted trials, configure distinct voter certificates
 and pins. For DTLS multicast, give only the designated distributor the
 group key file. See [transport configuration](../RUST_ARCHITECTURE.md#deployment-profiles).
 

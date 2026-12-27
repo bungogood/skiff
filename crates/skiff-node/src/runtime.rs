@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -12,7 +13,6 @@ use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
 
-use crate::saturation::Backlog;
 use crate::telemetry::Telemetry;
 
 mod persistence;
@@ -32,89 +32,54 @@ const IDLE_SLEEP: Duration = Duration::from_millis(1);
 const PACER_OVERDUE_WAIT: Duration = Duration::from_micros(20);
 const METRICS_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(10);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TransportProfile {
-    UdpUnicast,
-    UdpMulticast { group: SocketAddr },
-    Tcp,
-    TcpTls,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RuntimeConfig {
     pub(crate) election_timeout: (Duration, Duration),
     pub(crate) heartbeat_interval: Duration,
-    pub(crate) transport_profile: TransportProfile,
+    pub(crate) multicast_group: Option<SocketAddr>,
     pub(crate) replicate_before_sync: bool,
     pub(crate) append_frame_bytes: usize,
 }
 
-impl TransportProfile {
-    pub(crate) const fn as_str(self, encrypted_udp: bool) -> &'static str {
-        match (self, encrypted_udp) {
-            (Self::UdpUnicast, false) => "udp-unicast",
-            (Self::UdpUnicast, true) => "udp-unicast-dtls",
-            (Self::UdpMulticast { .. }, false) => "udp-multicast",
-            (Self::UdpMulticast { .. }, true) => "udp-multicast-dtls",
-            (Self::Tcp, _) => "tcp",
-            (Self::TcpTls, _) => "tcp-tls",
-        }
-    }
-}
-
 #[derive(Debug)]
-pub(crate) enum RuntimeError {
-    Runtime(String),
-    Application(String),
-    Storage {
-        operation: &'static str,
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+pub(crate) struct RuntimeError {
+    message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
 impl RuntimeError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self::Runtime(message.into())
+        Self {
+            message: message.into(),
+            source: None,
+        }
     }
 
-    fn application(error: impl fmt::Display) -> Self {
-        Self::Application(error.to_string())
-    }
-
-    fn storage(
+    fn caused_by(
         operation: &'static str,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        Self::Storage {
-            operation,
-            source: Box::new(source),
+        Self {
+            message: format!("{operation} failed: {source}"),
+            source: Some(Box::new(source)),
         }
     }
 }
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Runtime(message) => formatter.write_str(message),
-            Self::Application(message) => write!(formatter, "application failed: {message}"),
-            Self::Storage { operation, source } => {
-                write!(formatter, "{operation} failed: {source}")
-            }
-        }
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Storage { source, .. } => Some(source.as_ref()),
-            _ => None,
-        }
+        self.source.as_deref().map(|source| source as _)
     }
 }
 
 pub(crate) trait Application {
-    type Error: fmt::Display;
+    type Error: std::error::Error + Send + Sync + 'static;
 
     fn accepts(&self, _command: &[u8]) -> bool {
         true
@@ -124,6 +89,12 @@ pub(crate) trait Application {
     fn command_progress(&self) -> Option<(u64, u64)> {
         None
     }
+
+    fn next_client_proposal(&mut self, _node: &Node) -> Option<Bytes> {
+        None
+    }
+
+    fn client_admission(&mut self, _entry: Option<&Entry>) {}
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error>;
 }
@@ -263,27 +234,6 @@ enum AppendRoute {
 
 type AppendReply = (NodeId, Message);
 
-enum ProposalInput {
-    Configured(std::vec::IntoIter<Bytes>),
-    Benchmark(Backlog),
-}
-
-impl ProposalInput {
-    fn next_ready(&mut self, now: Instant) -> Option<Bytes> {
-        match self {
-            Self::Configured(commands) => commands.next(),
-            Self::Benchmark(backlog) => backlog.next_ready(now),
-        }
-    }
-
-    fn pending(&self) -> Option<usize> {
-        match self {
-            Self::Configured(commands) => Some(commands.len()),
-            Self::Benchmark(backlog) => backlog.finished().then_some(0),
-        }
-    }
-}
-
 pub(crate) struct Runtime<
     T: DatagramTransport,
     S: Persistence,
@@ -308,7 +258,7 @@ pub(crate) struct Runtime<
     urgent_outbound: usize,
     priority_repair_outbound: usize,
     udp_pacing: Option<UdpPacing>,
-    profile: TransportProfile,
+    multicast_group: Option<SocketAddr>,
     election_min: Duration,
     election_span_ms: u128,
     heartbeat_interval: Duration,
@@ -316,6 +266,13 @@ pub(crate) struct Runtime<
     election_deadline: Instant,
     heartbeat_deadline: Instant,
     telemetry: Telemetry,
+}
+
+impl<T: DatagramTransport, A: Application> Runtime<T, Writer, A> {
+    pub(crate) fn finish_client(self) -> Result<(), RuntimeError> {
+        drop(self.application);
+        self.storage.finish()
+    }
 }
 
 #[cfg(test)]
@@ -375,9 +332,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Err(RuntimeError::new("peer source addresses must be unique"));
         }
 
-        let node = match config.transport_profile {
-            TransportProfile::UdpMulticast { .. } => node.with_multicast_stream(),
-            TransportProfile::UdpUnicast | TransportProfile::Tcp | TransportProfile::TcpTls => node,
+        let node = if config.multicast_group.is_some() {
+            node.with_multicast_stream()
+        } else {
+            node
         };
         let now = Instant::now();
         let election_span_ms = election_max
@@ -404,7 +362,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             urgent_outbound: 0,
             priority_repair_outbound: 0,
             udp_pacing: None,
-            profile: config.transport_profile,
+            multicast_group: config.multicast_group,
             election_min,
             election_span_ms,
             heartbeat_interval,
@@ -451,30 +409,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.append_frame_bytes - APPEND_OVERHEAD_BYTES
             )));
         }
-        self.run_input(
-            duration,
-            ProposalInput::Configured(proposals.into_iter()),
-            false,
-        )
+        self.run_input(duration, proposals, None)
     }
 
-    pub(crate) fn run_benchmark(
-        &mut self,
-        duration: Option<Duration>,
-        backlog: Option<Backlog>,
-    ) -> Result<(), RuntimeError> {
-        let input = backlog.map_or_else(
-            || ProposalInput::Configured(Vec::new().into_iter()),
-            ProposalInput::Benchmark,
-        );
-        self.run_input(duration, input, true)
+    pub(crate) fn run_client(&mut self, stop: &AtomicBool) -> Result<(), RuntimeError> {
+        self.run_input(None, Vec::new(), Some(stop))
     }
 
     fn run_input(
         &mut self,
         duration: Option<Duration>,
-        mut proposals: ProposalInput,
-        report_progress: bool,
+        proposals: Vec<Bytes>,
+        stop: Option<&AtomicBool>,
     ) -> Result<(), RuntimeError> {
         let mut retry = None;
         let started = Instant::now();
@@ -486,34 +432,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             })
             .transpose()?;
         let mut next_snapshot = started;
-        let mut next_progress = started;
-        loop {
+        let mut proposals = proposals.into_iter();
+        while stop.is_none_or(|stop| !stop.load(Ordering::Relaxed)) {
             while self.poll_storage(Duration::ZERO)? {}
-            if report_progress && Instant::now() >= next_progress {
-                if let Some((commands, bytes)) = self.application.command_progress() {
-                    println!(
-                        "bench_apply unix_ns={} commands={commands} user_bytes={bytes}",
-                        jiff::Timestamp::now().as_nanosecond()
-                    );
-                }
-                next_progress = Instant::now() + Duration::from_millis(250);
-            }
             if end.is_some_and(|deadline| Instant::now() >= deadline) {
                 let writes = self.storage.pending();
-                let pending = proposals.pending().unwrap_or(1) + usize::from(retry.is_some());
-                if writes != 0 {
-                    return Err(RuntimeError::new(format!(
-                        "timed shutdown with {writes} pending storage write(s), {} pending proposal(s) and {} outbound datagram(s)",
-                        pending,
-                        self.outbound.len()
-                    )));
-                }
-                if pending == 0 && self.outbound.is_empty() {
+                let pending = proposals.len() + usize::from(retry.is_some());
+                if writes == 0 && pending == 0 && self.outbound.is_empty() {
                     return Ok(());
                 }
                 return Err(RuntimeError::new(format!(
-                    "timed shutdown with {} pending proposal(s) and {} outbound datagram(s) ({} bytes)",
-                    pending,
+                    "timed shutdown with {writes} pending storage write(s), {pending} pending proposal(s) and {} outbound datagram(s) ({} bytes)",
                     self.outbound.len(),
                     self.outbound_bytes
                 )));
@@ -522,6 +451,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.flush_outbound()?;
             let receive_needs_poll = self.receive()?;
             let now = Instant::now();
+            if stop.is_some_and(|stop| !stop.load(Ordering::Relaxed)) {
+                self.poll_client()?;
+            }
             let mut proposal_turn_full = false;
             if self.node.role() == Role::Leader {
                 if now >= self.heartbeat_deadline {
@@ -530,7 +462,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 let mut admitted = 0;
                 let mut bytes = 0;
                 while bytes < PROPOSAL_TURN_BYTES && admitted < PROPOSAL_WORK {
-                    let Some(proposal) = retry.take().or_else(|| proposals.next_ready(now)) else {
+                    let Some(proposal) = retry.take().or_else(|| proposals.next()) else {
                         break;
                     };
                     let len = proposal.len();
@@ -554,7 +486,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.observe_metrics();
                 next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
             }
-            if (receive_needs_poll || (proposal_turn_full && proposals.pending() != Some(0)))
+            if (receive_needs_poll || (proposal_turn_full && proposals.len() != 0))
                 && self.storage.ready()
             {
                 continue;
@@ -574,6 +506,21 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             self.poll_storage(wait)?;
         }
+        Ok(())
+    }
+
+    fn poll_client(&mut self) -> Result<(), RuntimeError> {
+        if let Some(command) = self.application.next_client_proposal(&self.node) {
+            let retry = self.submit_with(command, |application, entry| {
+                application.client_admission(Some(entry));
+            })?;
+            if retry.is_some() {
+                self.application.client_admission(None);
+            } else {
+                self.telemetry.proposals_admitted(1);
+            }
+        }
+        Ok(())
     }
 
     fn heartbeat(&mut self) -> Result<(), RuntimeError> {
@@ -741,6 +688,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn submit_proposal(&mut self, command: Bytes) -> Result<Option<Bytes>, RuntimeError> {
+        self.submit_with(command, |_, _| {})
+    }
+
+    fn submit_with(
+        &mut self,
+        command: Bytes,
+        on_admission: impl FnOnce(&mut A, &Entry),
+    ) -> Result<Option<Bytes>, RuntimeError> {
         if !self.storage.ready() {
             self.telemetry
                 .proposal_deferred(self.storage.blocked_reason().unwrap_or("wal"));
@@ -749,6 +704,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         match self.node.propose(command) {
             Ok((revision, entry)) => {
                 let through = entry.index;
+                on_admission(&mut self.application, &entry);
                 if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
                     self.deliver(completion.report(&self.telemetry))?;
                 }
@@ -861,7 +817,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     let completed = self
                         .application
                         .apply(&entries)
-                        .map_err(RuntimeError::application)?;
+                        .map_err(|error| RuntimeError::caused_by("application", error))?;
                     effects.extend(self.node.step(Event::ApplicationCompleted(completed)));
                     continue;
                 }
@@ -995,15 +951,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         let (term, first) = batch.start_position();
         let (frame, entries) = batch.finish();
-        let range = if let TransportProfile::UdpMulticast { .. } = self.profile {
-            Some(AppendRange {
-                term,
-                first,
-                through: first + (entries as u64 - 1),
-            })
-        } else {
-            None
-        };
+        let range = self.multicast_group.map(|_| AppendRange {
+            term,
+            first,
+            through: first + (entries as u64 - 1),
+        });
         match route {
             AppendRoute::Peers(peers) => {
                 self.route_unicast(&peers, frame, OutboundKind::Append, entries, None)
@@ -1047,7 +999,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         pending: &mut Option<(AppendRoute, AppendBatch)>,
     ) -> Result<(), RuntimeError> {
         let group_route = |kind| {
-            let TransportProfile::UdpMulticast { group } = self.profile else {
+            let Some(group) = self.multicast_group else {
                 return Err(RuntimeError::new(
                     "multicast append requires a multicast group",
                 ));
@@ -1101,12 +1053,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
-        let multicast = match self.profile {
-            TransportProfile::UdpMulticast { .. } => true,
-            TransportProfile::Tcp | TransportProfile::TcpTls | TransportProfile::UdpUnicast => {
-                false
-            }
-        };
+        let multicast = self.multicast_group.is_some();
         while !self.outbound.is_empty() {
             let now = Instant::now();
             let sending_urgent = self.urgent_outbound != 0;
@@ -1438,27 +1385,18 @@ mod tests {
     use super::{
         IDLE_SLEEP, MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_PACED_OUTBOUND_BYTES, Outbound,
         OutboundKind, PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Persistence, Runtime,
-        RuntimeConfig, RuntimeError, TransportProfile, persistence::Completion,
+        RuntimeConfig, RuntimeError, persistence::Completion,
     };
     use crate::telemetry::Telemetry;
 
-    struct WouldBlockTransport;
-
-    impl DatagramTransport for WouldBlockTransport {
-        fn try_send(&mut self, _datagrams: &[Datagram<'_>]) -> Result<usize, TransportError> {
-            Err(TransportError::WouldBlock)
-        }
-
-        fn try_receive_into(
-            &mut self,
-            _max_datagrams: usize,
-            _max_datagram_bytes: usize,
-            received: &mut VecDeque<ReceivedDatagram>,
-        ) -> Result<(), TransportError> {
-            received.clear();
-            Err(TransportError::WouldBlock)
-        }
-    }
+    const BLOCKED: PartialThenBlockedTransport = PartialThenBlockedTransport { sent_prefix: 0 };
+    const TEST_CONFIG: RuntimeConfig = RuntimeConfig {
+        election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
+        heartbeat_interval: Duration::from_millis(25),
+        multicast_group: None,
+        replicate_before_sync: false,
+        append_frame_bytes: MAX_DATAGRAM_BYTES,
+    };
 
     struct PartialThenBlockedTransport {
         sent_prefix: usize,
@@ -1493,13 +1431,7 @@ mod tests {
             transport,
             storage,
             BTreeMap::from([(2, "127.0.0.1:9102".parse().unwrap())]),
-            RuntimeConfig {
-                election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
-                heartbeat_interval: Duration::from_millis(25),
-                transport_profile: TransportProfile::UdpUnicast,
-                replicate_before_sync: false,
-                append_frame_bytes: MAX_DATAGRAM_BYTES,
-            },
+            TEST_CONFIG,
             Telemetry::default(),
         )
         .unwrap()
@@ -1522,15 +1454,13 @@ mod tests {
 
         let mut runtime = Runtime::new(
             Node::new(1, [2]).unwrap(),
-            WouldBlockTransport,
+            BLOCKED,
             NonblockingStorage,
             BTreeMap::from([(2, "127.0.0.1:9102".parse().unwrap())]),
             RuntimeConfig {
                 election_timeout: (Duration::from_secs(1), Duration::from_secs(2)),
                 heartbeat_interval: Duration::from_millis(100),
-                transport_profile: TransportProfile::UdpUnicast,
-                replicate_before_sync: false,
-                append_frame_bytes: MAX_DATAGRAM_BYTES,
+                ..TEST_CONFIG
             },
             Telemetry::default(),
         )
@@ -1555,13 +1485,7 @@ mod tests {
             local,
             storage,
             BTreeMap::from([(2, peer_address)]),
-            RuntimeConfig {
-                election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
-                heartbeat_interval: Duration::from_millis(25),
-                transport_profile: TransportProfile::UdpUnicast,
-                replicate_before_sync: false,
-                append_frame_bytes: MAX_DATAGRAM_BYTES,
-            },
+            TEST_CONFIG,
             Telemetry::default(),
         )
         .unwrap();
@@ -1597,7 +1521,7 @@ mod tests {
 
     #[test]
     fn rejects_oversized_proposal_before_mutating_node() {
-        let mut runtime = runtime(WouldBlockTransport);
+        let mut runtime = runtime(BLOCKED);
 
         let error = runtime
             .run(None, vec![vec![0; MAX_COMMAND_BYTES + 1].into()])
@@ -1617,7 +1541,7 @@ mod tests {
     fn outbound_queue_charges_payload_and_metadata_while_transport_blocks() {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
         for size in [1, MAX_DATAGRAM_BYTES] {
-            let mut runtime = runtime(WouldBlockTransport);
+            let mut runtime = runtime(BLOCKED);
             let fits = MAX_OUTBOUND_BYTES / Outbound::queued_bytes(size, 1);
             let frame: Frame = vec![0; size].into();
             for _ in 0..fits {
@@ -1641,7 +1565,7 @@ mod tests {
     #[test]
     fn paced_queue_reserves_bytes_for_control_and_priority_repairs() {
         let destination = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
         let frame: Frame = vec![0; MAX_DATAGRAM_BYTES].into();
         let slots = MAX_PACED_OUTBOUND_BYTES / Outbound::queued_bytes(frame.len(), 1);
         let bulk = slots - PACED_SEND_BATCH - PACED_PRIORITY_REPAIRS;
@@ -1716,7 +1640,7 @@ mod tests {
 
     #[test]
     fn pacing_recovers_small_wakeup_delays_without_banking_idle_credit() {
-        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
         let pacing = runtime.udp_pacing.as_mut().unwrap();
         let scheduled = pacing.next_send;
         let step = Duration::from_micros(100);
@@ -1741,7 +1665,7 @@ mod tests {
 
     #[test]
     fn paced_backlog_only_defers_retries_for_a_bounded_time() {
-        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
         let pacing = runtime.udp_pacing.as_mut().unwrap();
         for _ in 0..MAX_DEFERRED_RETRIES {
             assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
@@ -1783,7 +1707,7 @@ mod tests {
     #[test]
     fn paced_keepalives_coalesce_without_displacing_other_control() {
         let destination = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(WouldBlockTransport).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
         for (value, kind) in [
             (1, OutboundKind::Keepalive),
             (2, OutboundKind::Control),
@@ -1806,7 +1730,7 @@ mod tests {
 
     #[test]
     fn draining_saved_receive_work_requests_one_more_socket_poll() {
-        let mut runtime = runtime(WouldBlockTransport);
+        let mut runtime = runtime(BLOCKED);
         runtime.inbound.push_back(ReceivedDatagram {
             source: "127.0.0.1:9102".parse().unwrap(),
             bytes: vec![0].into(),
@@ -1819,7 +1743,7 @@ mod tests {
     #[test]
     fn coalesces_only_consecutive_per_recipient_heartbeats() {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(WouldBlockTransport);
+        let mut runtime = runtime(BLOCKED);
         runtime
             .enqueue_packet(destination, vec![1; 64].into(), OutboundKind::Heartbeat, 1)
             .unwrap();
@@ -1845,8 +1769,8 @@ mod tests {
     }
 
     fn comparison_runtime(
-        profile: TransportProfile,
-    ) -> Runtime<WouldBlockTransport, MemoryStorage> {
+        multicast_group: Option<SocketAddr>,
+    ) -> Runtime<PartialThenBlockedTransport, MemoryStorage> {
         let storage = MemoryStorage::default();
         let peers = BTreeMap::from([
             (2, "192.0.2.2:9100".parse().unwrap()),
@@ -1857,15 +1781,12 @@ mod tests {
             Node::recover(1, peers.keys().copied(), storage.recovered_state().unwrap()).unwrap();
         Runtime::new(
             node,
-            WouldBlockTransport,
+            BLOCKED,
             storage,
             peers,
             RuntimeConfig {
-                election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
-                heartbeat_interval: Duration::from_millis(25),
-                transport_profile: profile,
-                replicate_before_sync: false,
-                append_frame_bytes: MAX_DATAGRAM_BYTES,
+                multicast_group,
+                ..TEST_CONFIG
             },
             Telemetry::default(),
         )
@@ -1898,7 +1819,7 @@ mod tests {
     #[test]
     fn udp_unicast_aligned_append_queues_one_datagram_per_peer() {
         let message = append(1);
-        let mut runtime = comparison_runtime(TransportProfile::UdpUnicast);
+        let mut runtime = comparison_runtime(None);
 
         runtime
             .execute_effects(sends(
@@ -1924,7 +1845,7 @@ mod tests {
 
     #[test]
     fn contiguous_appends_share_packets_and_keep_logical_delivery_counts() {
-        let mut runtime = comparison_runtime(TransportProfile::UdpUnicast);
+        let mut runtime = comparison_runtime(None);
         let effects = (1..=50)
             .flat_map(|index| {
                 let mut message = append(index);
@@ -1968,7 +1889,7 @@ mod tests {
     fn udp_multicast_live_append_queues_one_group_datagram_for_all_peers() {
         let group = "239.192.0.1:9100".parse().unwrap();
         let message = append(1);
-        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+        let mut runtime = comparison_runtime(Some(group));
 
         runtime
             .execute_effects(VecDeque::from([Effect::MulticastAppend(message)]))
@@ -1983,7 +1904,7 @@ mod tests {
     #[test]
     fn udp_multicast_routes_shared_and_directed_gap_repairs() {
         let group = "239.192.0.1:9100".parse().unwrap();
-        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+        let mut runtime = comparison_runtime(Some(group));
         runtime
             .execute_effects(VecDeque::from([
                 Effect::Repair {
@@ -2012,7 +1933,7 @@ mod tests {
     #[test]
     fn udp_multicast_keeps_live_and_replay_accounting_separate_on_one_group() {
         let group = "239.192.0.1:9100".parse().unwrap();
-        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+        let mut runtime = comparison_runtime(Some(group));
         runtime
             .execute_effects(VecDeque::from([
                 Effect::MulticastAppend(append(1)),
@@ -2036,7 +1957,7 @@ mod tests {
             last_log_index: 0,
             last_log_term: 0,
         };
-        let mut runtime = comparison_runtime(TransportProfile::UdpMulticast { group });
+        let mut runtime = comparison_runtime(Some(group));
 
         runtime
             .execute_effects(sends(&[2, 3, 4], &[vote.clone(), vote.clone(), vote]))
@@ -2059,7 +1980,7 @@ mod tests {
 
     #[test]
     fn timed_run_errors_when_initial_proposal_is_still_pending() {
-        let mut runtime = runtime(WouldBlockTransport);
+        let mut runtime = runtime(BLOCKED);
 
         let error = runtime
             .run(
@@ -2070,7 +1991,7 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "timed shutdown with 1 pending proposal(s) and 0 outbound datagram(s) (0 bytes)"
+            "timed shutdown with 0 pending storage write(s), 1 pending proposal(s) and 0 outbound datagram(s) (0 bytes)"
         );
     }
 }

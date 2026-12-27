@@ -3,9 +3,11 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
+version = "1.0.0-rc.1"
 edition = "2024"
 license = "MIT"
-rust-version = "1.89"
+repository = "https://github.com/bungogood/skiff"
+rust-version = "1.101"
 
 [workspace.dependencies]
 bytes = { version = "1", default-features = false }
@@ -16,6 +18,9 @@ opentelemetry = { version = "0.32", features = ["metrics"] }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "0.32", features = ["metrics"] }
 socket2 = "0.6"
+skiff-core = { version = "=1.0.0-rc.1", path = "crates/skiff-core" }
+skiff-storage = { version = "=1.0.0-rc.1", path = "crates/skiff-storage" }
+skiff-transport = { version = "=1.0.0-rc.1", path = "crates/skiff-transport" }
 thiserror = "2"
 
 [workspace.lints.rust]

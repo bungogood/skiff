@@ -25,6 +25,18 @@ fn valid_entry_term(entry: &Entry, previous_term: Term, leader_term: Term) -> bo
     entry.term != 0 && previous_term <= entry.term && entry.term <= leader_term
 }
 
+fn advance_match(
+    previous: LogIndex,
+    sent: LogIndex,
+    reported: LogIndex,
+    probing: bool,
+) -> Option<LogIndex> {
+    if reported > sent || (reported <= previous && !probing) {
+        return None;
+    }
+    Some(previous.max(reported))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PeerProgress {
     pub(super) match_index: LogIndex,
@@ -867,12 +879,15 @@ impl Node {
             return Vec::new();
         };
         if accepted {
-            if match_index > progress.sent_through.max(multicast_sent)
-                || (match_index <= progress.match_index && progress.probe_previous.is_none())
-            {
+            let Some(next_match) = advance_match(
+                progress.match_index,
+                progress.sent_through.max(multicast_sent),
+                match_index,
+                progress.probe_previous.is_some(),
+            ) else {
                 return Vec::new();
-            }
-            progress.match_index = progress.match_index.max(match_index);
+            };
+            progress.match_index = next_match;
             if progress.probe_previous.take().is_some() {
                 progress.sent_through = progress.match_index;
             }

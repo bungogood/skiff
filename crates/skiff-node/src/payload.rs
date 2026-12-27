@@ -1,5 +1,3 @@
-use std::io;
-
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lz4_flex::block::{
     CompressTable, compress_into_with_table, decompress, get_maximum_output_size,
@@ -16,6 +14,50 @@ const LENGTH_BYTES: usize = 2;
 pub(crate) const MIN_PAYLOAD_BYTES: usize = HEADER_BYTES + LENGTH_BYTES;
 const MAX_EXPANDED_BYTES: usize = 8 * 1024;
 
+pub(crate) struct SinglePacker {
+    raw: BytesMut,
+    compressed: BytesMut,
+    table: CompressTable,
+}
+
+impl SinglePacker {
+    pub(crate) fn new() -> Self {
+        Self {
+            raw: BytesMut::new(),
+            compressed: BytesMut::new(),
+            table: CompressTable::small(),
+        }
+    }
+
+    /// Copy the caller's command once into a raw candidate. Compress directly
+    /// into a second candidate and reuse the allocation that loses.
+    pub(crate) fn pack(&mut self, command: &[u8]) -> Bytes {
+        let expanded = LENGTH_BYTES + command.len();
+        self.raw.clear();
+        self.raw.reserve(HEADER_BYTES + expanded);
+        self.raw.extend_from_slice(&command_header(RAW, expanded));
+        self.raw
+            .put_u16(u16::try_from(command.len()).expect("bounded command"));
+        self.raw.extend_from_slice(command);
+
+        self.compressed
+            .resize(HEADER_BYTES + get_maximum_output_size(expanded), 0);
+        let size = compress_into_with_table(
+            &self.raw[HEADER_BYTES..],
+            &mut self.compressed[HEADER_BYTES..],
+            &mut self.table,
+        )
+        .expect("scratch fits the command");
+        if size < expanded {
+            self.compressed[..HEADER_BYTES].copy_from_slice(&command_header(LZ4, expanded));
+            self.compressed.truncate(HEADER_BYTES + size);
+            std::mem::take(&mut self.compressed).freeze()
+        } else {
+            std::mem::take(&mut self.raw).freeze()
+        }
+    }
+}
+
 pub(crate) const fn max_command_bytes(max_payload: usize) -> usize {
     let limit = max_payload.saturating_sub(HEADER_BYTES + LENGTH_BYTES);
     if limit < MAX_EXPANDED_BYTES - LENGTH_BYTES {
@@ -30,36 +72,29 @@ struct Header {
     expanded: usize,
 }
 
-pub(crate) fn unpack(block: &[u8]) -> Result<Vec<Bytes>, RuntimeError> {
-    let invalid = || RuntimeError::new("invalid payload block");
-    let header = Header::read(block).ok_or_else(invalid)?;
-    let encoded = &block[HEADER_BYTES..];
+/// Decode one command, borrowing the body directly for a raw block.
+pub(crate) fn with_command<R>(
+    block: &[u8],
+    apply: impl FnOnce(&[u8]) -> R,
+) -> Result<R, RuntimeError> {
+    let invalid = || RuntimeError::new("invalid single-command payload block");
+    let header = Header::read(block)
+        .filter(|header| header.count == 1)
+        .ok_or_else(invalid)?;
+    let body = &block[HEADER_BYTES..];
+    let expanded;
     let mut body = if block[3] == LZ4 {
-        Bytes::from(decompress(encoded, header.expanded).map_err(|_| invalid())?)
+        expanded = decompress(body, header.expanded).map_err(|_| invalid())?;
+        expanded.as_slice()
     } else {
-        Bytes::copy_from_slice(encoded)
+        body
     };
-    if body.len() != header.expanded {
+    if body.len() != header.expanded
+        || usize::from(body.try_get_u16().map_err(|_| invalid())?) != body.len()
+    {
         return Err(invalid());
     }
-    let mut commands = Vec::with_capacity(header.count);
-    for _ in 0..header.count {
-        let len = usize::from(body.try_get_u16().map_err(|_| invalid())?);
-        if body.len() < len {
-            return Err(invalid());
-        }
-        commands.push(body.split_to(len));
-    }
-    if !body.is_empty() {
-        return Err(invalid());
-    }
-    Ok(commands)
-}
-
-pub(crate) fn block_user_bytes(block: &Bytes) -> u64 {
-    Header::read(block)
-        .expect("locally packed block")
-        .user_bytes()
+    Ok(apply(body))
 }
 
 impl Header {
@@ -97,122 +132,17 @@ impl Header {
     }
 }
 
-/// Packs already available commands into MTU-sized Raft payloads. The raw
-/// fallback uses the same envelope, with no second compression layer.
-pub(crate) fn pack(
-    commands: impl IntoIterator<Item = Bytes>,
-    max_payload: usize,
-) -> io::Result<Vec<Bytes>> {
-    let mut commands = commands.into_iter().peekable();
-    if commands.peek().is_none() {
-        return Ok(Vec::new());
-    }
-    BlockPacker::new(max_payload).pack(commands)
-}
-
-struct BlockPacker {
-    room: usize,
-    max_command: usize,
-    plain: BytesMut,
-    offsets: Vec<usize>,
-    scratch: Vec<u8>,
-    table: CompressTable,
-    estimated: usize,
-}
-
-impl BlockPacker {
-    fn new(max_payload: usize) -> Self {
-        let room = max_payload.saturating_sub(HEADER_BYTES);
-        Self {
-            room,
-            max_command: max_command_bytes(max_payload),
-            plain: BytesMut::with_capacity(MAX_EXPANDED_BYTES),
-            offsets: Vec::new(),
-            scratch: vec![0; get_maximum_output_size(MAX_EXPANDED_BYTES)],
-            table: CompressTable::small(),
-            estimated: room.saturating_mul(2),
-        }
-    }
-
-    fn pack(
-        mut self,
-        mut commands: std::iter::Peekable<impl Iterator<Item = Bytes>>,
-    ) -> io::Result<Vec<Bytes>> {
-        let mut blocks = Vec::new();
-        while commands.peek().is_some() {
-            self.plain.clear();
-            self.offsets.clear();
-            self.offsets.push(0);
-            while let Some(command) = commands.peek() {
-                let len = command.len();
-                if self.room < LENGTH_BYTES || len > self.max_command {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "command exceeds payload limit",
-                    ));
-                }
-                if self.plain.len() + LENGTH_BYTES + len > MAX_EXPANDED_BYTES {
-                    break;
-                }
-                self.plain
-                    .put_u16(u16::try_from(len).expect("command fits the block"));
-                self.plain
-                    .extend_from_slice(&commands.next().expect("peeked command"));
-                self.offsets.push(self.plain.len());
-            }
-            self.finish_blocks(&mut blocks);
-        }
-        Ok(blocks)
-    }
-
-    fn finish_blocks(&mut self, blocks: &mut Vec<Bytes>) {
-        let Self {
-            room,
-            plain,
-            offsets,
-            scratch,
-            table,
-            estimated,
-            ..
-        } = self;
-        let room = *room;
-        let mut start = 0;
-        while start + 1 < offsets.len() {
-            let offset = offsets[start];
-            let fit = |budget| {
-                start + offsets[start + 1..].partition_point(|&end| end - offset <= budget)
-            };
-            let raw_end = fit(room);
-            // Start with a bounded ratio probe, refine it for subsequent blocks,
-            // and never repeatedly compress an incompressible tail.
-            let mut end = fit((*estimated).max(room)).max(raw_end);
-            let mut measure = |end| {
-                let input = &plain[offset..offsets[end]];
-                let encoded = compress_into_with_table(input, scratch, table)
-                    .expect("scratch fits the largest block");
-                (input.len(), encoded)
-            };
-            let (mut expanded, mut encoded) = measure(end);
-            *estimated = expanded * room / encoded;
-            if encoded > room && end > raw_end {
-                end = fit(*estimated).min(end - 1).max(raw_end);
-                (expanded, encoded) = measure(end);
-            }
-            let (codec, end, body) = if encoded <= room && encoded < expanded {
-                (LZ4, end, &scratch[..encoded])
-            } else {
-                (RAW, raw_end, &plain[offset..offsets[raw_end]])
-            };
-            let mut block = BytesMut::with_capacity(HEADER_BYTES + body.len());
-            block.extend_from_slice(MAGIC);
-            block.put_u8(codec);
-            block.put_u16(u16::try_from(end - start).expect("bounded command count"));
-            block.put_u16(u16::try_from(offsets[end] - offsets[start]).expect("bounded block"));
-            block.extend_from_slice(body);
-            blocks.push(block.freeze());
-            start = end;
-        }
-    }
+fn command_header(codec: u8, expanded: usize) -> [u8; HEADER_BYTES] {
+    let mut header = [0; HEADER_BYTES];
+    header[..MAGIC.len()].copy_from_slice(MAGIC);
+    header[3] = codec;
+    header[5] = 1;
+    header[6..].copy_from_slice(
+        &u16::try_from(expanded)
+            .expect("bounded block")
+            .to_be_bytes(),
+    );
+    header
 }
 
 #[derive(Default)]
@@ -270,14 +200,49 @@ mod tests {
 
     #[test]
     fn rejects_raw_blocks_with_invalid_command_boundaries() {
-        assert!(unpack(b"SP1\0\0\x01\0\x03\0\x02x").is_err());
-        assert!(unpack(b"SP1\0\0\x01\0\x03\0\0x").is_err());
+        assert!(with_command(b"SP1\0\0\x01\0\x03\0\x02x", |_| ()).is_err());
+        assert!(with_command(b"SP1\0\0\x01\0\x03\0\0x", |_| ()).is_err());
+    }
+
+    #[test]
+    fn single_command_packing_preserves_layout_and_borrows_raw_bytes() {
+        let mut packer = SinglePacker::new();
+        let raw = packer.pack(b"raw");
+        assert_eq!(raw[3], RAW);
+        with_command(&raw, |command| {
+            assert_eq!(command, b"raw");
+            assert_eq!(
+                command.as_ptr(),
+                raw[HEADER_BYTES + LENGTH_BYTES..].as_ptr()
+            );
+        })
+        .unwrap();
+
+        let original = [b'z'; 256];
+        let compressed = packer.pack(&original);
+        assert_eq!(compressed[3], LZ4);
+        with_command(&compressed, |command| assert_eq!(command, original)).unwrap();
+    }
+
+    #[test]
+    fn standalone_counts_legacy_multi_command_entries() {
+        let legacy = Bytes::from_static(b"SP1\0\0\x02\0\x06\0\x01a\0\x01b");
+        assert!(with_command(&legacy, |_| ()).is_err());
+        let mut app = BlockApplication::default();
+        assert!(app.accepts(&legacy));
+        app.apply(&[Entry {
+            index: 1,
+            term: 1,
+            command: legacy,
+        }])
+        .unwrap();
+        assert_eq!(app.applied_totals(), (2, 2));
     }
 
     #[test]
     fn blocks_fit_the_mtu_and_survive_plain_wire_and_application() {
         let frame_limit = 1_422;
-        let limit = frame_limit - APPEND_OVERHEAD_BYTES;
+        let max_command = max_command_bytes(frame_limit - APPEND_OVERHEAD_BYTES);
         let compressible = (0..64).map(|n| Bytes::from(vec![n; 256]));
         let mut rng = 1_u32;
         let noisy = (0..64).map(|_| {
@@ -293,13 +258,11 @@ mod tests {
             )
         });
         let commands = compressible.chain(noisy).collect::<Vec<_>>();
-        let blocks = pack(commands.iter().cloned(), limit).unwrap();
-        assert!(blocks.iter().any(|block| block[3] == LZ4));
-        assert!(blocks.iter().any(|block| block[3] == RAW));
-
         let mut app = BlockApplication::default();
-        let mut decoded = Vec::new();
-        for (previous, block) in (0..).zip(blocks) {
+        let mut packer = SinglePacker::new();
+        for (previous, command) in (0..).zip(commands) {
+            assert!(command.len() <= max_command);
+            let block = packer.pack(&command);
             let append = Message::AppendEntries {
                 term: 1,
                 prev_log_index: previous,
@@ -322,10 +285,9 @@ mod tests {
                 panic!("expected one append");
             };
             assert_eq!(entry.command, block);
-            decoded.extend(unpack(&block).unwrap());
+            with_command(&entry.command, |decoded| assert_eq!(decoded, command)).unwrap();
             app.apply(&[entry]).unwrap();
         }
-        assert_eq!(decoded, commands);
         assert_eq!(app.applied_totals(), (128, 32_768));
         assert!(!app.accepts(b"legacy command"));
     }

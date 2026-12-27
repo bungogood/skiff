@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -18,9 +19,10 @@ const MAX_REPLICATION_WINDOW: u32 = 524_288;
 const MAX_WAL_GROUP_DELAY_US: u64 = 250_000;
 const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Local node identity, peer addresses, transport, and persistence settings.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NodeConfig {
+pub struct NodeConfig {
     pub(crate) node_id: NodeId,
     pub(crate) bind: SocketAddr,
     pub(crate) data_dir: PathBuf,
@@ -117,6 +119,19 @@ impl Default for Transport {
     }
 }
 
+impl Transport {
+    pub(crate) const fn label(&self) -> &'static str {
+        match self {
+            Self::UdpUnicast { dtls: None } => "udp-unicast",
+            Self::UdpUnicast { dtls: Some(_) } => "udp-unicast-dtls",
+            Self::UdpMulticast { dtls: None, .. } => "udp-multicast",
+            Self::UdpMulticast { dtls: Some(_), .. } => "udp-multicast-dtls",
+            Self::Tcp {} => "tcp",
+            Self::TcpTls { .. } => "tcp-tls",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Peer {
@@ -182,14 +197,70 @@ impl Default for Performance {
 }
 
 impl NodeConfig {
-    pub(crate) fn load(path: &Path) -> Result<Self, String> {
-        let source = fs::read_to_string(path)
-            .map_err(|err| format!("cannot read config {}: {err}", path.display()))?;
-        let mut config: Self = toml::from_str(&source)
-            .map_err(|err| format!("cannot parse config {}:\n{err}", path.display()))?;
+    /// Configure a node with default timing, disk storage, and UDP unicast.
+    ///
+    /// Supply the other voters as `(node_id, address)` pairs. A relative
+    /// `data_dir` is relative to the process working directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid membership, addresses, or storage path.
+    pub fn new(
+        node_id: NodeId,
+        bind: SocketAddr,
+        data_dir: impl Into<PathBuf>,
+        peers: impl IntoIterator<Item = (NodeId, SocketAddr)>,
+    ) -> io::Result<Self> {
+        let config = Self {
+            node_id,
+            bind,
+            data_dir: data_dir.into(),
+            peers: peers
+                .into_iter()
+                .map(|(id, address)| Peer {
+                    id,
+                    address,
+                    tls_cert_file: None,
+                })
+                .collect(),
+            transport: Transport::default(),
+            timing: Timing::default(),
+            performance: Performance::default(),
+            run_duration_ms: None,
+            proposals: Vec::new(),
+        };
         config
             .validate()
-            .map_err(|err| format!("invalid config {}: {err}", path.display()))?;
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        Ok(config)
+    }
+
+    /// Load and validate a TOML configuration. Relative paths are resolved
+    /// against the directory that contains the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, parsed, or validated.
+    pub fn from_toml_file(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let source = fs::read_to_string(path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("cannot read config {}: {err}", path.display()),
+            )
+        })?;
+        let mut config: Self = toml::from_str(&source).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot parse config {}:\n{err}", path.display()),
+            )
+        })?;
+        config.validate().map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid config {}: {err}", path.display()),
+            )
+        })?;
         if let Some(parent) = path.parent() {
             config.data_dir = parent.join(&config.data_dir);
             if let Transport::UdpMulticast {
@@ -209,29 +280,13 @@ impl NodeConfig {
                 *cert_file = parent.join(&*cert_file);
                 *key_file = parent.join(&*key_file);
             }
-            if let Transport::UdpUnicast {
-                dtls:
-                    Some(DtlsConfig {
-                        cert_file,
-                        key_file,
-                        group_key_file,
-                        ..
-                    }),
-            }
-            | Transport::UdpMulticast {
-                dtls:
-                    Some(DtlsConfig {
-                        cert_file,
-                        key_file,
-                        group_key_file,
-                        ..
-                    }),
-                ..
-            } = &mut config.transport
+            if let Transport::UdpUnicast { dtls } | Transport::UdpMulticast { dtls, .. } =
+                &mut config.transport
+                && let Some(dtls) = dtls
             {
-                *cert_file = parent.join(&*cert_file);
-                *key_file = parent.join(&*key_file);
-                if let Some(key) = group_key_file {
+                dtls.cert_file = parent.join(&dtls.cert_file);
+                dtls.key_file = parent.join(&dtls.key_file);
+                if let Some(key) = &mut dtls.group_key_file {
                     *key = parent.join(&*key);
                 }
             }
@@ -244,7 +299,7 @@ impl NodeConfig {
         Ok(config)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.performance.replication_window.get() > MAX_REPLICATION_WINDOW {
             return Err(format!(
                 "performance.replication_window must be at most {MAX_REPLICATION_WINDOW}"
@@ -537,15 +592,22 @@ mod tests {
 
     #[test]
     fn defaults_to_unicast_and_default_timing() {
-        let config: NodeConfig = toml::from_str(UNICAST).unwrap();
-        config.validate().unwrap();
-        let Transport::UdpUnicast { dtls: None } = config.transport else {
-            panic!("expected the default unicast profile");
-        };
-        let (min, max) = config.election_timeout_range();
-        assert_eq!((min.as_millis(), max.as_millis()), (300, 600));
-        assert_eq!(config.heartbeat_interval().as_millis(), 100);
-        assert!(config.performance.busy_poll);
+        let bind = "127.0.0.1:9400".parse().unwrap();
+        let peer = "127.0.0.1:9401".parse().unwrap();
+        let rust = NodeConfig::new(1, bind, "data", [(2, peer)]).unwrap();
+        let toml: NodeConfig = toml::from_str(UNICAST).unwrap();
+        for config in [rust, toml] {
+            config.validate().unwrap();
+            assert!(matches!(
+                config.transport,
+                Transport::UdpUnicast { dtls: None }
+            ));
+            let (min, max) = config.election_timeout_range();
+            assert_eq!((min.as_millis(), max.as_millis()), (300, 600));
+            assert_eq!(config.heartbeat_interval().as_millis(), 100);
+            assert!(config.performance.busy_poll);
+        }
+        assert!(NodeConfig::new(1, bind, "data", [(1, peer)]).is_err());
     }
 
     #[test]

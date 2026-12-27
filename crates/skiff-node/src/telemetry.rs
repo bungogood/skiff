@@ -16,51 +16,124 @@ pub(crate) struct Telemetry {
     inner: Option<Arc<Instruments>>,
 }
 
-struct Instruments {
-    provider: SdkMeterProvider,
-    messages_received: Counter<u64>,
-    datagrams_sent: Counter<u64>,
-    paced_queue_drops: Counter<u64>,
-    priority_repairs_sent: Counter<u64>,
-    oldest_sent_frame_age_ns: Histogram<u64>,
-    paced_send_lateness_ns: Histogram<u64>,
-    receive_storage_blocked_ns: Counter<u64>,
-    frame_bytes_sent: Counter<u64>,
-    multicast_bytes_sent: Counter<u64>,
-    logical_deliveries_sent: Counter<u64>,
-    malformed_datagrams: Counter<u64>,
-    rejected_append_payloads: Counter<u64>,
-    unknown_source_datagrams: Counter<u64>,
-    beyond_reorder_horizon: Counter<u64>,
-    proposals: Counter<u64>,
-    proposal_deferrals: Counter<u64>,
-    hard_state_duration_ns: Histogram<u64>,
-    wal_entries: Counter<u64>,
-    wal_group_duration_ns: Histogram<u64>,
-    wal_collection_ns: Histogram<u64>,
-    wal_input_wait_ns: Histogram<u64>,
-    wal_pickup_ns: Histogram<u64>,
-    wal_group_bytes: Histogram<u64>,
-    wal_sync_duration_ns: Histogram<u64>,
-    wal_history_page_loads: Counter<u64>,
-    wal_history_load_ns: Counter<u64>,
-    local_log_index: Gauge<u64>,
-    hot_log_entries: Gauge<u64>,
-    local_durable_index: Gauge<u64>,
-    peer_durable_match_index: Gauge<u64>,
-    commit_index: Gauge<u64>,
-    apply_index: Gauge<u64>,
-    applied_commands: Counter<u64>,
-    applied_command_bytes: Counter<u64>,
-    current_term: Gauge<u64>,
-    role: Gauge<u64>,
-    snapshot_time: Gauge<i64>,
-    outbound_bytes: Gauge<u64>,
-    run_complete: Gauge<u64>,
+// Declare each metric's storage and OTLP metadata together.
+macro_rules! instruments {
+    ($meter:ident; $($field:ident: $ty:ty = $instrument:expr),+ $(,)?) => {
+        struct Instruments {
+            provider: SdkMeterProvider,
+            $($field: $ty),+
+        }
+
+        impl Instruments {
+            fn new(provider: SdkMeterProvider) -> Self {
+                let $meter = &provider.meter("skiff-node");
+                Self { $($field: $instrument,)+ provider }
+            }
+        }
+    };
+}
+
+instruments! {
+    meter;
+    messages_received: Counter<u64> = counter(meter, "skiff.network.messages.received",
+        "Decoded consensus messages from configured peer endpoints", "{message}"),
+    datagrams_sent: Counter<u64> = counter(meter, "skiff.network.datagrams.sent",
+        "Frames retired by the runtime after handing them to the transport", "{datagram}"),
+    paced_queue_drops: Counter<u64> = counter(meter, "skiff.network.paced_queue.drops",
+        "Datagrams discarded because the paced UDP queue is full", "{datagram}"),
+    priority_repairs_sent: Counter<u64> = counter(meter, "skiff.network.gap_repairs.priority_sent",
+        "Gap repair datagrams accepted ahead of bulk replication", "{datagram}"),
+    oldest_sent_frame_age_ns: Histogram<u64> =
+        duration_histogram(meter, "skiff.network.outbound.oldest_sent.duration",
+            "Age of the oldest frame accepted in an outbound send batch"),
+    paced_send_lateness_ns: Histogram<u64> =
+        duration_histogram(meter, "skiff.network.paced.send_lateness.duration",
+            "Time past the scheduled send of a paced batch that left queued frames behind"),
+    receive_storage_blocked_ns: Counter<u64> = counter(meter, "skiff.network.receive.storage_blocked",
+        "Time spent waiting for storage while Raft receive was gated", "ns"),
+    frame_bytes_sent: Counter<u64> = counter(meter, "skiff.network.frame_bytes.sent",
+        "Encoded frame bytes handed to the transport, excluding outer headers", "By"),
+    multicast_bytes_sent: Counter<u64> = counter(meter, "skiff.network.multicast.bytes.sent",
+        "Encoded payload bytes accepted by multicast profiles, by traffic class", "By"),
+    logical_deliveries_sent: Counter<u64> = counter(meter, "skiff.network.logical_deliveries.sent",
+        "Intended peer deliveries represented by frames handed to the transport", "{delivery}"),
+    malformed_datagrams: Counter<u64> = counter(meter, "skiff.network.malformed",
+        "Truncated or malformed datagrams rejected", "{datagram}"),
+    rejected_append_payloads: Counter<u64> = counter(meter, "skiff.log.receive.rejected_payloads",
+        "Decoded append entries rejected by the runtime payload boundary", "{entry}"),
+    unknown_source_datagrams: Counter<u64> = counter(meter, "skiff.network.unknown_source",
+        "Datagrams rejected because their source is not a configured peer", "{datagram}"),
+    beyond_reorder_horizon: Counter<u64> = counter(meter, "skiff.log.receive.beyond_reorder_horizon",
+        "Ahead append entries discarded beyond the reorder horizon after socket receipt", "{entry}"),
+    proposals: Counter<u64> = counter(meter, "skiff.proposals",
+        "Proposals delivered to the consensus state machine", "{proposal}"),
+    proposal_deferrals: Counter<u64> = counter(meter, "skiff.proposals.deferred",
+        "Admission attempts deferred by local storage, Raft, or a leadership change", "{attempt}"),
+    hard_state_duration_ns: Histogram<u64> =
+        duration_histogram(meter, "skiff.hard_state.persistence.duration", "Hard-state persistence duration"),
+    wal_entries: Counter<u64> = counter(meter, "skiff.wal.entries",
+        "Entries completed by durable log persistence", "{entry}"),
+    wal_group_duration_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.group.duration",
+        "Log append and synchronization duration per persistence group"),
+    wal_collection_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.collection.duration",
+        "Time collecting a WAL group after taking the first append, by close reason"),
+    wal_input_wait_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.input_wait.duration",
+        "Time the WAL collector spent obtaining the first append in a group"),
+    wal_pickup_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.completion_pickup.duration",
+        "Time between disk work completing and the runtime observing its completion"),
+    wal_group_bytes: Histogram<u64> = meter
+        .u64_histogram("skiff.wal.group.bytes")
+        .with_description("Encoded log record bytes made durable per persistence group")
+        .with_unit("By")
+        .with_boundaries(vec![
+            1024.0,
+            4096.0,
+            16_384.0,
+            65_536.0,
+            262_144.0,
+            1_048_576.0,
+            4_194_304.0,
+            16_777_216.0,
+            67_108_864.0,
+        ])
+        .build(),
+    wal_sync_duration_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.sync.duration",
+        "Time spent synchronizing WAL data and its published checkpoint"),
+    wal_history_page_loads: Counter<u64> = counter(meter, "skiff.wal.history.page.loads",
+        "WAL history page loads on cache misses", "{page}"),
+    wal_history_load_ns: Counter<u64> = counter(meter, "skiff.wal.history.load.duration",
+        "Time spent loading and decoding WAL history pages", "ns"),
+    local_log_index: Gauge<u64> = index_gauge(meter, "skiff.log.local.last.index",
+        "Highest accepted local log index, including entries awaiting durability"),
+    hot_log_entries: Gauge<u64> = meter
+        .u64_gauge("skiff.log.hot.entries")
+        .with_description("Local log entries in the hot tail, excluding the WAL read cache")
+        .build(),
+    local_durable_index: Gauge<u64> = index_gauge(meter, "skiff.log.local.durable.index",
+        "Highest locally durable log index"),
+    peer_durable_match_index: Gauge<u64> = index_gauge(meter, "skiff.log.peer.durable_match_index",
+        "Highest peer durable index known to this leader"),
+    commit_index: Gauge<u64> = index_gauge(meter, "skiff.log.commit.index",
+        "Highest quorum-committed log index"),
+    apply_index: Gauge<u64> = index_gauge(meter, "skiff.log.apply.index",
+        "Highest application-completed log index"),
+    applied_commands: Counter<u64> = counter(meter, "skiff.application.applied.commands",
+        "User commands applied in this process, including recovery replay", "{command}"),
+    applied_command_bytes: Counter<u64> = counter(meter, "skiff.application.applied.command_bytes",
+        "Original user bytes applied in this process, including recovery replay", "By"),
+    current_term: Gauge<u64> = meter.u64_gauge("skiff.current.term")
+        .with_description("Current consensus term").with_unit("{term}").build(),
+    role: Gauge<u64> = meter.u64_gauge("skiff.current.role")
+        .with_description("Current role: follower=0, candidate=1, leader=2").with_unit("{role}").build(),
+    snapshot_time: Gauge<i64> = meter.i64_gauge("skiff.node.snapshot.time")
+        .with_description("Unix time when the node last sampled its own runtime state").with_unit("s").build(),
+    outbound_bytes: Gauge<u64> = meter.u64_gauge("skiff.network.outbound.queued.bytes")
+        .with_description("Encoded bytes currently queued for transport").with_unit("By").build(),
+    run_complete: Gauge<u64> = meter.u64_gauge("skiff.run.complete")
+        .with_description("One for clean shutdown and zero for incomplete shutdown").with_unit("{run}").build(),
 }
 
 impl Telemetry {
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn from_env(node_id: u32, transport_profile: &'static str) -> Result<Self, String> {
         if !export_configured() {
             return Ok(Self::default());
@@ -129,236 +202,8 @@ impl Telemetry {
                     .ok()
             })
             .build();
-        let meter = provider.meter("skiff-node");
-        let inner = Instruments {
-            messages_received: counter(
-                &meter,
-                "skiff.network.messages.received",
-                "Decoded consensus messages from configured peer endpoints",
-                "{message}",
-            ),
-            datagrams_sent: counter(
-                &meter,
-                "skiff.network.datagrams.sent",
-                "Frames retired by the runtime after handing them to the transport",
-                "{datagram}",
-            ),
-            paced_queue_drops: counter(
-                &meter,
-                "skiff.network.paced_queue.drops",
-                "Datagrams discarded because the paced UDP queue is full",
-                "{datagram}",
-            ),
-            priority_repairs_sent: counter(
-                &meter,
-                "skiff.network.gap_repairs.priority_sent",
-                "Gap repair datagrams accepted ahead of bulk replication",
-                "{datagram}",
-            ),
-            oldest_sent_frame_age_ns: duration_histogram(
-                &meter,
-                "skiff.network.outbound.oldest_sent.duration",
-                "Age of the oldest frame accepted in an outbound send batch",
-            ),
-            paced_send_lateness_ns: duration_histogram(
-                &meter,
-                "skiff.network.paced.send_lateness.duration",
-                "Time past the scheduled send of a paced batch that left queued frames behind",
-            ),
-            receive_storage_blocked_ns: counter(
-                &meter,
-                "skiff.network.receive.storage_blocked",
-                "Time spent waiting for storage while Raft receive was gated",
-                "ns",
-            ),
-            frame_bytes_sent: counter(
-                &meter,
-                "skiff.network.frame_bytes.sent",
-                "Encoded frame bytes handed to the transport, excluding outer headers",
-                "By",
-            ),
-            multicast_bytes_sent: counter(
-                &meter,
-                "skiff.network.multicast.bytes.sent",
-                "Encoded payload bytes accepted by multicast profiles, by traffic class",
-                "By",
-            ),
-            logical_deliveries_sent: counter(
-                &meter,
-                "skiff.network.logical_deliveries.sent",
-                "Intended peer deliveries represented by frames handed to the transport",
-                "{delivery}",
-            ),
-            malformed_datagrams: counter(
-                &meter,
-                "skiff.network.malformed",
-                "Truncated or malformed datagrams rejected",
-                "{datagram}",
-            ),
-            rejected_append_payloads: counter(
-                &meter,
-                "skiff.log.receive.rejected_payloads",
-                "Decoded append entries rejected by the runtime payload boundary",
-                "{entry}",
-            ),
-            unknown_source_datagrams: counter(
-                &meter,
-                "skiff.network.unknown_source",
-                "Datagrams rejected because their source is not a configured peer",
-                "{datagram}",
-            ),
-            beyond_reorder_horizon: counter(
-                &meter,
-                "skiff.log.receive.beyond_reorder_horizon",
-                "Ahead append entries discarded beyond the reorder horizon after socket receipt",
-                "{entry}",
-            ),
-            proposals: counter(
-                &meter,
-                "skiff.proposals",
-                "Proposals delivered to the consensus state machine",
-                "{proposal}",
-            ),
-            proposal_deferrals: counter(
-                &meter,
-                "skiff.proposals.deferred",
-                "Admission attempts deferred by local storage, Raft, or a leadership change",
-                "{attempt}",
-            ),
-            hard_state_duration_ns: duration_histogram(
-                &meter,
-                "skiff.hard_state.persistence.duration",
-                "Hard-state persistence duration",
-            ),
-            wal_entries: counter(
-                &meter,
-                "skiff.wal.entries",
-                "Entries completed by durable log persistence",
-                "{entry}",
-            ),
-            wal_group_duration_ns: duration_histogram(
-                &meter,
-                "skiff.wal.group.duration",
-                "Log append and synchronization duration per persistence group",
-            ),
-            wal_collection_ns: duration_histogram(
-                &meter,
-                "skiff.wal.collection.duration",
-                "Time collecting a WAL group after taking the first append, by close reason",
-            ),
-            wal_input_wait_ns: duration_histogram(
-                &meter,
-                "skiff.wal.input_wait.duration",
-                "Time the WAL collector spent obtaining the first append in a group",
-            ),
-            wal_pickup_ns: duration_histogram(
-                &meter,
-                "skiff.wal.completion_pickup.duration",
-                "Time between disk work completing and the runtime observing its completion",
-            ),
-            wal_group_bytes: meter
-                .u64_histogram("skiff.wal.group.bytes")
-                .with_description("Encoded log record bytes made durable per persistence group")
-                .with_unit("By")
-                .with_boundaries(vec![
-                    1024.0,
-                    4096.0,
-                    16_384.0,
-                    65_536.0,
-                    262_144.0,
-                    1_048_576.0,
-                    4_194_304.0,
-                    16_777_216.0,
-                    67_108_864.0,
-                ])
-                .build(),
-            wal_sync_duration_ns: duration_histogram(
-                &meter,
-                "skiff.wal.sync.duration",
-                "Time spent synchronizing WAL data and its published checkpoint",
-            ),
-            wal_history_page_loads: counter(
-                &meter,
-                "skiff.wal.history.page.loads",
-                "WAL history page loads on cache misses",
-                "{page}",
-            ),
-            wal_history_load_ns: counter(
-                &meter,
-                "skiff.wal.history.load.duration",
-                "Time spent loading and decoding WAL history pages",
-                "ns",
-            ),
-            local_log_index: index_gauge(
-                &meter,
-                "skiff.log.local.last.index",
-                "Highest accepted local log index, including entries awaiting durability",
-            ),
-            hot_log_entries: meter
-                .u64_gauge("skiff.log.hot.entries")
-                .with_description("Local log entries in the hot tail, excluding the WAL read cache")
-                .build(),
-            local_durable_index: index_gauge(
-                &meter,
-                "skiff.log.local.durable.index",
-                "Highest locally durable log index",
-            ),
-            peer_durable_match_index: index_gauge(
-                &meter,
-                "skiff.log.peer.durable_match_index",
-                "Highest peer durable index known to this leader",
-            ),
-            commit_index: index_gauge(
-                &meter,
-                "skiff.log.commit.index",
-                "Highest quorum-committed log index",
-            ),
-            apply_index: index_gauge(
-                &meter,
-                "skiff.log.apply.index",
-                "Highest application-completed log index",
-            ),
-            applied_commands: counter(
-                &meter,
-                "skiff.application.applied.commands",
-                "User commands applied in this process, including recovery replay",
-                "{command}",
-            ),
-            applied_command_bytes: counter(
-                &meter,
-                "skiff.application.applied.command_bytes",
-                "Original user bytes applied in this process, including recovery replay",
-                "By",
-            ),
-            current_term: meter
-                .u64_gauge("skiff.current.term")
-                .with_description("Current consensus term")
-                .with_unit("{term}")
-                .build(),
-            role: meter
-                .u64_gauge("skiff.current.role")
-                .with_description("Current role: follower=0, candidate=1, leader=2")
-                .with_unit("{role}")
-                .build(),
-            snapshot_time: meter
-                .i64_gauge("skiff.node.snapshot.time")
-                .with_description("Unix time when the node last sampled its own runtime state")
-                .with_unit("s")
-                .build(),
-            outbound_bytes: meter
-                .u64_gauge("skiff.network.outbound.queued.bytes")
-                .with_description("Encoded bytes currently queued for transport")
-                .with_unit("By")
-                .build(),
-            run_complete: meter
-                .u64_gauge("skiff.run.complete")
-                .with_description("One for clean shutdown and zero for incomplete shutdown")
-                .with_unit("{run}")
-                .build(),
-            provider,
-        };
         Ok(Self {
-            inner: Some(Arc::new(inner)),
+            inner: Some(Arc::new(Instruments::new(provider))),
         })
     }
 

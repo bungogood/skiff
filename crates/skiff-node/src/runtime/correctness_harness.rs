@@ -14,9 +14,7 @@ use skiff_transport::{
 };
 
 use super::persistence::{Persistence, max_wal_record_bytes, record_bytes};
-use super::{
-    Application, Runtime, RuntimeConfig, RuntimeError, TransportProfile, Writer, WriterLimits,
-};
+use super::{Application, Runtime, RuntimeConfig, RuntimeError, Writer, WriterLimits};
 use crate::telemetry::Telemetry;
 
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
@@ -39,14 +37,10 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        Self::with_profile(TransportProfile::UdpUnicast)
+        Self::with_voters(&NODE_IDS, None)
     }
 
-    fn with_profile(profile: TransportProfile) -> Self {
-        Self::with_voters(&NODE_IDS, profile)
-    }
-
-    fn with_voters(voters: &[NodeId], profile: TransportProfile) -> Self {
+    fn with_voters(voters: &[NodeId], multicast_group: Option<SocketAddr>) -> Self {
         let network = SimulatedNetwork::default();
         let addresses: BTreeMap<NodeId, SocketAddr> = voters
             .iter()
@@ -65,7 +59,7 @@ impl Harness {
                 )
                 .unwrap();
                 let mut transport = network.bind(addresses[&id]).unwrap();
-                if let TransportProfile::UdpMulticast { group } = profile {
+                if let Some(group) = multicast_group {
                     transport.join_multicast(group).unwrap();
                 }
                 let runtime = Runtime::new(
@@ -74,7 +68,7 @@ impl Harness {
                     storage,
                     peer_map(id, &addresses),
                     RuntimeConfig {
-                        transport_profile: profile,
+                        multicast_group,
                         ..runtime_config()
                     },
                     Telemetry::default(),
@@ -326,7 +320,7 @@ fn runtime_config() -> RuntimeConfig {
     RuntimeConfig {
         election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
         heartbeat_interval: Duration::from_millis(25),
-        transport_profile: TransportProfile::UdpUnicast,
+        multicast_group: None,
         replicate_before_sync: false,
         append_frame_bytes: protocol::MAX_DATAGRAM_BYTES,
     }
@@ -426,7 +420,7 @@ fn restarted_leader_commits_a_prior_term_entry_only_after_a_current_term_entry()
 #[test]
 fn losing_the_live_frame_at_every_follower_recovers_on_the_same_group() {
     let group = "239.192.0.1:19100".parse().unwrap();
-    let mut harness = Harness::with_profile(TransportProfile::UdpMulticast { group });
+    let mut harness = Harness::with_voters(&NODE_IDS, Some(group));
     harness.elect_one().unwrap();
     harness.propose(1, b"lost on the live stream").unwrap();
 
@@ -460,7 +454,7 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
     let group = "239.192.0.1:19100".parse().unwrap();
     let voters = [1, 2, 3, 4, 5];
     for missed in 1..=4 {
-        let mut harness = Harness::with_voters(&voters, TransportProfile::UdpMulticast { group });
+        let mut harness = Harness::with_voters(&voters, Some(group));
         harness.campaign(1).unwrap();
         harness.drain().unwrap();
         assert_eq!(harness.nodes[&1].node.role(), Role::Leader);
@@ -531,7 +525,7 @@ fn five_voters_repair_a_final_multicast_frame_after_partial_fanout_loss() {
 fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
     let voters = [1, 2, 3, 4, 5];
     let group = "239.192.0.1:19100".parse().unwrap();
-    let mut harness = Harness::with_voters(&voters, TransportProfile::UdpMulticast { group });
+    let mut harness = Harness::with_voters(&voters, Some(group));
     harness.campaign(1).unwrap();
     harness.drain().unwrap();
     harness.propose(1, b"lost ACK").unwrap();
@@ -573,7 +567,7 @@ fn selective_probe_recovers_lost_durable_ack_without_data_replay() {
 fn lost_multicast_range_is_repaired_in_one_packet_and_commits_after_delivery() {
     let entries = u64::from(Node::DEFAULT_REPLICATION_WINDOW.get());
     let group = "239.192.0.1:19100".parse().unwrap();
-    let mut harness = Harness::with_profile(TransportProfile::UdpMulticast { group });
+    let mut harness = Harness::with_voters(&NODE_IDS, Some(group));
     harness.elect_one().unwrap();
     for _ in 0..entries {
         harness.propose(1, &[0x5a; 32]).unwrap();
@@ -1266,6 +1260,8 @@ impl fmt::Display for InjectedApplicationError {
     }
 }
 
+impl std::error::Error for InjectedApplicationError {}
+
 struct FailingApplication {
     attempts: usize,
 }
@@ -1314,10 +1310,11 @@ fn application_failure_does_not_complete_application() {
         })
         .unwrap_err();
 
-    let RuntimeError::Application(message) = &error else {
-        panic!("expected an application error, got {error}");
-    };
-    assert_eq!(message, "injected apply failure");
+    assert!(
+        std::error::Error::source(&error)
+            .unwrap()
+            .is::<InjectedApplicationError>()
+    );
     assert_eq!(
         error.to_string(),
         "application failed: injected apply failure"

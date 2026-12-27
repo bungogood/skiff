@@ -32,7 +32,31 @@ name = "ReceiptRepair"
 name = "StorageContract"
 
 [[lean_lib]]
+name = "TransportContract"
+
+[[lean_lib]]
+name = "CoreSafety"
+
+[[lean_lib]]
+name = "ClientContract"
+
+[[lean_lib]]
+name = "CommitCertificate"
+
+[[lean_lib]]
+name = "LogMatching"
+
+[[lean_lib]]
+name = "LeaderCompleteness"
+
+[[lean_lib]]
 name = "GeneratedDtls"
+
+[[lean_lib]]
+name = "GeneratedStorage"
+
+[[lean_lib]]
+name = "DurableVote"
 
 [[lean_lib]]
 name = "DtlsAdmission"

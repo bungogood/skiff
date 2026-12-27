@@ -1,72 +1,30 @@
 module
 
-public import Mathlib.Data.Finset.Card
-import Mathlib.Util.AssertNoSorry
+public import Mathlib.Data.List.Infix
 
 @[expose] public section
 
 namespace Skiff.StorageContract
 
-structure Ack (Entry : Type) where
-  sender : Nat
-  diskIdentity : Bool
-  entries : List Entry
+/-- A completion witnesses exact entries in the corresponding stable log.
+The stable log is taken at the evidence point, not after arbitrary suffix replacement. -/
+def Publishes {Entry : Type} (confirmed : Nat → List Entry → Prop)
+    (stable : Nat → List Entry) : Prop :=
+  ∀ voter entries, confirmed voter entries → entries <+: stable voter
 
--- The disk-only receiver checks the wire identity and source endpoint.
--- Transport may drop, delay, reorder, and duplicate sent frames.
-def Accepted {Entry : Type} (sent : List (Ack Entry)) (source : Nat)
-    (ack : Ack Entry) : Prop :=
-  ack ∈ sent ∧ ack.sender = source ∧ ack.diskIdentity = true
+/-- Memory storage retains only the synced entries on a simulated restart. -/
+def recoverMemory {Entry : Type} (buffered : List Entry) (synced : Nat) : List Entry :=
+  buffered.take synced
 
--- At the evidence point, an ACK with the disk identity asserts this exact prefix.
-def PublicationContract {Entry : Type} (stable : Nat → List Entry)
-    (sent : List (Ack Entry)) : Prop :=
-  ∀ ack ∈ sent, ack.diskIdentity = true → ack.entries <+: stable ack.sender
+theorem memory_restart_after_sync {Entry : Type} (synced extra : List Entry) :
+    recoverMemory (synced ++ extra) synced.length = synced := by
+  simp [recoverMemory]
 
-theorem accepted_disk_ack_has_stable_prefix {Entry : Type}
-    {stable : Nat → List Entry} {sent : List (Ack Entry)}
-    (contract : PublicationContract stable sent)
-    {source : Nat} {ack : Ack Entry} (accepted : Accepted sent source ack) :
-    ack.entries <+: stable source := by
-  obtain ⟨sent_ack, source, domain⟩ := accepted
-  simpa only [source] using contract ack sent_ack domain
-
--- A commit certificate must name distinct voters and one exact prefix.
--- More copies than lost disks implies a surviving copy. To turn this into
--- Raft safety we still need to construct the certificate from reachable
--- leader transitions and prove future leaders retain its prefix.
-theorem certified_prefix_survives_disk_loss {Entry : Type}
-    {stable : Nat → List Entry} {sent : List (Ack Entry)}
-    (contract : PublicationContract stable sent)
-    (voters lost : Finset Nat) (committed : List Entry)
-    (certified : ∀ source ∈ voters, ∃ ack, Accepted sent source ack ∧ ack.entries = committed)
-    (fewer_losses : lost.card < voters.card) :
-    ∃ source ∈ voters, source ∉ lost ∧ committed <+: stable source := by
-  classical
-  have survivor : ∃ source ∈ voters, source ∉ lost := by
-    by_contra! gone
-    have subset : voters ⊆ lost := fun _ member => gone _ member
-    exact (Nat.not_lt_of_ge (Finset.card_le_card subset)) fewer_losses
-  obtain ⟨source, voter, survives⟩ := survivor
-  obtain ⟨ack, accepted, same⟩ := certified source voter
-  exact ⟨source, voter, survives, same ▸ accepted_disk_ack_has_stable_prefix contract accepted⟩
-
--- The election and the commit must use the same configured membership.
-theorem fixed_majorities_share_voter (members committed elected : Finset Nat)
-    (commit_members : committed ⊆ members) (election_members : elected ⊆ members)
-    (commit_majority : members.card < 2 * committed.card)
-    (election_majority : members.card < 2 * elected.card) :
-    ∃ voter ∈ committed, voter ∈ elected := by
-  apply Finset.not_disjoint_iff.mp
-  intro disjoint
-  have union_members : committed ∪ elected ⊆ members :=
-    Finset.union_subset commit_members election_members
-  have union_bound := Finset.card_le_card union_members
-  rw [Finset.card_union_of_disjoint disjoint] at union_bound
-  omega
-
-assert_no_sorry accepted_disk_ack_has_stable_prefix
-assert_no_sorry certified_prefix_survives_disk_loss
-assert_no_sorry fixed_majorities_share_voter
+theorem memory_publishes {Entry : Type} (buffered : Nat → List Entry) (synced : Nat → Nat) :
+    Publishes
+      (fun voter entries => ∃ through ≤ synced voter, entries = (buffered voter).take through)
+      (fun voter => recoverMemory (buffered voter) (synced voter)) := by
+  rintro voter entries ⟨through, durable, rfl⟩
+  exact List.take_prefix_take_left durable
 
 end Skiff.StorageContract

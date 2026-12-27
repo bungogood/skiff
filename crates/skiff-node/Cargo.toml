@@ -1,6 +1,9 @@
 [package]
 name = "skiff-node"
-version = "0.1.0"
+version.workspace = true
+description = "Embeddable disk-backed Raft voter with UDP multicast"
+repository.workspace = true
+readme = "../../README.md"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -18,9 +21,9 @@ opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 serde = { version = "1", features = ["derive"] }
-skiff-core = { path = "../skiff-core" }
-skiff-storage = { path = "../skiff-storage" }
-skiff-transport = { path = "../skiff-transport" }
+skiff-core.workspace = true
+skiff-storage.workspace = true
+skiff-transport.workspace = true
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
 [lints]

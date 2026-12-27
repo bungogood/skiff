@@ -177,31 +177,48 @@ fn initialize(directory: &Path, path: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn validate_transition(previous: HardState, next: HardState) -> Result<(), Error> {
-    if next.voted_for == Some(0) {
-        return Err(Error::InvalidHardState("voted-for node ID cannot be zero"));
+    match transition_violation(previous, next) {
+        None => Ok(()),
+        Some(violation) => Err(Error::InvalidHardState(match violation {
+            TransitionViolation::ZeroVoter => "voted-for node ID cannot be zero",
+            TransitionViolation::VoteInTermZero => "term zero cannot contain a vote",
+            TransitionViolation::TermRegressed => "term cannot move backwards",
+            TransitionViolation::VoteChanged => "vote cannot change within the same term",
+            TransitionViolation::VoteCleared => "vote cannot be cleared within the same term",
+        })),
+    }
+}
+
+enum TransitionViolation {
+    ZeroVoter,
+    VoteInTermZero,
+    TermRegressed,
+    VoteChanged,
+    VoteCleared,
+}
+
+fn transition_violation(previous: HardState, next: HardState) -> Option<TransitionViolation> {
+    if matches!(next.voted_for, Some(0)) {
+        return Some(TransitionViolation::ZeroVoter);
     }
     if next.current_term == 0 && next.voted_for.is_some() {
-        return Err(Error::InvalidHardState("term zero cannot contain a vote"));
+        return Some(TransitionViolation::VoteInTermZero);
     }
     if next.current_term < previous.current_term {
-        return Err(Error::InvalidHardState("term cannot move backwards"));
+        return Some(TransitionViolation::TermRegressed);
     }
     if next.current_term == previous.current_term {
         match (previous.voted_for, next.voted_for) {
             (Some(previous), Some(next)) if previous != next => {
-                return Err(Error::InvalidHardState(
-                    "vote cannot change within the same term",
-                ));
+                return Some(TransitionViolation::VoteChanged);
             }
             (Some(_), None) => {
-                return Err(Error::InvalidHardState(
-                    "vote cannot be cleared within the same term",
-                ));
+                return Some(TransitionViolation::VoteCleared);
             }
             _ => {}
         }
     }
-    Ok(())
+    None
 }
 
 fn encode_slot(number: u64, state: HardState) -> [u8; SLOT_BYTES] {

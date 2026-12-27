@@ -1,67 +1,59 @@
 # Skiff
 
-Skiff is an experiment in running Raft over UDP multicast. The idea is to have
-the leader send each batch once to the whole group instead of sending a copy
-to each follower. Followers report gaps and acknowledge writes point-to-point.
-Raft still waits for a quorum to persist a batch before it commits.
+**An embeddable Rust library for disk-backed Raft over UDP multicast.**
+Skiff replicates a log without making the leader send a separate copy of
+every batch to each follower.
 
-## What the proofs cover
+**1.0.0-rc.1** · Rust 1.101 · [MIT](LICENSE)
 
-The leader can send a batch while its local WAL write is still pending.
-Submitting the write makes the batch eligible to send; only a completed
-sync advances local durability. A follower's receipt can help repair a gap,
-but only a durable ACK counts toward the quorum. The leader's commit
-candidate is the smaller of its own durable index and the quorum's durable
-index. Even if a remote quorum syncs first, the leader cannot commit past
-its own synced prefix.
+## How it works
 
-Lean checks the Rust commit calculation, the follower's ACK gate, the vote
-freshness rule, and the gate for replacing a log suffix.
-Run `./verification/verify.sh` to regenerate the Lean translation from Rust
-and run the workspace tests. The full failover proof is still open: we need
-to connect quorum selection to the exact stored entries and show that every
-later leader retains the committed prefix.
-See [what is proved and assumed](docs/RUST_ARCHITECTURE.md#lean-verification).
+- **Send once, repair gaps.** The leader multicasts new entries and repairs
+  missing ranges. Followers send acknowledgments point-to-point. Unicast UDP
+  and TCP are available where multicast isn't.
+- **Commit after durable writes.** Replication can overlap the local
+  write-ahead log (WAL) sync. Receipts guide repair; only durable ACKs count
+  toward commit, and the leader must have synced the prefix itself.
+- **Keep the core small.** A deterministic `no_std` Raft core is separate from
+  disk and networking. Linux can receive multicast with AF_XDP or DPDK;
+  encrypted transport is available with DTLS for UDP or TLS for TCP.
 
-## Run it
+## Embed it or try it
 
-With [rustup](https://rustup.rs/) installed, build the distributed KV example
-and start three disk-backed voters on loopback UDP:
+Start a voter with `Voter::start`, a `NodeConfig`, and your application's
+apply callback. Construct the config in Rust or load it from TOML.
+`Client::execute` returns the callback's result after commit and apply.
+
+Try the Redis-style KV example with `rustup` and `redis-cli`: three disk
+voters on loopback UDP unicast, no Redis server required.
 
 ```sh
-git clone https://github.com/bungogood/skiff.git
-cd skiff
 cargo build --locked -p skiff-node --example distributed_kv
 demo=$(mktemp -d)
-cp examples/three-nodes/node-*.toml "$demo/"
-target/debug/examples/distributed_kv -c "$demo/node-1.toml" > "$demo/node-1.out" & n1=$!
-target/debug/examples/distributed_kv -c "$demo/node-2.toml" > "$demo/node-2.out" & n2=$!
-target/debug/examples/distributed_kv -c "$demo/node-3.toml" > "$demo/node-3.out" & n3=$!
-wait "$n1" && wait "$n2" && wait "$n3" &&
-  diff "$demo/node-1.out" "$demo/node-2.out" &&
-  diff "$demo/node-1.out" "$demo/node-3.out" &&
-  cat "$demo/node-1.out"
+cp examples/redis-kv/*.toml "$demo/"
+pids=
+for i in 1 2 3; do
+  target/debug/examples/distributed_kv \
+    -c "$demo/node-$i.toml" -l "127.0.0.1:$((6400+i))" &
+  pids="$pids $!"
+done
+redis-cli -p 6401
+kill $pids
 ```
 
-Each voter should print `x="1"`, `y="2"`, and `z="3"`. Commands such as
-`set x=1` and `delete x` come from the intended leader's TOML; each voter updates
-its local map only when Raft applies the command. There is no client service.
-Use a new demo directory per run and allow 3 GiB for the three preallocated WALs.
-See the [example source](crates/skiff-node/examples/distributed_kv.rs) and the
-[standalone node configuration](docs/RUST_ARCHITECTURE.md#node-configuration).
+Try `SET color blue`, `GET color`, then `DEL color`. On `TRYAGAIN`, wait for
+election or connect to the indicated voter (ports 6401–6403). `GET` goes
+through Raft too, so an isolated former leader cannot serve a stale read.
+This loopback RESP2 demo supports `PING`, `GET`, `SET`, and single-key `DEL`.
+Allow 3 GiB for the WALs.
 
-Use UDP multicast for the main path, or TCP on networks without multicast.
-The node requires disk storage. See [deployment profiles](docs/RUST_ARCHITECTURE.md#deployment-profiles).
+## What’s verified
 
-## Notes
+Lean checks selected Rust contracts for commit, durable ACKs, voting, and
+suffix replacement. Full leader completeness is still open. Two Chicago disk
+voters applied the same encrypted workload over kernel UDP, AF_XDP copy, and
+DPDK AF_XDP copy; hardware zero-copy is still unmeasured in Skiff.
 
-- [Multicast recovery and benchmark results](docs/MULTICAST_RECOVERY.md)
-- [Benchmark runners](examples/benchmarks/)
-
-## References
-
-- Diego Ongaro and John Ousterhout's [Raft paper](https://raft.github.io/raft.pdf).
-- Marios Kogias and Edouard Bugnion's [HovercRaft](https://marioskogias.github.io/docs/hovercraft.pdf),
-  another take on combining Raft and multicast.
-- [NORM (RFC 5740)](https://www.rfc-editor.org/rfc/rfc5740.html) for
-  receiver-driven multicast repair.
+[Architecture and proof scope](docs/RUST_ARCHITECTURE.md#lean-verification) ·
+[Application benchmark](examples/benchmarks/README.md#application-benchmark) ·
+[Bypass setup and results](docs/KERNEL_BYPASS.md)

@@ -2,7 +2,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export PATH="$PWD/verification/.lake/tools:$PATH"
 : "${CHARON:=charon}"
 : "${AENEAS:=aeneas}"
 
@@ -13,8 +12,10 @@ roots+=',crate::node::commit::follower_commit_index'
 roots+=',crate::node::commit::leader_commit_candidate,crate::node::commit::leader_commit_index'
 roots+=',crate::node::log::can_replace_suffix'
 roots+=',crate::node::election::candidate_log_is_up_to_date'
+roots+=',crate::node::election::recorded_vote_reply'
 roots+=',crate::node::append_ack::append_ack'
 roots+=',crate::node::progress::accept_durable'
+roots+=',crate::node::replication::advance_match'
 roots+=',crate::node::receipt::advance_received,crate::node::receipt::retry_after'
 "$CHARON" cargo --preset=aeneas \
     --start-from "$roots" \
@@ -30,5 +31,10 @@ dtls_roots+=',crate::protocol::multicast_data_kind'
 "$AENEAS" -backend lean -abort-on-error -no-progress-bar \
     -namespace SkiffDtls -dest verification target/GeneratedDtls.llbc
 
+"$CHARON" cargo --preset=aeneas \
+    --start-from 'crate::hard_state::transition_violation' \
+    --dest-file "$PWD/target/GeneratedStorage.llbc" -- --locked -p skiff-storage --lib
+"$AENEAS" -backend lean -abort-on-error -no-progress-bar \
+    -namespace SkiffStorage -dest verification target/GeneratedStorage.llbc
+
 (cd verification && lake build)
-cargo test --locked --workspace

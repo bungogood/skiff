@@ -70,7 +70,7 @@ impl Node {
         }
         if self.hard_state.voted_for == Some(candidate) {
             return vec![
-                self.vote_reply(candidate, true),
+                recorded_vote_reply(self.hard_state, candidate),
                 Effect::ResetTimer(Timer::Election),
             ];
         }
@@ -146,7 +146,7 @@ impl Node {
             AfterHardStatePersisted::Vote { candidate } => {
                 self.role = RoleState::Follower(None);
                 vec![
-                    self.vote_reply(candidate, state.voted_for == Some(candidate)),
+                    recorded_vote_reply(state, candidate),
                     Effect::ResetTimer(Timer::Election),
                 ]
             }
@@ -178,6 +178,16 @@ impl Node {
                 granted,
             },
         }
+    }
+}
+
+fn recorded_vote_reply(state: HardState, candidate: NodeId) -> Effect {
+    Effect::Send {
+        recipient: candidate,
+        message: Message::VoteResponse {
+            term: state.current_term,
+            granted: matches!(state.voted_for, Some(voter) if voter == candidate),
+        },
     }
 }
 

@@ -1,6 +1,8 @@
 [package]
 name = "skiff-storage"
-version = "0.1.0"
+version.workspace = true
+description = "Segmented write-ahead log and durable state for Skiff"
+repository.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -9,7 +11,7 @@ rust-version.workspace = true
 bytes = { workspace = true, features = ["std"] }
 crc32c.workspace = true
 libc.workspace = true
-skiff-core = { path = "../skiff-core" }
+skiff-core.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

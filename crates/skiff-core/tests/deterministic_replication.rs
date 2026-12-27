@@ -35,19 +35,45 @@ fn follower() -> Node {
 
 fn receive(node: &mut Node, message: Message) -> Vec<Effect> {
     let effects = node.step(Event::Received { from: 1, message });
-    if effects
-        == vec![Effect::Persist(Write::HardState(HardState {
-            current_term: 1,
-            voted_for: None,
-        }))]
-    {
-        node.step(Event::HardStatePersisted(HardState {
-            current_term: 1,
-            voted_for: None,
-        }))
-    } else {
-        effects
+    match effects.as_slice() {
+        [
+            Effect::Persist(Write::HardState(
+                state @ HardState {
+                    current_term: 1,
+                    voted_for: None,
+                },
+            )),
+        ] => node.step(Event::HardStatePersisted(*state)),
+        _ => effects,
     }
+}
+
+fn send(recipient: u32, message: Message) -> Effect {
+    Effect::Send { recipient, message }
+}
+
+fn durable_ack(recipient: u32, term: u64, match_index: u64) -> Effect {
+    send(
+        recipient,
+        Message::AppendResponse {
+            term,
+            accepted: true,
+            match_index,
+            retry_index: match_index + 1,
+        },
+    )
+}
+
+fn rejected_append(recipient: u32, term: u64, retry_index: u64) -> Effect {
+    send(
+        recipient,
+        Message::AppendResponse {
+            term,
+            accepted: false,
+            match_index: 0,
+            retry_index,
+        },
+    )
 }
 
 #[test]
@@ -97,28 +123,22 @@ fn a_discarded_out_of_order_append_still_reveals_a_gap() {
     assert_eq!(node.durable_index(), 0);
     assert_eq!(node.take_beyond_reorder_horizon(), 1);
     assert_eq!(node.take_beyond_reorder_horizon(), 0);
-    assert_eq!(
-        node.step(Event::ReportAppendProgress),
-        [Effect::Send {
-            recipient: 1,
-            message: Message::AppendGap {
-                term: 1,
-                first: 1,
-                through: 300,
-            },
-        }]
-    );
-    assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
-    receive(&mut node, append(None, 0));
-    let refreshed = node.step(Event::ReportAppendProgress);
-    assert!(refreshed.contains(&Effect::Send {
-        recipient: 1,
-        message: Message::AppendGap {
+    let gap = send(
+        1,
+        Message::AppendGap {
             term: 1,
             first: 1,
             through: 300,
         },
-    }));
+    );
+    assert_eq!(
+        node.step(Event::ReportAppendProgress).as_slice(),
+        std::slice::from_ref(&gap)
+    );
+    assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
+    receive(&mut node, append(None, 0));
+    let refreshed = node.step(Event::ReportAppendProgress);
+    assert!(refreshed.contains(&gap));
 }
 
 #[test]
@@ -134,18 +154,7 @@ fn follower_never_acknowledges_before_durability() {
     );
 
     let effects = node.step(initial_durable(1));
-    assert_eq!(
-        effects,
-        [Effect::Send {
-            recipient: 1,
-            message: Message::AppendResponse {
-                term: 1,
-                match_index: 1,
-                accepted: true,
-                retry_index: 2,
-            },
-        }]
-    );
+    assert_eq!(effects, [durable_ack(1, 1, 1)]);
 }
 
 #[test]
@@ -236,29 +245,13 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
     assert_eq!(node.commit_index(), 1);
 
     let effects = node.step(Event::LogSuffixReplaced(revision));
-    assert!(effects.contains(&Effect::Send {
-        recipient: 3,
-        message: Message::AppendResponse {
-            term: 2,
-            accepted: true,
-            match_index: 2,
-            retry_index: 3,
-        },
-    }));
+    assert!(effects.contains(&durable_ack(3, 2, 2)));
     assert_eq!(node.log(), &[entry(1), replacement]);
     assert_eq!(node.durable_index(), 2);
     assert_eq!(node.commit_index(), 2);
 
     let effects = append_from_new_leader(&mut node, entry(2), 1);
-    assert!(effects.contains(&Effect::Send {
-        recipient: 3,
-        message: Message::AppendResponse {
-            term: 2,
-            accepted: false,
-            match_index: 0,
-            retry_index: 2
-        },
-    }));
+    assert!(effects.contains(&rejected_append(3, 2, 2)));
     assert_eq!(node.log()[1].term, 2);
 
     let new_tail = Entry {
@@ -274,15 +267,7 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
             revision,
             through: 3,
         }),
-        [Effect::Send {
-            recipient: 3,
-            message: Message::AppendResponse {
-                term: 2,
-                accepted: true,
-                match_index: 3,
-                retry_index: 4,
-            },
-        }]
+        [durable_ack(3, 2, 3)]
     );
     assert_eq!(node.durable_index(), 3);
 }
@@ -328,15 +313,7 @@ fn durability_after_a_term_change_only_acknowledges_new_matches() {
             effects,
             [
                 Effect::ResetTimer(Timer::Election),
-                Effect::Send {
-                    recipient: leader,
-                    message: Message::AppendResponse {
-                        term: 2,
-                        accepted: true,
-                        match_index: 1,
-                        retry_index: 2,
-                    },
-                },
+                durable_ack(leader, 2, 1),
             ]
         );
     }
@@ -350,41 +327,19 @@ fn a_receive_batch_reports_one_receipt_separately_from_its_durable_ack() {
     }
     assert_eq!(
         node.step(Event::ReportAppendProgress),
-        [Effect::Send {
-            recipient: 1,
-            message: Message::AppendReceipt {
+        [send(
+            1,
+            Message::AppendReceipt {
                 term: 1,
                 through: 3
-            },
-        }]
+            }
+        )]
     );
     assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
     assert_eq!(node.durable_index(), 0);
-    assert_eq!(
-        node.step(initial_durable(2)),
-        [Effect::Send {
-            recipient: 1,
-            message: Message::AppendResponse {
-                term: 1,
-                accepted: true,
-                match_index: 2,
-                retry_index: 3,
-            },
-        }]
-    );
+    assert_eq!(node.step(initial_durable(2)), [durable_ack(1, 1, 2)]);
     assert_eq!(node.step(Event::ReportAppendProgress), [] as [Effect; 0]);
-    assert_eq!(
-        node.step(initial_durable(3)),
-        [Effect::Send {
-            recipient: 1,
-            message: Message::AppendResponse {
-                term: 1,
-                accepted: true,
-                match_index: 3,
-                retry_index: 4,
-            },
-        }]
-    );
+    assert_eq!(node.step(initial_durable(3)), [durable_ack(1, 1, 3)]);
 }
 
 #[test]
@@ -398,15 +353,7 @@ fn durable_commit_requests_apply_without_advancing_applied_index() {
     assert_eq!(
         effects,
         [
-            Effect::Send {
-                recipient: 1,
-                message: Message::AppendResponse {
-                    term: 1,
-                    accepted: true,
-                    match_index: 3,
-                    retry_index: 4,
-                },
-            },
+            durable_ack(1, 1, 3),
             Effect::Apply(vec![entry(1), entry(2), entry(3)]),
         ]
     );
@@ -433,15 +380,7 @@ fn predecessor_gap_is_rejected_with_explicit_retry_index() {
         entry: Some(entry(5)),
     };
     let effects = receive(&mut node, message);
-    assert!(effects.contains(&Effect::Send {
-        recipient: 1,
-        message: Message::AppendResponse {
-            term: 1,
-            accepted: false,
-            match_index: 0,
-            retry_index: 1
-        },
-    }));
+    assert!(effects.contains(&rejected_append(1, 1, 1)));
 }
 
 #[test]
@@ -469,15 +408,7 @@ fn predecessor_mismatch_supplies_a_backward_retry_index() {
             entry: None,
         },
     });
-    assert!(effects.contains(&Effect::Send {
-        recipient: 1,
-        message: Message::AppendResponse {
-            term: 2,
-            accepted: false,
-            match_index: 0,
-            retry_index: 2,
-        },
-    }));
+    assert!(effects.contains(&rejected_append(1, 2, 2)));
     assert!(effects.contains(&Effect::ResetTimer(Timer::Election)));
 }
 
@@ -516,18 +447,7 @@ fn invalid_entry_terms_do_not_mutate_or_persist_the_log() {
 
         assert_eq!(node.log(), std::slice::from_ref(&previous));
         assert_eq!(node.durable_index(), 1);
-        assert_eq!(
-            effects,
-            [Effect::Send {
-                recipient: 1,
-                message: Message::AppendResponse {
-                    term: 2,
-                    accepted: false,
-                    match_index: 0,
-                    retry_index: 2
-                },
-            }]
-        );
+        assert_eq!(effects, [rejected_append(1, 2, 2)]);
     }
 }
 
@@ -542,15 +462,7 @@ fn retransmission_of_durable_entry_is_idempotent() {
         effects,
         [
             Effect::ResetTimer(Timer::Election),
-            Effect::Send {
-                recipient: 1,
-                message: Message::AppendResponse {
-                    term: 1,
-                    accepted: true,
-                    match_index: 1,
-                    retry_index: 2
-                },
-            },
+            durable_ack(1, 1, 1),
             Effect::Apply(vec![entry(1)]),
         ]
     );
@@ -572,18 +484,7 @@ fn duplicate_before_durability_does_not_duplicate_pending_ack() {
     );
 
     let effects = node.step(initial_durable(1));
-    assert_eq!(
-        effects,
-        [Effect::Send {
-            recipient: 1,
-            message: Message::AppendResponse {
-                term: 1,
-                accepted: true,
-                match_index: 1,
-                retry_index: 2
-            },
-        }]
-    );
+    assert_eq!(effects, [durable_ack(1, 1, 1)]);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 [package]
 name = "skiff-transport"
-version = "0.1.0"
+version.workspace = true
+description = "Wire codec and message transports for Skiff"
+repository.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -22,7 +24,7 @@ getrandom = "0.3"
 libc.workspace = true
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
-skiff-core = { path = "../skiff-core" }
+skiff-core.workspace = true
 socket2.workspace = true
 thiserror.workspace = true
 zeroize = "1"
