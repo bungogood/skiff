@@ -49,7 +49,7 @@ fn vote_responses_round_trip() {
 }
 
 #[test]
-fn retired_volatile_wire_identities_are_rejected() {
+fn wire_magic_must_match() {
     let ack = Message::AppendResponse {
         term: 1,
         accepted: true,
@@ -57,10 +57,10 @@ fn retired_volatile_wire_identities_are_rejected() {
         retry_index: 3,
     };
     let frame = encode(&ack).unwrap();
-    assert_eq!(&frame[..4], b"SKIF");
-    for magic in [b"SKIM", b"SKIN"] {
+    assert_eq!(&frame[..3], b"SK\x09");
+    for magic in [b"XK", b"SX"] {
         let packet = edit(frame.clone(), |bytes| {
-            bytes[..4].copy_from_slice(magic);
+            bytes[..2].copy_from_slice(magic);
             rewrite_checksum(bytes);
         });
         assert_eq!(decode(packet), Err(Error::InvalidIdentity));
@@ -83,8 +83,8 @@ fn heartbeat_and_zero_byte_command_are_distinct() {
         leader_commit: 88,
         entry: Some(entry(92, 12, b"")),
     };
-    assert_eq!(encode(&heartbeat).unwrap().len(), 42);
-    assert_eq!(encode(&append).unwrap().len(), 50);
+    assert_eq!(encode(&heartbeat).unwrap().len(), 40);
+    assert_eq!(encode(&append).unwrap().len(), 48);
     round_trip(&heartbeat);
     round_trip(&append);
 }
@@ -147,7 +147,7 @@ fn append_receipt_is_a_distinct_compact_frame() {
         through: 87,
     };
     let encoded = encode(&message).unwrap();
-    assert_eq!(encoded.len(), 26);
+    assert_eq!(encoded.len(), 24);
     assert_eq!(decode(encoded.clone()), Ok(message));
     let malformed = edit(encoded, |bytes| {
         bytes.insert(bytes.len() - CHECKSUM_BYTES, 1);
@@ -179,7 +179,7 @@ fn append_gap_round_trips_only_valid_nonempty_ranges() {
     })
     .unwrap();
     let inverted = edit(valid, |bytes| {
-        bytes[22..30].copy_from_slice(&16u64.to_be_bytes());
+        bytes[20..28].copy_from_slice(&16u64.to_be_bytes());
         rewrite_checksum(bytes);
     });
     assert_eq!(decode(inverted), Err(Error::InvalidFields));
@@ -188,7 +188,7 @@ fn append_gap_round_trips_only_valid_nonempty_ranges() {
 #[test]
 fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
     assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
-    assert_eq!(MAX_COMMAND_BYTES, 1_402);
+    assert_eq!(MAX_COMMAND_BYTES, 1_404);
 
     let message = Message::AppendEntries {
         term: 9,
@@ -213,8 +213,8 @@ fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
 }
 
 #[test]
-fn packs_44_small_commands_with_one_term_and_implicit_lengths() {
-    let messages: Vec<_> = (1..=45)
+fn append_batches_include_command_lengths() {
+    let messages: Vec<_> = (1..=42)
         .map(|index| Message::AppendEntries {
             term: 9,
             prev_log_index: index - 1,
@@ -224,23 +224,24 @@ fn packs_44_small_commands_with_one_term_and_implicit_lengths() {
         })
         .collect();
     let mut batch = AppendBatch::new(messages[0].clone()).unwrap();
-    for message in &messages[1..44] {
+    for message in &messages[1..41] {
         assert!(batch.try_push(message));
     }
-    assert!(!batch.try_push(&messages[44]));
+    assert!(!batch.try_push(&messages[41]));
     let (encoded, count) = batch.finish();
-    assert_eq!(count, 44);
-    assert_eq!(encoded.len(), MAX_DATAGRAM_BYTES);
+    assert_eq!(count, 41);
+    assert_eq!(encoded[3], 11);
+    assert_eq!(encoded.len(), 42 + 41 * 34);
     let (first, rest) = decode_packet(encoded).unwrap();
     assert!(
         std::iter::once(first)
             .chain(rest)
-            .eq(messages[..44].iter().cloned())
+            .eq(messages[..41].iter().cloned())
     );
 }
 
 #[test]
-fn switching_to_variable_lengths_keeps_every_command() {
+fn append_batch_keeps_every_command_and_rejects_invalid_lengths() {
     let messages = [b"red".as_slice(), b"dry", b"", b"potato"]
         .into_iter()
         .enumerate()
@@ -258,16 +259,16 @@ fn switching_to_variable_lengths_keeps_every_command() {
     }
     let (frame, count) = batch.finish();
     assert_eq!(count, 4);
-    assert_eq!(frame.len(), 44 + 4 * 2 + 12);
+    assert_eq!(frame.len(), 42 + 4 * 2 + 12);
     let malformed = edit(frame.clone(), |bytes| {
-        bytes[40..42].copy_from_slice(&u16::MAX.to_be_bytes());
+        bytes[38..40].copy_from_slice(&u16::MAX.to_be_bytes());
         rewrite_checksum(bytes);
     });
     assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
     let mut reuse = std::collections::VecDeque::with_capacity(8);
     let capacity = reuse.capacity();
     let late_error = edit(frame.clone(), |bytes| {
-        bytes[52..54].copy_from_slice(&u16::MAX.to_be_bytes());
+        bytes[50..52].copy_from_slice(&u16::MAX.to_be_bytes());
         rewrite_checksum(bytes);
     });
     assert_eq!(
@@ -300,14 +301,14 @@ fn inherited_batches_preserve_the_full_term_and_split_at_term_changes() {
         assert!(!batch.try_push(&append(4, old_term, leader_term, b"d")));
         let (encoded, count) = batch.finish();
         assert_eq!(count, 2);
-        let length_prefixes = if command.len() == 1 { 0 } else { 4 };
-        assert_eq!(encoded.len(), 44 + 8 + length_prefixes + 1 + command.len());
+        assert_eq!(encoded[3], 13);
+        assert_eq!(encoded.len(), 42 + 8 + 4 + 1 + command.len());
         assert_eq!(decode_packet(encoded).unwrap(), (first, vec![second]));
     }
 }
 
 #[test]
-fn compact_empty_commands_cannot_expand_an_unbounded_number_of_records() {
+fn empty_commands_still_respect_the_batch_entry_limit() {
     let append = |index| Message::AppendEntries {
         term: 9,
         prev_log_index: index - 1,
@@ -322,11 +323,11 @@ fn compact_empty_commands_cannot_expand_an_unbounded_number_of_records() {
     assert!(!batch.try_push(&append(257)));
     let (frame, count) = batch.finish();
     assert_eq!(count, 256);
-    assert_eq!(frame.len(), 44);
+    assert_eq!(frame.len(), 42 + 256 * 2);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
     for count in [1u16, 257, u16::MAX] {
         let malformed = edit(frame.clone(), |bytes| {
-            bytes[38..40].copy_from_slice(&count.to_be_bytes());
+            bytes[36..38].copy_from_slice(&count.to_be_bytes());
             rewrite_checksum(bytes);
         });
         assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
@@ -352,7 +353,7 @@ fn malformed_tail_rejects_the_whole_batch() {
     });
     assert_eq!(decode_packet(truncated_record), Err(Error::InvalidLength));
     let overflow_index = edit(packet, |bytes| {
-        bytes[14..22].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+        bytes[12..20].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
         rewrite_checksum(bytes);
     });
     assert_eq!(decode_packet(overflow_index), Err(Error::InvalidEntries));
@@ -369,15 +370,15 @@ fn smaller_frame_limit_bounds_plain_batches() {
         entry: Some(entry(index, 9, &[0x5a; 32])),
     };
     let mut batch = AppendBatch::with_frame_limit(append(1), LIMIT).unwrap();
-    for index in 2..=43 {
+    for index in 2..=40 {
         assert!(batch.try_push(&append(index)));
     }
-    assert!(!batch.try_push(&append(44)));
+    assert!(!batch.try_push(&append(41)));
     let (frame, count) = batch.finish();
-    assert_eq!(count, 43);
-    assert_eq!(frame.len(), 44 + 43 * 32);
+    assert_eq!(count, 40);
+    assert_eq!(frame.len(), 42 + 40 * 34);
     let (first, rest) = decode_packet(frame).unwrap();
-    assert!(std::iter::once(first).chain(rest).eq((1..=43).map(append)));
+    assert!(std::iter::once(first).chain(rest).eq((1..=40).map(append)));
 }
 
 #[test]
@@ -453,16 +454,22 @@ fn append_requires_the_full_entry_term() {
 
 #[test]
 fn unsupported_version_is_rejected() {
-    let encoded = edit(
-        encode(&Message::VoteResponse {
-            term: 2,
-            granted: false,
-        })
-        .unwrap(),
-        |bytes| bytes[4] ^= 1,
-    );
-
-    assert_eq!(decode(encoded), Err(Error::InvalidIdentity));
+    let encoded = encode(&Message::VoteResponse {
+        term: 2,
+        granted: false,
+    })
+    .unwrap();
+    let old_version = edit(encoded.clone(), |bytes| {
+        bytes[2] = 8;
+        rewrite_checksum(bytes);
+    });
+    let old_header = edit(old_version.clone(), |bytes| {
+        bytes.splice(2..2, *b"IF");
+        rewrite_checksum(bytes);
+    });
+    for packet in [old_version, old_header] {
+        assert_eq!(decode(packet), Err(Error::InvalidIdentity));
+    }
 }
 
 #[test]
@@ -472,10 +479,10 @@ fn unknown_kind_is_rejected() {
         granted: false,
     })
     .unwrap();
-    // The former compressed batch kinds are no longer part of the wire format.
-    for kind in [0x8a, 0x8b, 0x8c, 0x8d, u8::MAX] {
+    // Retired batch kinds must stay rejected.
+    for kind in [10, 12, 0x8a, 0x8b, 0x8c, 0x8d, u8::MAX] {
         let malformed = edit(encoded.clone(), |bytes| {
-            bytes[5] = kind;
+            bytes[3] = kind;
             rewrite_checksum(bytes);
         });
         assert_eq!(decode(malformed), Err(Error::UnknownKind));

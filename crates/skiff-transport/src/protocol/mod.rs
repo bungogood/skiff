@@ -2,7 +2,7 @@
 //!
 //! The common prefix is magic, version, kind, and term. The kind determines
 //! the fields that follow. A data frame carries one append or a contiguous
-//! run with a shared entry term and, when possible, an implicit command length.
+//! run with a shared entry term and length-prefixed commands.
 
 use std::collections::VecDeque;
 
@@ -22,16 +22,16 @@ pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
 /// Minimum configurable frame limit, allowing for the largest batch header and a command length.
 pub const MIN_APPEND_FRAME_BYTES: usize = BATCH_OVERHEAD + INDEX_BYTES + LENGTH_BYTES;
 
-const MAGIC: &[u8; 4] = b"SKIF";
+const MAGIC: &[u8; 2] = b"SK";
 
-const VERSION: u8 = 8;
-const TAG_BYTES: usize = 6;
+const VERSION: u8 = 9;
+const TAG_BYTES: usize = MAGIC.len() + size_of_val(&VERSION) + size_of::<u8>();
 const INDEX_BYTES: usize = size_of::<u64>();
 const CRC_BYTES: usize = size_of::<u32>();
 const COMMON_BYTES: usize = TAG_BYTES + INDEX_BYTES + CRC_BYTES;
 const LENGTH_BYTES: usize = size_of::<u16>();
 const BATCH_OVERHEAD: usize = COMMON_BYTES + 3 * INDEX_BYTES + LENGTH_BYTES;
-// Equal-size empty commands take no payload bytes; bound decode work separately.
+// Bound the number of logical messages processed per packet.
 const MAX_BATCH_ENTRIES: u16 = 256;
 
 fn batch_header_len(inherited: bool) -> usize {
@@ -47,24 +47,25 @@ const APPEND_ACCEPTED: u8 = 6;
 const APPEND_REJECTED: u8 = 7;
 const APPEND_RECEIPT: u8 = 8;
 const APPEND_GAP: u8 = 9;
-const DATA_BATCH_CURRENT_FIXED: u8 = 10;
-const DATA_BATCH_CURRENT_VARIABLE: u8 = 11;
-const DATA_BATCH_INHERITED_FIXED: u8 = 12;
-const DATA_BATCH_INHERITED_VARIABLE: u8 = 13;
+// Current-term batches omit the shared entry term. Inherited batches carry it once.
+// Kinds 10 and 12 are retired.
+const DATA_BATCH_CURRENT: u8 = 11;
+const DATA_BATCH_INHERITED: u8 = 13;
 const APPEND_PROBE: u8 = 14;
 
 pub(crate) fn multicast_data_kind(kind: u8) -> bool {
-    kind == DATA_APPEND
-        || kind == DATA_BATCH_CURRENT_FIXED
-        || kind == DATA_BATCH_CURRENT_VARIABLE
-        || kind == DATA_BATCH_INHERITED_FIXED
-        || kind == DATA_BATCH_INHERITED_VARIABLE
+    kind == DATA_APPEND || kind == DATA_BATCH_CURRENT || kind == DATA_BATCH_INHERITED
 }
 
 pub(crate) fn multicast_data_frame(frame: &[u8]) -> bool {
-    frame.starts_with(MAGIC)
-        && frame.get(4) == Some(&VERSION)
-        && frame.get(5).is_some_and(|&kind| multicast_data_kind(kind))
+    frame_kind(frame).is_some_and(multicast_data_kind)
+}
+
+fn frame_kind(frame: &[u8]) -> Option<u8> {
+    let [magic @ .., VERSION, kind] = frame.first_chunk::<TAG_BYTES>()? else {
+        return None;
+    };
+    (magic == MAGIC).then_some(*kind)
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -84,7 +85,7 @@ pub enum Error {
     InvalidEntries,
 }
 
-fn fixed_body_bytes(kind: u8) -> Result<usize, Error> {
+fn single_body_metadata_bytes(kind: u8) -> Result<usize, Error> {
     let fields = match kind {
         VOTE_GRANTED | VOTE_DENIED => 0,
         APPEND_RECEIPT | APPEND_PROBE => 1,
@@ -210,7 +211,6 @@ pub struct AppendBatch {
     first: Entry,
     last_index: u64,
     count: u16,
-    variable_lengths: bool,
     frame_limit: usize,
     bytes: Vec<u8>,
 }
@@ -259,7 +259,6 @@ impl AppendBatch {
             leader_commit,
             last_index: first.index,
             count: 1,
-            variable_lengths: false,
             frame_limit,
             bytes: Vec::new(),
             first,
@@ -280,16 +279,11 @@ impl AppendBatch {
         };
         let first = &self.first;
         let inherited = first.term != self.term;
-        let header_len = batch_header_len(inherited);
-        let variable = self.variable_lengths || entry.command.len() != first.command.len();
         let used = if self.count == 1 {
-            header_len + CRC_BYTES + first.command.len()
+            batch_header_len(inherited) + CRC_BYTES + LENGTH_BYTES + first.command.len()
         } else {
             self.bytes.len() + CRC_BYTES
         };
-        let promote = variable && !self.variable_lengths;
-        let previous_lengths = usize::from(promote) * usize::from(self.count) * LENGTH_BYTES;
-        let record_prefix = usize::from(variable) * LENGTH_BYTES;
         if self.term != *next_term
             || self.leader_commit != *next_commit
             || *next_prev != self.last_index
@@ -300,18 +294,17 @@ impl AppendBatch {
             || self.last_index.checked_add(1) != Some(entry.index)
             || self
                 .frame_limit
-                .checked_sub(used + previous_lengths + record_prefix)
+                .checked_sub(used + LENGTH_BYTES)
                 .is_none_or(|remaining| entry.command.len() > remaining)
         {
             return false;
         }
-        let kind = match (inherited, variable) {
-            (false, false) => DATA_BATCH_CURRENT_FIXED,
-            (false, true) => DATA_BATCH_CURRENT_VARIABLE,
-            (true, false) => DATA_BATCH_INHERITED_FIXED,
-            (true, true) => DATA_BATCH_INHERITED_VARIABLE,
-        };
         if self.count == 1 {
+            let kind = if inherited {
+                DATA_BATCH_INHERITED
+            } else {
+                DATA_BATCH_CURRENT
+            };
             self.bytes = Vec::with_capacity(self.frame_limit);
             encode_header(&mut self.bytes, kind, self.term);
             self.bytes.put_u64(self.prev_log_index);
@@ -321,13 +314,9 @@ impl AppendBatch {
             if inherited {
                 self.bytes.put_u64(first.term);
             }
-            put_command(&mut self.bytes, &first.command, variable);
-        } else if promote {
-            add_command_lengths(&mut self.bytes, header_len, first.command.len(), self.count);
-            self.bytes[TAG_BYTES - 1] = kind;
+            put_command(&mut self.bytes, &first.command);
         }
-        put_command(&mut self.bytes, &entry.command, variable);
-        self.variable_lengths = variable;
+        put_command(&mut self.bytes, &entry.command);
         self.last_index = entry.index;
         self.count += 1;
         true
@@ -364,26 +353,9 @@ fn set_batch_count(bytes: &mut [u8], count: u16) {
     bytes[offset..offset + LENGTH_BYTES].copy_from_slice(&count.to_be_bytes());
 }
 
-fn put_command(bytes: &mut Vec<u8>, command: &[u8], variable: bool) {
-    if variable {
-        bytes.put_u16(u16::try_from(command.len()).expect("command fits the MTU"));
-    }
+fn put_command(bytes: &mut Vec<u8>, command: &[u8]) {
+    bytes.put_u16(u16::try_from(command.len()).expect("command fits the MTU"));
     bytes.extend_from_slice(command);
-}
-
-fn add_command_lengths(bytes: &mut Vec<u8>, start: usize, len: usize, count: u16) {
-    let count = usize::from(count);
-    let length = u16::try_from(len)
-        .expect("command fits the MTU")
-        .to_be_bytes();
-    bytes.resize(bytes.len() + count * LENGTH_BYTES, 0);
-    // Move backwards so inserting a length never overwrites an unread command.
-    for offset in (0..count).rev() {
-        let command = start + offset * len;
-        let target = command + offset * LENGTH_BYTES;
-        bytes.copy_within(command..command + len, target + LENGTH_BYTES);
-        bytes[target..target + LENGTH_BYTES].copy_from_slice(&length);
-    }
 }
 
 /// Checks a frame carrying exactly one message.
@@ -426,29 +398,24 @@ fn decode_packet_inner(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Mes
     if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
     }
-    if &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()] != VERSION {
-        return Err(Error::InvalidIdentity);
-    }
+    let kind = frame_kind(bytes).ok_or(Error::InvalidIdentity)?;
     let payload_end = bytes.len() - CRC_BYTES;
     if crc32c(&bytes[..payload_end]) != (&bytes[payload_end..]).get_u32() {
         return Err(Error::Checksum);
     }
-    let kind = bytes[TAG_BYTES - 1];
-    let (inherited, variable) = match kind {
-        DATA_BATCH_CURRENT_FIXED => (false, false),
-        DATA_BATCH_CURRENT_VARIABLE => (false, true),
-        DATA_BATCH_INHERITED_FIXED => (true, false),
-        DATA_BATCH_INHERITED_VARIABLE => (true, true),
+    let inherited = match kind {
+        DATA_BATCH_CURRENT => false,
+        DATA_BATCH_INHERITED => true,
         _ => return decode_single(frame, kind, payload_end),
     };
-    decode_batch(&frame, payload_end, inherited, variable, rest)
+    decode_batch(&frame, payload_end, inherited, rest)
 }
 
 fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, Error> {
-    let fixed = fixed_body_bytes(kind)?;
+    let metadata_bytes = single_body_metadata_bytes(kind)?;
     let mut payload = &frame.as_ref()[TAG_BYTES..payload_end];
     let term = payload.get_u64();
-    if payload.len() < fixed || (kind != DATA_APPEND && payload.len() != fixed) {
+    if payload.len() < metadata_bytes || (kind != DATA_APPEND && payload.len() != metadata_bytes) {
         return Err(Error::InvalidLength);
     }
     match kind {
@@ -526,7 +493,6 @@ fn decode_batch(
     frame: &Frame,
     payload_end: usize,
     inherited: bool,
-    variable: bool,
     rest: &mut VecDeque<Message>,
 ) -> Result<Message, Error> {
     if payload_end < batch_header_len(inherited) {
@@ -543,26 +509,11 @@ fn decode_batch(
     }
     let entry_term = if inherited { payload.get_u64() } else { term };
     let count = usize::from(count);
-    let fixed_len = if variable {
-        if count * LENGTH_BYTES > payload.len() {
-            return Err(Error::InvalidLength);
-        }
-        None
-    } else {
-        if !payload.len().is_multiple_of(count) {
-            return Err(Error::InvalidLength);
-        }
-        Some(payload.len() / count)
-    };
+    if count * LENGTH_BYTES > payload.len() {
+        return Err(Error::InvalidLength);
+    }
     let mut read_record = || {
-        let len = if let Some(len) = fixed_len {
-            len
-        } else {
-            if payload.len() < LENGTH_BYTES {
-                return Err(Error::InvalidLength);
-            }
-            usize::from(payload.get_u16())
-        };
+        let len = usize::from(payload.try_get_u16().map_err(|_| Error::InvalidLength)?);
         if len > MAX_COMMAND_BYTES || payload.len() < len {
             return Err(Error::InvalidLength);
         }

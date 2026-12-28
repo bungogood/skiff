@@ -99,10 +99,9 @@ PY
 ```
 
 For step 4, save this as `node-1.toml` on `tpn1`. Make equivalent files on the
-other nodes with their own ID, interface address, and peer list. Omit
-`proposals` on nodes 2–4 and give them a `[timing]` table with
-`election_min_ms = 3000` and `election_max_ms = 5000` so node 1 can propose
-promptly. Start the processes together. For the unicast baseline, bind each
+other nodes with their own ID, interface address, and peer list. Start an
+embedding application on each node; the Redis example is suitable for a
+manual `SET`/`GET` smoke on the leader. For the unicast baseline, bind each
 node's VLAN address instead of `0.0.0.0` and omit the `[transport]` table.
 Use a fresh `data_dir` for each run.
 
@@ -110,8 +109,6 @@ Use a fresh `data_dir` for each run.
 node_id = 1
 bind = "0.0.0.0:9400"
 data_dir = "data/multicast-smoke"
-run_duration_ms = 10000
-proposals = ["vlan20-smoke"]
 
 [transport]
 mode = "udp-multicast"
@@ -132,5 +129,5 @@ address = "10.20.0.4:9400"
 ```
 
 ```sh
-./skiff-node --config node-1.toml
+./distributed_kv -c node-1.toml -l 127.0.0.1:6401
 ```

@@ -30,6 +30,7 @@ struct PendingFrame {
 struct Harness {
     network: SimulatedNetwork,
     addresses: BTreeMap<NodeId, SocketAddr>,
+    multicast_group: Option<SocketAddr>,
     nodes: BTreeMap<NodeId, Runtime<SimulatedTransport, MemoryStorage>>,
     leaders_by_term: BTreeMap<Term, NodeId>,
     committed_log: Vec<Entry>,
@@ -41,49 +42,54 @@ impl Harness {
     }
 
     fn with_voters(voters: &[NodeId], multicast_group: Option<SocketAddr>) -> Self {
-        let network = SimulatedNetwork::default();
-        let addresses: BTreeMap<NodeId, SocketAddr> = voters
-            .iter()
-            .copied()
-            .zip((19101..).map(|port| SocketAddr::from(([127, 0, 0, 1], port))))
-            .collect();
-        let nodes = voters
-            .iter()
-            .copied()
-            .map(|id| {
-                let storage = MemoryStorage::default();
-                let node = Node::recover(
-                    id,
-                    voters.iter().copied().filter(|peer| *peer != id),
-                    storage.recovered_state().unwrap(),
-                )
-                .unwrap();
-                let mut transport = network.bind(addresses[&id]).unwrap();
-                if let Some(group) = multicast_group {
-                    transport.join_multicast(group).unwrap();
-                }
-                let runtime = Runtime::new(
-                    node,
-                    transport,
-                    storage,
-                    peer_map(id, &addresses),
-                    RuntimeConfig {
-                        multicast_group,
-                        ..runtime_config()
-                    },
-                    Telemetry::default(),
-                )
-                .unwrap();
-                (id, runtime)
-            })
-            .collect();
-        Self {
-            network,
-            addresses,
-            nodes,
+        let mut harness = Self {
+            network: SimulatedNetwork::default(),
+            addresses: voters
+                .iter()
+                .copied()
+                .zip((19101..).map(|port| SocketAddr::from(([127, 0, 0, 1], port))))
+                .collect(),
+            multicast_group,
+            nodes: BTreeMap::new(),
             leaders_by_term: BTreeMap::new(),
             committed_log: Vec::new(),
+        };
+        harness.nodes = voters
+            .iter()
+            .copied()
+            .map(|id| (id, harness.open(id, MemoryStorage::default())))
+            .collect();
+        harness
+    }
+
+    fn open(
+        &self,
+        id: NodeId,
+        storage: MemoryStorage,
+    ) -> Runtime<SimulatedTransport, MemoryStorage> {
+        let peers = peer_map(id, &self.addresses);
+        let node = Node::recover(
+            id,
+            peers.keys().copied(),
+            storage.recovered_state().unwrap(),
+        )
+        .unwrap();
+        let mut transport = self.network.bind(self.addresses[&id]).unwrap();
+        if let Some(group) = self.multicast_group {
+            transport.join_multicast(group).unwrap();
         }
+        Runtime::new(
+            node,
+            transport,
+            storage,
+            peers,
+            RuntimeConfig {
+                multicast_group: self.multicast_group,
+                ..runtime_config()
+            },
+            Telemetry::default(),
+        )
+        .unwrap()
     }
 
     fn campaign(&mut self, id: NodeId) -> Result<(), RuntimeError> {
@@ -237,27 +243,11 @@ impl Harness {
     }
 
     fn restart(&mut self, id: NodeId) {
-        let old = self.nodes.remove(&id).unwrap();
-        let recovered = old.storage.recovered_state().unwrap();
-        let storage = old.storage.clone().restart();
-        drop(old);
-        let node = Node::recover(
-            id,
-            self.addresses.keys().copied().filter(|peer| *peer != id),
-            recovered,
-        )
-        .unwrap();
-        let transport = self.network.bind(self.addresses[&id]).unwrap();
-        let runtime = Runtime::new(
-            node,
-            transport,
-            storage,
-            peer_map(id, &self.addresses),
-            runtime_config(),
-            Telemetry::default(),
-        )
-        .unwrap();
-        self.nodes.insert(id, runtime);
+        let Runtime {
+            storage, transport, ..
+        } = self.nodes.remove(&id).unwrap();
+        drop(transport);
+        self.nodes.insert(id, self.open(id, storage.restart()));
         self.assert_invariants();
     }
 
@@ -855,23 +845,34 @@ fn healed_leader_replaces_its_durable_uncommitted_suffix() {
 
 #[test]
 fn crash_restart_recovers_durable_term_and_log() {
-    let mut harness = Harness::new();
-    harness.elect_one().unwrap();
-    harness.propose(1, b"durable").unwrap();
-    harness.drain().unwrap();
-    let before = harness.nodes[&2].storage.recovered_state().unwrap();
+    let group = "239.0.0.1:19100".parse().unwrap();
+    for multicast_group in [None, Some(group)] {
+        let mut harness = Harness::with_voters(&NODE_IDS, multicast_group);
+        harness.elect_one().unwrap();
+        harness.propose(1, b"durable").unwrap();
+        harness.drain().unwrap();
+        let before = harness.nodes[&2].storage.recovered_state().unwrap();
 
-    harness.restart(2);
+        harness.restart(2);
 
-    let restarted = &harness.nodes[&2];
-    assert_eq!(restarted.node.hard_state(), before.hard_state);
-    assert_eq!(restarted.node.log(), before.log);
-    assert_eq!(restarted.node.durable_index(), 1);
-    assert_eq!(restarted.node.commit_index(), 0);
-    harness.heartbeat(1).unwrap();
-    harness.drain().unwrap();
-    assert_eq!(harness.nodes[&2].node.commit_index(), 1);
-    assert_eq!(harness.nodes[&2].node.applied_index(), 1);
+        let restarted = &harness.nodes[&2];
+        assert_eq!(restarted.multicast_group, multicast_group);
+        assert_eq!(restarted.node.hard_state(), before.hard_state);
+        assert_eq!(restarted.node.log(), before.log);
+        assert_eq!(restarted.node.durable_index(), 1);
+        assert_eq!(restarted.node.commit_index(), 0);
+        harness.heartbeat(1).unwrap();
+        harness.drain().unwrap();
+        assert_eq!(harness.nodes[&2].node.commit_index(), 1);
+        assert_eq!(harness.nodes[&2].node.applied_index(), 1);
+        harness.propose(1, b"after restart").unwrap();
+        harness.drain().unwrap();
+        assert_eq!(
+            harness.nodes[&2].node.log()[1].command,
+            b"after restart".as_slice()
+        );
+        assert_eq!(harness.nodes[&2].node.applied_index(), 2);
+    }
 }
 
 #[derive(Debug)]
@@ -1210,10 +1211,13 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         assert_eq!(runtime.node.durable_index(), 0);
 
         runtime.heartbeat_deadline = Instant::now();
-        let error = runtime
-            .run(Some(Duration::from_millis(10)), vec![])
-            .unwrap_err();
-        assert!(error.to_string().contains("pending storage write(s)"));
+        runtime
+            .turn(
+                &std::sync::atomic::AtomicBool::new(false),
+                &mut Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(runtime.node.durable_index(), 0);
         let heartbeats = network.pending();
         assert_ne!(heartbeats, [] as [PendingDatagram; 0]);
         for datagram in heartbeats {

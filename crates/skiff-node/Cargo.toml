@@ -14,17 +14,17 @@ dpdk = ["skiff-transport/dpdk"]
 
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
-clap.workspace = true
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 opentelemetry.workspace = true
-opentelemetry-otlp.workspace = true
-opentelemetry_sdk.workspace = true
 serde = { version = "1", features = ["derive"] }
 skiff-core.workspace = true
 skiff-storage.workspace = true
 skiff-transport.workspace = true
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+
+[dev-dependencies]
+clap.workspace = true
 
 [lints]
 workspace = true

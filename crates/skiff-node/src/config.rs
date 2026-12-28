@@ -33,9 +33,8 @@ pub struct NodeConfig {
     timing: Timing,
     #[serde(default)]
     pub(crate) performance: Performance,
-    run_duration_ms: Option<u64>,
-    #[serde(default)]
-    pub(crate) proposals: Vec<String>,
+    #[serde(skip)]
+    pub(crate) meter: Option<opentelemetry::metrics::Meter>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,13 +225,34 @@ impl NodeConfig {
             transport: Transport::default(),
             timing: Timing::default(),
             performance: Performance::default(),
-            run_duration_ms: None,
-            proposals: Vec::new(),
+            meter: None,
         };
         config
             .validate()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         Ok(config)
+    }
+
+    /// Record Skiff metrics through the application's meter provider.
+    /// The application owns export, flushing, and provider shutdown.
+    #[must_use]
+    pub fn with_meter_provider(
+        mut self,
+        provider: &impl opentelemetry::metrics::MeterProvider,
+    ) -> Self {
+        use opentelemetry::{InstrumentationScope, KeyValue};
+
+        self.meter = Some(
+            provider.meter_with_scope(
+                InstrumentationScope::builder("skiff-node")
+                    .with_attributes([
+                        KeyValue::new("skiff.node.id", i64::from(self.node_id)),
+                        KeyValue::new("skiff.transport.profile", self.transport.label()),
+                    ])
+                    .build(),
+            ),
+        );
+        self
     }
 
     /// Load and validate a TOML configuration. Relative paths are resolved
@@ -372,9 +392,6 @@ impl NodeConfig {
                     .into(),
             );
         }
-        if self.run_duration_ms == Some(0) {
-            return Err("run_duration_ms must be positive".into());
-        }
         self.validate_payload()?;
         self.validate_network()
     }
@@ -386,20 +403,6 @@ impl NodeConfig {
         if !(min_frame_bytes..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
             return Err(format!(
                 "performance.append_frame_bytes must be between {min_frame_bytes} and {MAX_DATAGRAM_BYTES}"
-            ));
-        }
-        let max_command_bytes =
-            crate::payload::max_command_bytes(self.append_frame_bytes() - APPEND_OVERHEAD_BYTES);
-        if let Some((index, proposal)) = self
-            .proposals
-            .iter()
-            .enumerate()
-            .find(|(_, proposal)| proposal.len() > max_command_bytes)
-        {
-            return Err(format!(
-                "proposal {} is {} bytes; maximum is {max_command_bytes}",
-                index + 1,
-                proposal.len()
             ));
         }
         Ok(())
@@ -532,10 +535,6 @@ impl NodeConfig {
     pub(crate) fn heartbeat_interval(&self) -> Duration {
         Duration::from_millis(self.timing.heartbeat_ms)
     }
-
-    pub(crate) fn run_duration(&self) -> Option<Duration> {
-        self.run_duration_ms.map(Duration::from_millis)
-    }
 }
 
 fn is_unicast(ip: IpAddr) -> bool {
@@ -546,7 +545,6 @@ fn is_unicast(ip: IpAddr) -> bool {
 mod tests {
     use super::{NodeConfig, Transport};
     use skiff_transport::UDP_ENCRYPTION_OVERHEAD;
-    use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
     const UNICAST: &str = r#"
         node_id = 1
@@ -560,8 +558,6 @@ mod tests {
         bind = "0.0.0.0:9400"
         data_dir = "data"
         peers = [{ id = 2, address = "10.20.0.2:9400" }]
-        run_duration_ms = 10_000
-        proposals = ["vlan20-smoke"]
 
         [transport]
         mode = "udp-multicast"
@@ -675,8 +671,6 @@ mod tests {
         let (min, max) = config.election_timeout_range();
         assert_eq!((min.as_millis(), max.as_millis()), (900, 1800));
         assert_eq!(config.heartbeat_interval().as_millis(), 100);
-        assert_eq!(config.run_duration().unwrap().as_millis(), 10_000);
-        assert_eq!(config.proposals, ["vlan20-smoke"]);
     }
 
     #[test]
@@ -772,16 +766,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_multicast_and_oversized_proposals() {
+    fn rejects_a_mismatched_multicast_bind_port() {
         let mut config: NodeConfig = toml::from_str(MULTICAST).unwrap();
         config.bind.set_port(9401);
         assert_eq!(
             config.validate().unwrap_err(),
             "multicast bind must use 0.0.0.0 and the group port"
         );
-        config.bind.set_port(9400);
-        config.proposals = vec!["x".repeat(MAX_COMMAND_BYTES + 1)];
-        assert!(config.validate().unwrap_err().starts_with("proposal 1 is"));
     }
 
     #[test]

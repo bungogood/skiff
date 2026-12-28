@@ -20,8 +20,6 @@ pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_b
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
-const PROPOSAL_TURN_BYTES: usize = 256 * 1024;
-const PROPOSAL_WORK: usize = 256;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
 const PACED_SEND_BATCH: usize = 64;
@@ -30,7 +28,7 @@ const PACED_FRAME_OVERHEAD: usize = 70;
 const MAX_DEFERRED_RETRIES: u8 = 3;
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
 const PACER_OVERDUE_WAIT: Duration = Duration::from_micros(20);
-const METRICS_SNAPSHOT_INTERVAL: Duration = Duration::from_millis(10);
+const METRICS_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RuntimeConfig {
@@ -86,15 +84,11 @@ pub(crate) trait Application {
     }
 
     /// Monotonic process-lifetime totals of applied user commands and bytes.
-    fn command_progress(&self) -> Option<(u64, u64)> {
+    fn next_proposal(&mut self, _node: &Node) -> Option<Bytes> {
         None
     }
 
-    fn next_client_proposal(&mut self, _node: &Node) -> Option<Bytes> {
-        None
-    }
-
-    fn client_admission(&mut self, _entry: Option<&Entry>) {}
+    fn proposal_admission(&mut self, _entry: Option<&Entry>) {}
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error>;
 }
@@ -130,6 +124,7 @@ impl Application for ContiguousApplication {
 }
 
 impl ContiguousApplication {
+    #[cfg(test)]
     pub(crate) fn applied_index(&self) -> LogIndex {
         self.applied_index
     }
@@ -245,7 +240,6 @@ pub(crate) struct Runtime<
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
-    reported_application: (u64, u64),
     inbound: VecDeque<ReceivedDatagram>,
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
@@ -269,7 +263,8 @@ pub(crate) struct Runtime<
 }
 
 impl<T: DatagramTransport, A: Application> Runtime<T, Writer, A> {
-    pub(crate) fn finish_client(self) -> Result<(), RuntimeError> {
+    pub(crate) fn finish(self) -> Result<(), RuntimeError> {
+        self.observe_metrics();
         drop(self.application);
         self.storage.finish()
     }
@@ -349,7 +344,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             peers,
             sources,
             application,
-            reported_application: (0, 0),
             inbound: VecDeque::new(),
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
@@ -392,130 +386,61 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self
     }
 
-    pub(crate) fn run(
-        &mut self,
-        duration: Option<Duration>,
-        proposals: Vec<Bytes>,
-    ) -> Result<(), RuntimeError> {
-        if let Some((index, proposal)) = proposals
-            .iter()
-            .enumerate()
-            .find(|(_, proposal)| proposal.len() > self.append_frame_bytes - APPEND_OVERHEAD_BYTES)
-        {
-            return Err(RuntimeError::new(format!(
-                "proposal {} is {} bytes; maximum is {} bytes",
-                index + 1,
-                proposal.len(),
-                self.append_frame_bytes - APPEND_OVERHEAD_BYTES
-            )));
-        }
-        self.run_input(duration, proposals, None)
-    }
-
-    pub(crate) fn run_client(&mut self, stop: &AtomicBool) -> Result<(), RuntimeError> {
-        self.run_input(None, Vec::new(), Some(stop))
-    }
-
-    fn run_input(
-        &mut self,
-        duration: Option<Duration>,
-        proposals: Vec<Bytes>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<(), RuntimeError> {
-        let mut retry = None;
-        let started = Instant::now();
-        let end = duration
-            .map(|duration| {
-                started
-                    .checked_add(duration)
-                    .ok_or_else(|| RuntimeError::new("run duration exceeds the clock range"))
-            })
-            .transpose()?;
-        let mut next_snapshot = started;
-        let mut proposals = proposals.into_iter();
-        while stop.is_none_or(|stop| !stop.load(Ordering::Relaxed)) {
-            while self.poll_storage(Duration::ZERO)? {}
-            if end.is_some_and(|deadline| Instant::now() >= deadline) {
-                let writes = self.storage.pending();
-                let pending = proposals.len() + usize::from(retry.is_some());
-                if writes == 0 && pending == 0 && self.outbound.is_empty() {
-                    return Ok(());
-                }
-                return Err(RuntimeError::new(format!(
-                    "timed shutdown with {writes} pending storage write(s), {pending} pending proposal(s) and {} outbound datagram(s) ({} bytes)",
-                    self.outbound.len(),
-                    self.outbound_bytes
-                )));
-            }
-
-            self.flush_outbound()?;
-            let receive_needs_poll = self.receive()?;
-            let now = Instant::now();
-            if stop.is_some_and(|stop| !stop.load(Ordering::Relaxed)) {
-                self.poll_client()?;
-            }
-            let mut proposal_turn_full = false;
-            if self.node.role() == Role::Leader {
-                if now >= self.heartbeat_deadline {
-                    self.heartbeat()?;
-                }
-                let mut admitted = 0;
-                let mut bytes = 0;
-                while bytes < PROPOSAL_TURN_BYTES && admitted < PROPOSAL_WORK {
-                    let Some(proposal) = retry.take().or_else(|| proposals.next()) else {
-                        break;
-                    };
-                    let len = proposal.len();
-                    retry = self.submit_proposal(proposal)?;
-                    if retry.is_some() {
-                        break;
-                    }
-                    bytes += len;
-                    admitted += 1;
-                }
-                self.storage.flush()?;
-                if let Some(submitted) = self.submitted_log.take() {
-                    self.deliver(submitted)?;
-                }
-                self.telemetry.proposals_admitted(admitted);
-                proposal_turn_full = bytes >= PROPOSAL_TURN_BYTES || admitted == PROPOSAL_WORK;
-            } else if now >= self.election_deadline && self.storage.ready() {
-                self.deliver(Event::ElectionTimeout)?;
-            }
-            if self.telemetry.enabled() && now >= next_snapshot {
-                self.observe_metrics();
-                next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
-            }
-            if (receive_needs_poll || (proposal_turn_full && proposals.len() != 0))
-                && self.storage.ready()
-            {
-                continue;
-            }
-            if self.busy_poll {
-                // The next turn polls both storage completions and the socket.
-                std::hint::spin_loop();
-                continue;
-            }
-            let mut wait = end.map_or(IDLE_SLEEP, |deadline| {
-                IDLE_SLEEP.min(deadline.saturating_duration_since(Instant::now()))
-            });
-            if let Some(pacing) = &self.udp_pacing
-                && self.outbound.len() > self.urgent_outbound
-            {
-                wait = wait.min(pacing.until_send(Instant::now()));
-            }
-            self.poll_storage(wait)?;
+    pub(crate) fn run(&mut self, stop: &AtomicBool) -> Result<(), RuntimeError> {
+        let mut next_snapshot = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
+            self.turn(stop, &mut next_snapshot)?;
         }
         Ok(())
     }
 
-    fn poll_client(&mut self) -> Result<(), RuntimeError> {
-        if let Some(command) = self.application.next_client_proposal(&self.node) {
+    fn turn(&mut self, stop: &AtomicBool, next_snapshot: &mut Instant) -> Result<(), RuntimeError> {
+        while self.poll_storage(Duration::ZERO)? {}
+        self.flush_outbound()?;
+        let receive_needs_poll = self.receive()?;
+        let now = Instant::now();
+        if !stop.load(Ordering::Relaxed) {
+            self.poll_proposal()?;
+        }
+        if self.node.role() == Role::Leader {
+            if now >= self.heartbeat_deadline {
+                self.heartbeat()?;
+            }
+            self.storage.flush()?;
+            if let Some(submitted) = self.submitted_log.take() {
+                self.deliver(submitted)?;
+            }
+        } else if now >= self.election_deadline && self.storage.ready() {
+            self.deliver(Event::ElectionTimeout)?;
+        }
+        if self.telemetry.enabled() && now >= *next_snapshot {
+            self.observe_metrics();
+            *next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
+        }
+        if receive_needs_poll && self.storage.ready() {
+            return Ok(());
+        }
+        if self.busy_poll {
+            std::hint::spin_loop();
+            return Ok(());
+        }
+        let mut wait = IDLE_SLEEP;
+        if let Some(pacing) = &self.udp_pacing
+            && self.outbound.len() > self.urgent_outbound
+        {
+            wait = wait.min(pacing.until_send(Instant::now()));
+        }
+        self.poll_storage(wait)?;
+        Ok(())
+    }
+
+    fn poll_proposal(&mut self) -> Result<(), RuntimeError> {
+        if let Some(command) = self.application.next_proposal(&self.node) {
             let retry = self.submit_with(command, |application, entry| {
-                application.client_admission(Some(entry));
+                application.proposal_admission(Some(entry));
             })?;
             if retry.is_some() {
-                self.application.client_admission(None);
+                self.application.proposal_admission(None);
             } else {
                 self.telemetry.proposals_admitted(1);
             }
@@ -539,11 +464,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.deliver(heartbeat)
     }
 
-    pub(crate) fn node(&self) -> &Node {
+    #[cfg(test)]
+    fn node(&self) -> &Node {
         &self.node
     }
 
-    pub(crate) fn application(&self) -> &A {
+    #[cfg(test)]
+    fn application(&self) -> &A {
         &self.application
     }
 
@@ -687,6 +614,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.execute_effects(effects)
     }
 
+    #[cfg(test)]
     fn submit_proposal(&mut self, command: Bytes) -> Result<Option<Bytes>, RuntimeError> {
         self.submit_with(command, |_, _| {})
     }
@@ -1323,19 +1251,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(Some(self.outbound_bytes + bytes))
     }
 
-    pub(crate) fn observe_metrics(&mut self) {
+    fn observe_metrics(&self) {
         if !self.telemetry.enabled() {
             return;
         }
         self.telemetry
             .node_state(&self.node, self.node.applied_index());
-        if let Some((commands, bytes)) = self.application.command_progress() {
-            self.telemetry.commands_applied(
-                commands - self.reported_application.0,
-                bytes - self.reported_application.1,
-            );
-            self.reported_application = (commands, bytes);
-        }
         for peer in self.peers.keys().copied() {
             if let Some(index) = self.node.peer_match_index(peer) {
                 self.telemetry.peer_durable_match(peer, index);
@@ -1372,11 +1293,12 @@ mod correctness_harness;
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::net::SocketAddr;
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use skiff_core::{Effect, Entry, Event, HardState, Message, Node, Write};
     use skiff_storage::{MemoryStorage, Storage};
-    use skiff_transport::protocol::{self, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES};
+    use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
     use skiff_transport::{
         Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
         SimulatedNetwork,
@@ -1467,7 +1389,7 @@ mod tests {
         .unwrap()
         .with_busy_poll(true);
         runtime
-            .run(Some(Duration::from_millis(2)), Vec::new())
+            .turn(&AtomicBool::new(false), &mut Instant::now())
             .unwrap();
     }
 
@@ -1517,24 +1439,6 @@ mod tests {
         else {
             panic!("expected the empty transport to block");
         };
-    }
-
-    #[test]
-    fn rejects_oversized_proposal_before_mutating_node() {
-        let mut runtime = runtime(BLOCKED);
-
-        let error = runtime
-            .run(None, vec![vec![0; MAX_COMMAND_BYTES + 1].into()])
-            .unwrap_err();
-
-        assert_eq!(runtime.node().hard_state().current_term, 0);
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "proposal 1 is {} bytes; maximum is {MAX_COMMAND_BYTES} bytes",
-                MAX_COMMAND_BYTES + 1
-            )
-        );
     }
 
     #[test]
@@ -1768,7 +1672,7 @@ mod tests {
         assert_eq!(runtime.outbound_bytes, 72 + 84 + 64 + 64);
     }
 
-    fn comparison_runtime(
+    fn fanout_runtime(
         multicast_group: Option<SocketAddr>,
     ) -> Runtime<PartialThenBlockedTransport, MemoryStorage> {
         let storage = MemoryStorage::default();
@@ -1819,7 +1723,7 @@ mod tests {
     #[test]
     fn udp_unicast_aligned_append_queues_one_datagram_per_peer() {
         let message = append(1);
-        let mut runtime = comparison_runtime(None);
+        let mut runtime = fanout_runtime(None);
 
         runtime
             .execute_effects(sends(
@@ -1845,7 +1749,7 @@ mod tests {
 
     #[test]
     fn contiguous_appends_share_packets_and_keep_logical_delivery_counts() {
-        let mut runtime = comparison_runtime(None);
+        let mut runtime = fanout_runtime(None);
         let effects = (1..=50)
             .flat_map(|index| {
                 let mut message = append(index);
@@ -1873,7 +1777,7 @@ mod tests {
                 .sum::<usize>(),
             150
         );
-        for (packet, count) in runtime.outbound.iter().zip([44, 44, 44, 6, 6, 6]) {
+        for (packet, count) in runtime.outbound.iter().zip([41, 41, 41, 9, 9, 9]) {
             assert_eq!(packet.logical_deliveries, count);
             assert_eq!(
                 protocol::decode_packet(packet.frame.clone())
@@ -1889,7 +1793,7 @@ mod tests {
     fn udp_multicast_live_append_queues_one_group_datagram_for_all_peers() {
         let group = "239.192.0.1:9100".parse().unwrap();
         let message = append(1);
-        let mut runtime = comparison_runtime(Some(group));
+        let mut runtime = fanout_runtime(Some(group));
 
         runtime
             .execute_effects(VecDeque::from([Effect::MulticastAppend(message)]))
@@ -1904,7 +1808,7 @@ mod tests {
     #[test]
     fn udp_multicast_routes_shared_and_directed_gap_repairs() {
         let group = "239.192.0.1:9100".parse().unwrap();
-        let mut runtime = comparison_runtime(Some(group));
+        let mut runtime = fanout_runtime(Some(group));
         runtime
             .execute_effects(VecDeque::from([
                 Effect::Repair {
@@ -1933,7 +1837,7 @@ mod tests {
     #[test]
     fn udp_multicast_keeps_live_and_replay_accounting_separate_on_one_group() {
         let group = "239.192.0.1:9100".parse().unwrap();
-        let mut runtime = comparison_runtime(Some(group));
+        let mut runtime = fanout_runtime(Some(group));
         runtime
             .execute_effects(VecDeque::from([
                 Effect::MulticastAppend(append(1)),
@@ -1957,7 +1861,7 @@ mod tests {
             last_log_index: 0,
             last_log_term: 0,
         };
-        let mut runtime = comparison_runtime(Some(group));
+        let mut runtime = fanout_runtime(Some(group));
 
         runtime
             .execute_effects(sends(&[2, 3, 4], &[vote.clone(), vote.clone(), vote]))
@@ -1975,23 +1879,6 @@ mod tests {
                 .outbound
                 .iter()
                 .all(|item| item.logical_deliveries == 1)
-        );
-    }
-
-    #[test]
-    fn timed_run_errors_when_initial_proposal_is_still_pending() {
-        let mut runtime = runtime(BLOCKED);
-
-        let error = runtime
-            .run(
-                Some(Duration::from_millis(2)),
-                vec![bytes::Bytes::from_static(b"pending")],
-            )
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "timed shutdown with 0 pending storage write(s), 1 pending proposal(s) and 0 outbound datagram(s) (0 bytes)"
         );
     }
 }

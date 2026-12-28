@@ -4,8 +4,8 @@
 | --- | --- |
 | `skiff-core` | Deterministic `no_std` Raft with `alloc`, fixed membership, and explicit events and effects |
 | `skiff-storage` | Segmented WAL, hard state, recovery, and the in-memory test backend |
-| `skiff-transport` | Bounded v8 codec, sockets, and simulated delivery |
-| `skiff-node` | Embedding API, effect interpreter, WAL worker, and standalone CLI |
+| `skiff-transport` | Bounded v9 codec, sockets, and simulated delivery |
+| `skiff-node` | Embedding API, effect interpreter, and WAL worker |
 
 `Node::step` owns elections, replication, and commit. The runtime owns
 timers, I/O, and application callbacks. A cold transition may read a bounded
@@ -69,8 +69,8 @@ cancel an admitted command. `Voter::shutdown` stops new admissions, finishes
 local writes, and releases the WAL without waiting for a quorum.
 
 See the [three-voter configs](../examples/redis-kv/) and [KV demo](../README.md#embed-it-or-try-it).
-The standalone CLI uses `data_dir/payload-v1` and supports `run_duration_ms`
-and `proposals` for a configured smoke run.
+The retired standalone CLI used `data_dir/payload-v1`. Those logs stay in
+their original namespace; the embedding API does not migrate their commands.
 
 | Setting | Default or meaning |
 | --- | --- |
@@ -81,9 +81,10 @@ and `proposals` for a configured smoke run.
 | `wal_queue_bytes`, `wal_group_bytes`, `wal_group_delay_us` | 256 KiB, 64 KiB, zero. Actual encoded WAL record bytes count toward the budgets. |
 | `udp_socket_buffer_bytes`, `udp_pace_mbps` | Optional UDP socket and send budgets. Pacing counts encoded traffic, not raw user bytes. |
 
-Standalone OTLP metrics and gauges are documented with the
-[Grafana dashboards](../examples/grafana/README.md). Handoff counters are
-not physical interface or storage-device counters.
+Call `config.with_meter_provider(&provider)` before starting a voter to
+record Skiff metrics through your application's OpenTelemetry provider.
+The application owns export and shutdown. See the
+[Grafana dashboards](../examples/grafana/README.md) for metric boundaries.
 
 ## Deployment profiles
 

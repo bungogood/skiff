@@ -22,22 +22,21 @@ theorem group_install_iff (connected pinned distributor installed : Bool) :
   cases connected <;> cases pinned <;> cases distributor <;> cases installed <;>
     simp [install_group_key]
 
--- These are exactly the v8 wire kinds carrying append entries, including
+-- These are exactly the v9 wire kinds carrying append entries, including
 -- batched entries. A shared-key holder cannot send votes or ACKs on this path.
 theorem multicast_data_iff (kind : U8) :
     multicast_data_kind kind = .ok true ↔
-      kind.val = 5 ∨ kind.val = 10 ∨ kind.val = 11 ∨ kind.val = 12 ∨ kind.val = 13 := by
+      kind.val = 5 ∨ kind.val = 11 ∨ kind.val = 13 := by
   unfold multicast_data_kind
   (repeat' split) <;> simp_all [UScalar.eq_equiv, DATA_APPEND,
-    DATA_BATCH_CURRENT_FIXED, DATA_BATCH_CURRENT_VARIABLE,
-    DATA_BATCH_INHERITED_FIXED, DATA_BATCH_INHERITED_VARIABLE]
+    DATA_BATCH_CURRENT, DATA_BATCH_INHERITED]
 
 theorem multicast_cannot_carry_votes_or_acks (kind : U8)
     (control : kind.val = 1 ∨ kind.val = 2 ∨ kind.val = 3 ∨
       kind.val = 6 ∨ kind.val = 7 ∨ kind.val = 8) :
     multicast_data_kind kind ≠ .ok true := by
   intro admitted
-  rcases (multicast_data_iff kind).mp admitted with h | h | h | h | h <;> omega
+  rcases (multicast_data_iff kind).mp admitted with h | h | h <;> omega
 
 assert_no_sorry pairwise_iff
 assert_no_sorry group_install_iff

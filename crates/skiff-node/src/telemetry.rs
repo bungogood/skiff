@@ -1,33 +1,25 @@
-use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Gauge, Histogram, MeterProvider as _};
-use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
-use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::metrics::{Aggregation, PeriodicReader, SdkMeterProvider, Stream};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
 use skiff_core::{LogIndex, Node, NodeId, Role};
-
-const EXPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
 pub(crate) struct Telemetry {
     inner: Option<Arc<Instruments>>,
 }
 
-// Declare each metric's storage and OTLP metadata together.
+// Declare each metric's storage and metadata together.
 macro_rules! instruments {
     ($meter:ident; $($field:ident: $ty:ty = $instrument:expr),+ $(,)?) => {
         struct Instruments {
-            provider: SdkMeterProvider,
             $($field: $ty),+
         }
 
         impl Instruments {
-            fn new(provider: SdkMeterProvider) -> Self {
-                let $meter = &provider.meter("skiff-node");
-                Self { $($field: $instrument,)+ provider }
+            fn new($meter: &Meter) -> Self {
+                Self { $($field: $instrument,)+ }
             }
         }
     };
@@ -134,77 +126,10 @@ instruments! {
 }
 
 impl Telemetry {
-    pub(crate) fn from_env(node_id: u32, transport_profile: &'static str) -> Result<Self, String> {
-        if !export_configured() {
-            return Ok(Self::default());
+    pub(crate) fn new(meter: Option<&Meter>) -> Self {
+        Self {
+            inner: meter.map(|meter| Arc::new(Instruments::new(meter))),
         }
-        let exporter = MetricExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpBinary)
-            .build()
-            .map_err(|error| format!("build OTLP metrics exporter: {error}"))?;
-        let reader = PeriodicReader::builder(exporter)
-            .with_interval(export_interval())
-            .build();
-        let resource = Resource::builder()
-            .with_service_name("skiff-node")
-            .with_attributes([
-                KeyValue::new("service.instance.id", node_id.to_string()),
-                KeyValue::new("skiff.node.id", i64::from(node_id)),
-                KeyValue::new("skiff.transport.profile", transport_profile),
-                KeyValue::new("skiff.storage.mode", "disk"),
-            ])
-            .build();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(reader)
-            .with_resource(resource)
-            .with_view(|instrument| {
-                let boundaries = match instrument.name() {
-                    "skiff.network.paced.send_lateness.duration" => vec![
-                        5_000.0,
-                        10_000.0,
-                        25_000.0,
-                        50_000.0,
-                        100_000.0,
-                        250_000.0,
-                        500_000.0,
-                        1_000_000.0,
-                        5_000_000.0,
-                    ],
-                    "skiff.hard_state.persistence.duration"
-                    | "skiff.wal.group.duration"
-                    | "skiff.wal.collection.duration"
-                    | "skiff.wal.input_wait.duration"
-                    | "skiff.wal.completion_pickup.duration"
-                    | "skiff.wal.sync.duration"
-                    | "skiff.network.outbound.oldest_sent.duration" => vec![
-                        100_000.0,
-                        250_000.0,
-                        500_000.0,
-                        1_000_000.0,
-                        2_000_000.0,
-                        5_000_000.0,
-                        10_000_000.0,
-                        20_000_000.0,
-                        50_000_000.0,
-                        100_000_000.0,
-                        250_000_000.0,
-                        1_000_000_000.0,
-                    ],
-                    _ => return None,
-                };
-                Stream::builder()
-                    .with_aggregation(Aggregation::ExplicitBucketHistogram {
-                        boundaries,
-                        record_min_max: true,
-                    })
-                    .build()
-                    .ok()
-            })
-            .build();
-        Ok(Self {
-            inner: Some(Arc::new(Instruments::new(provider))),
-        })
     }
 
     pub(crate) fn messages_received(&self, count: usize) {
@@ -407,15 +332,10 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn finish(&self, complete: bool) -> Result<(), String> {
+    pub(crate) fn finish(&self, complete: bool) {
         if let Some(inner) = &self.inner {
             inner.run_complete.record(u64::from(complete), &[]);
-            inner
-                .provider
-                .shutdown()
-                .map_err(|error| format!("flush OTLP metrics: {error}"))?;
         }
-        Ok(())
     }
 }
 
@@ -441,6 +361,20 @@ fn duration_histogram(
         .u64_histogram(name)
         .with_description(description)
         .with_unit("ns")
+        // Common defaults from 5 µs to 1 s; the application can override them with an SDK view.
+        .with_boundaries(vec![
+            5_000.0,
+            25_000.0,
+            100_000.0,
+            250_000.0,
+            500_000.0,
+            1_000_000.0,
+            5_000_000.0,
+            25_000_000.0,
+            100_000_000.0,
+            250_000_000.0,
+            1_000_000_000.0,
+        ])
         .build()
 }
 
@@ -470,18 +404,4 @@ fn role_value(role: Role) -> u64 {
         Role::Candidate => 1,
         Role::Leader => 2,
     }
-}
-
-fn export_configured() -> bool {
-    env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_some()
-        || env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
-}
-
-fn export_interval() -> Duration {
-    env::var("OTEL_METRIC_EXPORT_INTERVAL")
-        .ok()
-        .and_then(|value| value.parse::<std::num::NonZeroU64>().ok())
-        .map_or(EXPORT_INTERVAL, |millis| {
-            Duration::from_millis(millis.get())
-        })
 }

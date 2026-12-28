@@ -1,8 +1,8 @@
 # Skiff dashboards for Grafana
 
 Use the Grafana and Prometheus already included in LGTM. The dashboards
-query Skiff's existing OTLP metrics; they do not require a sidecar or a
-dashboard plugin.
+query Skiff's OpenTelemetry metrics. The embedding application configures
+its exporter and passes its meter provider to `NodeConfig::with_meter_provider`.
 
 ### Metric boundaries
 
@@ -67,16 +67,17 @@ range across. Set **Rate window** to `1s` or `5s` for short experiments
 with 100 ms exports; use a wider window for normal 5-second exports.
 
 For several hosts, set `SKIFF_OTLP_BIND` when starting Compose to bind
-port 4318 on an address the voters can reach. Point each voter at that
-same OTLP endpoint and set the same namespace for the cluster:
+port 4318 on an address the applications can reach. Configure their OTLP
+exporters for the same endpoint and set the same namespace for the cluster:
 
 ```sh
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://lgtm-host:4318
 export OTEL_RESOURCE_ATTRIBUTES=service.namespace=skiff-rk1
 ```
 
-Skiff sets `service.instance.id` from the voter ID, so Prometheus shows,
-for example, `job="skiff-rk1/skiff-node"` and `instance="2"`.
+For one voter per process, set `service.instance.id` to the voter ID on
+the application's OpenTelemetry resource. The library also includes the
+voter ID in the instrumentation scope.
 
 Start on **Raft progress**: compare committed-but-unaccepted entries with
 accepted-but-undurable entries, and check **Voter sample age** before

@@ -13,6 +13,7 @@ use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 
 use crate::config::NodeConfig;
 use crate::runtime::{Application, ContiguousApplication};
+use crate::telemetry::Telemetry;
 use crate::{disk, payload};
 
 type Reply<R> = SyncSender<Result<R, ClientError>>;
@@ -23,7 +24,7 @@ pub type VoterError = Box<dyn std::error::Error + Send + Sync>;
 pub struct Client<R> {
     requests: SyncSender<Request<R>>,
     command_limit: usize,
-    packer: payload::SinglePacker,
+    encoder: payload::CommandEncoder,
 }
 
 struct Request<R> {
@@ -90,7 +91,7 @@ impl<R> Client<R> {
         if command.len() > self.command_limit {
             return Err(ClientError::CommandTooLarge);
         }
-        let command = self.packer.pack(command);
+        let command = self.encoder.encode(command);
         let (reply, result) = mpsc::sync_channel(1);
         self.requests
             .try_send(Request {
@@ -144,11 +145,6 @@ impl Voter {
             return Err("invalid application ID".into());
         }
         config.validate()?;
-        if config.run_duration().is_some() || !config.proposals.is_empty() {
-            return Err(
-                "an embedded voter requires no run duration or configured proposals".into(),
-            );
-        }
         let wal = config.data_dir.join("applications").join(application_id);
         let command_limit =
             payload::max_command_bytes(config.append_frame_bytes() - APPEND_OVERHEAD_BYTES);
@@ -158,19 +154,16 @@ impl Voter {
         let worker_stop = Arc::clone(&stop);
         let worker = thread::Builder::new().name("skiff-voter".into()).spawn(
             move || -> Result<(), VoterError> {
-                let application = Service {
+                let telemetry = Telemetry::new(config.meter.as_ref());
+                let application = ClientApplication {
                     apply,
                     requests: receive,
                     contiguous: ContiguousApplication::default(),
                     admission: None,
                     pending: None,
+                    telemetry: telemetry.clone(),
                 };
-                let mut runtime = match disk::open(
-                    &config,
-                    application,
-                    wal,
-                    crate::telemetry::Telemetry::default(),
-                ) {
+                let mut runtime = match disk::open(&config, application, wal, telemetry.clone()) {
                     Ok(opened) => opened,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -178,14 +171,16 @@ impl Voter {
                     }
                 };
                 let result = if ready.send(Ok(())).is_ok() {
-                    catch_unwind(AssertUnwindSafe(|| runtime.run_client(&worker_stop)))
+                    catch_unwind(AssertUnwindSafe(|| runtime.run(&worker_stop)))
                         .map_err(|_| -> VoterError { "voter thread panicked".into() })
                         .and_then(|run| run.map_err(Into::into))
                 } else {
                     Ok(())
                 };
-                let cleanup = runtime.finish_client().map_err(Into::into);
-                result.and(cleanup)
+                let cleanup = runtime.finish().map_err(Into::into);
+                let result = result.and(cleanup);
+                telemetry.finish(result.is_ok());
+                result
             },
         )?;
         let mut voter = Self {
@@ -201,7 +196,7 @@ impl Voter {
         let client = Client {
             requests,
             command_limit,
-            packer: payload::SinglePacker::new(),
+            encoder: payload::CommandEncoder::new(),
         };
         Ok((voter, client))
     }
@@ -243,22 +238,23 @@ impl Drop for Voter {
     }
 }
 
-struct Service<F, R> {
+struct ClientApplication<F, R> {
     apply: F,
     requests: Receiver<Request<R>>,
     contiguous: ContiguousApplication,
     admission: Option<Reply<R>>,
     pending: Option<((Term, LogIndex), Reply<R>)>,
+    telemetry: Telemetry,
 }
 
-impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for Service<F, R> {
+impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for ClientApplication<F, R> {
     type Error = io::Error;
 
     fn accepts(&self, command: &[u8]) -> bool {
         payload::with_command(command, |_| ()).is_ok()
     }
 
-    fn next_client_proposal(&mut self, node: &Node) -> Option<Bytes> {
+    fn next_proposal(&mut self, node: &Node) -> Option<Bytes> {
         let Request {
             command,
             reply,
@@ -277,7 +273,7 @@ impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for Service<F, R> {
         None
     }
 
-    fn client_admission(&mut self, entry: Option<&Entry>) {
+    fn proposal_admission(&mut self, entry: Option<&Entry>) {
         let reply = self.admission.take().expect("client proposal in progress");
         if let Some(entry) = entry {
             self.pending = Some(((entry.term, entry.index), reply));
@@ -288,9 +284,13 @@ impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for Service<F, R> {
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error> {
         let through = self.contiguous.apply(entries).map_err(io::Error::other)?;
+        let mut bytes = 0;
         for entry in entries {
-            let response = payload::with_command(&entry.command, &mut self.apply)
-                .map_err(io::Error::other)??;
+            let response = payload::with_command(&entry.command, |command| {
+                bytes += command.len() as u64;
+                (self.apply)(command)
+            })
+            .map_err(io::Error::other)??;
             // A higher term may replace the same index with a different request.
             if self
                 .pending
@@ -301,6 +301,7 @@ impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for Service<F, R> {
                 let _ = reply.try_send(Ok(response));
             }
         }
+        self.telemetry.commands_applied(entries.len() as u64, bytes);
         Ok(through)
     }
 }

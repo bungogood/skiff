@@ -3,8 +3,9 @@
 ## Release candidate
 
 `1.0.0-rc.1` targets fixed-membership, disk-backed voters running one
-application through `Voter` and `Client`. The wire and WAL versions do not
-change with the crate version.
+application through `Voter` and `Client`. Wire v9 prefixes each batched
+command with its length; upgrade voters together. Existing WALs use the same
+format.
 
 - [ ] Validate the candidate on macOS and Linux from a clean checkout, build
   the Linux AArch64 node, and verify workspace packages and a separate

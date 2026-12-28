@@ -15,8 +15,6 @@ clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"
 libc = "0.2"
 opentelemetry = { version = "0.32", features = ["metrics"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
-opentelemetry_sdk = { version = "0.32", features = ["metrics"] }
 socket2 = "0.6"
 skiff-core = { version = "=1.0.0-rc.1", path = "crates/skiff-core" }
 skiff-storage = { version = "=1.0.0-rc.1", path = "crates/skiff-storage" }

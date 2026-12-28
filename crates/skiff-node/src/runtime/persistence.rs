@@ -191,10 +191,6 @@ pub(crate) trait Persistence {
         (!self.ready()).then_some("other")
     }
 
-    fn pending(&self) -> usize {
-        0
-    }
-
     fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {
         if !timeout.is_zero() {
             thread::sleep(timeout);
@@ -364,10 +360,6 @@ impl Persistence for Writer {
         } else {
             None
         }
-    }
-
-    fn pending(&self) -> usize {
-        self.pending
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {

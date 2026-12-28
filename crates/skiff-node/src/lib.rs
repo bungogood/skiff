@@ -25,7 +25,6 @@
 //! }
 //! ```
 
-mod cli;
 mod config;
 mod disk;
 mod payload;
@@ -33,8 +32,6 @@ mod runtime;
 mod service;
 mod telemetry;
 
-#[doc(hidden)]
-pub use cli::run_cli;
 pub use config::NodeConfig;
 pub use service::{Client, ClientError, Voter, VoterError};
 pub use skiff_core::NodeId;
