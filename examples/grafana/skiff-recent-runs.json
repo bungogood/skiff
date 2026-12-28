@@ -91,27 +91,27 @@
       "targets": [
         {
           "refId": "A", "instant": true, "range": false, "format": "table",
-          "expr": "1000 * min by(job) (min_over_time(skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"}[${__range}]))"
+          "expr": "1000 * min by(job) (min_over_time(skiff_node_snapshot_time_seconds[${__range}]))"
         },
         {
           "refId": "B", "instant": true, "range": false, "format": "table",
-          "expr": "1000 * (1 + max by(job) (max_over_time(skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"}[${__range}])))"
+          "expr": "1000 * (1 + max by(job) (max_over_time(skiff_node_snapshot_time_seconds[${__range}])))"
         },
         {
           "refId": "C", "instant": true, "range": false, "format": "table",
-          "expr": "((min by(job) (last_over_time(skiff_run_complete{job=~\"(.*/)?skiff-node\"}[${__range}])) == 0) + 3) or on(job) (2 + 0 * (count by(job) ((last_over_time(skiff_run_complete{job=~\"(.*/)?skiff-node\"}[${__range}]) == 1) and on(job, instance) count_over_time(skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"}[${__range}])) == on(job) count by(job) (count_over_time(skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"}[${__range}])))) or on(job) (1 + 0 * count by(job) (time() - skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"} < 15)) or on(job) (0 * count by(job) (count_over_time(skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"}[${__range}])))"
+          "expr": "((min by(job) (last_over_time(skiff_run_complete[${__range}])) == 0) + 3) or on(job) (2 + 0 * (count by(job) ((last_over_time(skiff_run_complete[${__range}]) == 1) and on(job, instance) count_over_time(skiff_node_snapshot_time_seconds[${__range}])) == on(job) count by(job) (count_over_time(skiff_node_snapshot_time_seconds[${__range}])))) or on(job) (1 + 0 * count by(job) (time() - skiff_node_snapshot_time_seconds < 15)) or on(job) (0 * count by(job) (count_over_time(skiff_node_snapshot_time_seconds[${__range}])))"
         },
         {
           "refId": "D", "instant": true, "range": false, "format": "table",
-          "expr": "count by(job) (count_over_time(skiff_node_snapshot_time_seconds{job=~\"(.*/)?skiff-node\"}[${__range}]))"
+          "expr": "count by(job) (count_over_time(skiff_node_snapshot_time_seconds[${__range}]))"
         },
         {
           "refId": "E", "instant": true, "range": false, "format": "table",
-          "expr": "max by(job) (max_over_time(skiff_log_commit_index{job=~\"(.*/)?skiff-node\"}[${__range}]))"
+          "expr": "max by(job) (max_over_time(skiff_log_commit_index[${__range}]))"
         },
         {
           "refId": "F", "instant": true, "range": false, "format": "table",
-          "expr": "min by(job) (last_over_time(skiff_log_apply_index{job=~\"(.*/)?skiff-node\"}[${__range}]))"
+          "expr": "min by(job) (last_over_time(skiff_log_apply_index[${__range}]))"
         }
       ]
     }

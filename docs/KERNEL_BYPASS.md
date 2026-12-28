@@ -114,15 +114,16 @@ This was lab CPU placement; Skiff does not set affinity.
 
 ## Rust receive probes
 
-The Linux-only `af-xdp` and `dpdk` Cargo features build the `bypass_rx`
-example. It borrows Ethernet frames in batches of up to 32 until the next
-receive, which recycles the previous UMEM chunks or mbufs. It does not
+The Linux-only `af-xdp` and `dpdk` Cargo features enable the
+[`skiff-bypass-rx` example](../examples/kernel-bypass/). It borrows batches
+of up to 32 Ethernet frames until the next receive, which recycles the
+previous UMEM chunks or mbufs. It does not
 send packets or run Raft. Install the `libxdp` and `libbpf` development
 packages for `af-xdp`, or `libdpdk` for `dpdk`, plus a C compiler and
 `pkg-config`.
 
-For AF_XDP, build and attach `examples/bypass/redirect.bpf.c` from the
-`skiff-transport` crate to a **private test interface** and pin its
+For AF_XDP, build and attach `examples/kernel-bypass/redirect.bpf.c` to a
+**private test interface** and pin its
 `skiff_xsks` map. It redirects untagged IPv4 UDP for `239.192.0.1:36500`
 by default; `SKIFF_GROUP` (host-order hex) and `SKIFF_PORT` can be set
 when compiling the BPF object. Packets pass through while no socket is
@@ -130,15 +131,15 @@ registered. The probe never replaces an occupied map entry.
 
 ```sh
 clang -O2 -g -target bpf -I/usr/include/"$(gcc -dumpmachine)" \
-  -c crates/skiff-transport/examples/bypass/redirect.bpf.c -o /tmp/skiff_redirect.o
+  -c examples/kernel-bypass/redirect.bpf.c -o /tmp/skiff_redirect.o
 sudo bpftool prog load /tmp/skiff_redirect.o /sys/fs/bpf/skiff_redirect \
   type xdp pinmaps /sys/fs/bpf
 sudo bpftool net attach xdpdrv pinned /sys/fs/bpf/skiff_redirect dev PRIVATE_IF
-cargo build --locked -p skiff-transport --features af-xdp --example bypass_rx
-sudo target/debug/examples/bypass_rx xdp PRIVATE_IF 0 /sys/fs/bpf/skiff_xsks zero-copy 10
+cargo build --locked -p skiff-bypass-rx --features af-xdp
+sudo target/debug/skiff-bypass-rx xdp PRIVATE_IF 0 /sys/fs/bpf/skiff_xsks zero-copy 10
 
-cargo build --locked -p skiff-transport --features dpdk --example bypass_rx
-sudo target/debug/examples/bypass_rx dpdk 10 -- \
+cargo build --locked -p skiff-bypass-rx --features dpdk
+sudo target/debug/skiff-bypass-rx dpdk 10 -- \
   --no-pci --no-huge --no-telemetry --vdev=net_af_packet0,iface=TEST_VETH
 ```
 

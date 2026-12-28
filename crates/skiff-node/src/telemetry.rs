@@ -27,52 +27,27 @@ macro_rules! instruments {
 
 instruments! {
     meter;
-    messages_received: Counter<u64> = counter(meter, "skiff.network.messages.received",
-        "Decoded consensus messages from configured peer endpoints", "{message}"),
-    datagrams_sent: Counter<u64> = counter(meter, "skiff.network.datagrams.sent",
+    handoff_frames: Counter<u64> = counter(meter, "skiff.network.handoff.frames",
         "Frames retired by the runtime after handing them to the transport", "{datagram}"),
     paced_queue_drops: Counter<u64> = counter(meter, "skiff.network.paced_queue.drops",
         "Datagrams discarded because the paced UDP queue is full", "{datagram}"),
-    priority_repairs_sent: Counter<u64> = counter(meter, "skiff.network.gap_repairs.priority_sent",
-        "Gap repair datagrams accepted ahead of bulk replication", "{datagram}"),
     oldest_sent_frame_age_ns: Histogram<u64> =
         duration_histogram(meter, "skiff.network.outbound.oldest_sent.duration",
             "Age of the oldest frame accepted in an outbound send batch"),
-    paced_send_lateness_ns: Histogram<u64> =
-        duration_histogram(meter, "skiff.network.paced.send_lateness.duration",
-            "Time past the scheduled send of a paced batch that left queued frames behind"),
-    receive_storage_blocked_ns: Counter<u64> = counter(meter, "skiff.network.receive.storage_blocked",
-        "Time spent waiting for storage while Raft receive was gated", "ns"),
-    frame_bytes_sent: Counter<u64> = counter(meter, "skiff.network.frame_bytes.sent",
+    handoff_bytes: Counter<u64> = counter(meter, "skiff.network.handoff.bytes",
         "Encoded frame bytes handed to the transport, excluding outer headers", "By"),
     multicast_bytes_sent: Counter<u64> = counter(meter, "skiff.network.multicast.bytes.sent",
         "Encoded payload bytes accepted by multicast profiles, by traffic class", "By"),
-    logical_deliveries_sent: Counter<u64> = counter(meter, "skiff.network.logical_deliveries.sent",
-        "Intended peer deliveries represented by frames handed to the transport", "{delivery}"),
-    malformed_datagrams: Counter<u64> = counter(meter, "skiff.network.malformed",
-        "Truncated or malformed datagrams rejected", "{datagram}"),
-    rejected_append_payloads: Counter<u64> = counter(meter, "skiff.log.receive.rejected_payloads",
-        "Decoded append entries rejected by the runtime payload boundary", "{entry}"),
-    unknown_source_datagrams: Counter<u64> = counter(meter, "skiff.network.unknown_source",
-        "Datagrams rejected because their source is not a configured peer", "{datagram}"),
-    beyond_reorder_horizon: Counter<u64> = counter(meter, "skiff.log.receive.beyond_reorder_horizon",
-        "Ahead append entries discarded beyond the reorder horizon after socket receipt", "{entry}"),
-    proposals: Counter<u64> = counter(meter, "skiff.proposals",
-        "Proposals delivered to the consensus state machine", "{proposal}"),
+    rejected_input: Counter<u64> = counter(meter, "skiff.replication.input.rejected",
+        "Rejected datagrams or append entries, separated by reason", "{rejection}"),
     proposal_deferrals: Counter<u64> = counter(meter, "skiff.proposals.deferred",
         "Admission attempts deferred by local storage, Raft, or a leadership change", "{attempt}"),
-    hard_state_duration_ns: Histogram<u64> =
-        duration_histogram(meter, "skiff.hard_state.persistence.duration", "Hard-state persistence duration"),
+    commit_duration: Histogram<u64> = duration_histogram(meter, "skiff.proposal.commit.duration",
+        "Time from local proposal admission until its leader observes quorum commit"),
     wal_entries: Counter<u64> = counter(meter, "skiff.wal.entries",
         "Entries completed by durable log persistence", "{entry}"),
-    wal_group_duration_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.group.duration",
-        "Log append and synchronization duration per persistence group"),
-    wal_collection_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.collection.duration",
-        "Time collecting a WAL group after taking the first append, by close reason"),
-    wal_input_wait_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.input_wait.duration",
-        "Time the WAL collector spent obtaining the first append in a group"),
-    wal_pickup_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.completion_pickup.duration",
-        "Time between disk work completing and the runtime observing its completion"),
+    wal_duration: Histogram<u64> = duration_histogram(meter, "skiff.wal.phase.duration",
+        "Duration of a WAL phase; checkpoint is included in append group time"),
     wal_group_bytes: Histogram<u64> = meter
         .u64_histogram("skiff.wal.group.bytes")
         .with_description("Encoded log record bytes made durable per persistence group")
@@ -89,8 +64,6 @@ instruments! {
             67_108_864.0,
         ])
         .build(),
-    wal_sync_duration_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.sync.duration",
-        "Time spent synchronizing WAL data and its published checkpoint"),
     wal_history_page_loads: Counter<u64> = counter(meter, "skiff.wal.history.page.loads",
         "WAL history page loads on cache misses", "{page}"),
     wal_history_load_ns: Counter<u64> = counter(meter, "skiff.wal.history.load.duration",
@@ -119,8 +92,8 @@ instruments! {
         .with_description("Current role: follower=0, candidate=1, leader=2").with_unit("{role}").build(),
     snapshot_time: Gauge<i64> = meter.i64_gauge("skiff.node.snapshot.time")
         .with_description("Unix time when the node last sampled its own runtime state").with_unit("s").build(),
-    outbound_bytes: Gauge<u64> = meter.u64_gauge("skiff.network.outbound.queued.bytes")
-        .with_description("Encoded bytes currently queued for transport").with_unit("By").build(),
+    queue_charge: Gauge<u64> = meter.u64_gauge("skiff.queue.charge")
+        .with_description("Bytes charged to the named queue's admission budget").with_unit("By").build(),
     run_complete: Gauge<u64> = meter.u64_gauge("skiff.run.complete")
         .with_description("One for clean shutdown and zero for incomplete shutdown").with_unit("{run}").build(),
 }
@@ -132,21 +105,10 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn messages_received(&self, count: usize) {
-        if count != 0
-            && let Some(inner) = &self.inner
-        {
-            inner.messages_received.add(as_u64(count), &[]);
-        }
-    }
-
-    pub(crate) fn datagrams_sent(&self, datagrams: usize, logical_deliveries: usize, bytes: usize) {
+    pub(crate) fn handoff(&self, datagrams: usize, bytes: usize) {
         if let Some(inner) = &self.inner {
-            inner.datagrams_sent.add(as_u64(datagrams), &[]);
-            inner.frame_bytes_sent.add(as_u64(bytes), &[]);
-            inner
-                .logical_deliveries_sent
-                .add(as_u64(logical_deliveries), &[]);
+            inner.handoff_frames.add(as_u64(datagrams), &[]);
+            inner.handoff_bytes.add(as_u64(bytes), &[]);
         }
     }
 
@@ -179,12 +141,6 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn priority_repairs_sent(&self, count: usize) {
-        if let Some(inner) = &self.inner {
-            inner.priority_repairs_sent.add(as_u64(count), &[]);
-        }
-    }
-
     pub(crate) fn enabled(&self) -> bool {
         self.inner.is_some()
     }
@@ -195,45 +151,11 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn paced_send_lateness(&self, lateness: Duration) {
+    pub(crate) fn rejected_input(&self, reason: &'static str, count: u64) {
         if let Some(inner) = &self.inner {
             inner
-                .paced_send_lateness_ns
-                .record(duration_ns(lateness), &[]);
-        }
-    }
-
-    pub(crate) fn receive_storage_blocked(&self, reason: &'static str, elapsed: Duration) {
-        if let Some(inner) = &self.inner {
-            inner
-                .receive_storage_blocked_ns
-                .add(duration_ns(elapsed), &[KeyValue::new("reason", reason)]);
-        }
-    }
-
-    pub(crate) fn malformed_datagram(&self) {
-        if let Some(inner) = &self.inner {
-            inner.malformed_datagrams.add(1, &[]);
-        }
-    }
-
-    pub(crate) fn rejected_append_payload(&self) {
-        if let Some(inner) = &self.inner {
-            inner.rejected_append_payloads.add(1, &[]);
-        }
-    }
-
-    pub(crate) fn unknown_source_datagram(&self) {
-        if let Some(inner) = &self.inner {
-            inner.unknown_source_datagrams.add(1, &[]);
-        }
-    }
-
-    pub(crate) fn proposals_admitted(&self, count: usize) {
-        if count != 0
-            && let Some(inner) = &self.inner
-        {
-            inner.proposals.add(as_u64(count), &[]);
+                .rejected_input
+                .add(count, &[KeyValue::new("reason", reason)]);
         }
     }
 
@@ -245,43 +167,35 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn wal_group_timing(
+    pub(crate) fn proposal_committed(&self, duration: Duration) {
+        if let Some(inner) = &self.inner {
+            inner.commit_duration.record(duration_ns(duration), &[]);
+        }
+    }
+
+    pub(crate) fn wal_phase(
         &self,
-        reason: &'static str,
-        input_wait: Duration,
-        collection: Duration,
-        pickup: Duration,
+        phase: &'static str,
+        duration: Duration,
+        reason: Option<&'static str>,
     ) {
         if let Some(inner) = &self.inner {
-            inner
-                .wal_collection_ns
-                .record(duration_ns(collection), &[KeyValue::new("reason", reason)]);
-            inner.wal_input_wait_ns.record(duration_ns(input_wait), &[]);
-            inner.wal_pickup_ns.record(duration_ns(pickup), &[]);
+            let phase = KeyValue::new("phase", phase);
+            if let Some(reason) = reason {
+                inner.wal_duration.record(
+                    duration_ns(duration),
+                    &[phase, KeyValue::new("reason", reason)],
+                );
+            } else {
+                inner.wal_duration.record(duration_ns(duration), &[phase]);
+            }
         }
     }
 
-    pub(crate) fn hard_state_persisted(&self, duration: Duration) {
-        if let Some(inner) = &self.inner {
-            inner
-                .hard_state_duration_ns
-                .record(duration_ns(duration), &[]);
-        }
-    }
-
-    pub(crate) fn log_persisted(&self, duration: Duration, entries: u64, bytes: usize) {
+    pub(crate) fn log_persisted(&self, entries: u64, bytes: usize) {
         if let Some(inner) = &self.inner {
             inner.wal_entries.add(entries, &[]);
             inner.wal_group_bytes.record(as_u64(bytes), &[]);
-            inner
-                .wal_group_duration_ns
-                .record(duration_ns(duration), &[]);
-        }
-    }
-
-    pub(crate) fn wal_checkpoint(&self, sync_ns: u64) {
-        if let Some(inner) = &self.inner {
-            inner.wal_sync_duration_ns.record(sync_ns, &[]);
         }
     }
 
@@ -289,7 +203,7 @@ impl Telemetry {
         if let Some(inner) = &self.inner {
             let ahead = node.take_beyond_reorder_horizon();
             if ahead != 0 {
-                inner.beyond_reorder_horizon.add(ahead, &[]);
+                self.rejected_input("reorder_horizon", ahead);
             }
             inner.local_log_index.record(node.last_log_index(), &[]);
             inner.hot_log_entries.record(node.log().len() as u64, &[]);
@@ -326,9 +240,14 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn outbound_queue(&self, bytes: usize) {
+    pub(crate) fn queue_charge(&self, outbound: usize, wal: usize) {
         if let Some(inner) = &self.inner {
-            inner.outbound_bytes.record(as_u64(bytes), &[]);
+            inner
+                .queue_charge
+                .record(as_u64(outbound), &[KeyValue::new("queue", "outbound")]);
+            inner
+                .queue_charge
+                .record(as_u64(wal), &[KeyValue::new("queue", "wal")]);
         }
     }
 

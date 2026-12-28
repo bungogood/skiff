@@ -4,5 +4,6 @@ providers:
   - name: Skiff
     folder: Skiff
     type: file
+    updateIntervalSeconds: 15
     options:
       path: /otel-lgtm/grafana/conf/provisioning/dashboards/skiff

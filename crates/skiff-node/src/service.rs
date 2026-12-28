@@ -269,6 +269,7 @@ impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for ClientApplication<F, R
             self.admission = Some(reply);
             return Some(command);
         }
+        self.telemetry.proposal_deferred("not_leader");
         let _ = reply.try_send(Err(ClientError::NotLeader(node.leader_id())));
         None
     }

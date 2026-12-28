@@ -2,14 +2,14 @@
 
 ## Application benchmark
 
-`bench_app` is a replicated ledger using the same `Voter` and `Client` API
+`skiff-bench` is a replicated ledger using the same `Voter` and `Client` API
 as the Redis-style example. Run it on fresh disk directories:
 
 ```sh
-cargo build --locked --release -p skiff-node --example bench_app
+cargo build --locked --release -p skiff-bench
 demo=$(mktemp -d)
-cp examples/redis-kv/*.toml "$demo/"
-target/release/examples/bench_app "$demo"/node-{1,2,3}.toml \
+cp examples/distributed-kv/node-*.toml "$demo/"
+target/release/skiff-bench "$demo/node-1.toml" "$demo/node-2.toml" "$demo/node-3.toml" \
     --operations 1000 --command-bytes 256
 ```
 

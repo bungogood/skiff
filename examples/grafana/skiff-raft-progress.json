@@ -1,7 +1,7 @@
 {
   "uid": "skiff-raft-progress",
   "title": "Skiff · Raft progress",
-  "description": "Quorum progress, follower catch-up, and the stage where a voter falls behind.",
+  "description": "Commit latency, quorum progress, and the stage where a voter falls behind.",
   "tags": ["skiff", "raft"],
   "schemaVersion": 39,
   "version": 1,
@@ -59,7 +59,7 @@
     },
     {
       "id": 4, "title": "Largest accepted-tail gap", "type": "stat",
-      "description": "Largest difference between leader commit and a reporting voter's accepted tail. Check sample age for voters that stopped exporting.",
+      "description": "Largest difference between leader commit and a reporting voter's accepted tail. Stale voters are omitted.",
       "gridPos": {"x": 18, "y": 0, "w": 6, "h": 4},
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "fieldConfig": {"defaults": {"unit": "locale", "decimals": 0}},
@@ -69,14 +69,15 @@
       ]
     },
     {
-      "id": 5, "title": "Applied user bytes/s", "type": "timeseries",
-      "description": "Original command bytes applied per voter, including replay after restart. Use the slowest expected voter for durable goodput; do not sum replicas.",
+      "id": 5, "title": "Quorum commit latency", "type": "timeseries",
+      "description": "From leader admission until that leader observes a durable quorum commit. Excludes client queueing and application callbacks. p99 is an estimate and is noisy with few commits.",
       "gridPos": {"x": 0, "y": 4, "w": 12, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
-      "fieldConfig": {"defaults": {"unit": "Bps", "min": 0, "custom": {"fillOpacity": 10}}},
+      "fieldConfig": {"defaults": {"unit": "ms", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_application_applied_command_bytes_total{job=\"$job\"}[$window])"}
+        {"refId": "A", "legendFormat": "{{instance}} mean", "expr": "rate(skiff_proposal_commit_duration_nanoseconds_sum{job=\"$job\"}[$window]) / rate(skiff_proposal_commit_duration_nanoseconds_count{job=\"$job\"}[$window]) / 1e6"},
+        {"refId": "B", "legendFormat": "{{instance}} p99", "expr": "histogram_quantile(0.99, sum by(instance, le) (rate(skiff_proposal_commit_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"}
       ]
     },
     {
@@ -127,20 +128,14 @@
       ]
     },
     {
-      "id": 10, "title": "Voter sample age", "type": "timeseries",
-      "description": "Time since the last role sample. During an outage, Prometheus can reuse old values until its lookback expires.",
+      "id": 10, "title": "Applied user bytes/s", "type": "timeseries",
+      "description": "Original command bytes applied per voter, including replay after restart. Use the slowest expected voter for durable goodput; do not sum replicas.",
       "gridPos": {"x": 16, "y": 21, "w": 8, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
-      "fieldConfig": {
-        "defaults": {
-          "unit": "s", "min": 0,
-          "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 15}]},
-          "custom": {"thresholdsStyle": {"mode": "line"}}
-        }
-      },
+      "fieldConfig": {"defaults": {"unit": "Bps", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "time() - skiff_node_snapshot_time_seconds{job=\"$job\"}"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_application_applied_command_bytes_total{job=\"$job\"}[$window])"}
       ]
     },
     {
@@ -156,6 +151,26 @@
       "options": {"mergeValues": true, "showValue": "auto", "legend": {"displayMode": "list", "placement": "bottom"}},
       "targets": [
         {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_current_role{job=\"$job\"} and on(job, instance) (time() - skiff_node_snapshot_time_seconds{job=\"$job\"} < 15)"}
+      ]
+    },
+    {
+      "id": 12, "title": "KV operations applied", "type": "timeseries",
+      "description": "SET, GET, and DEL operations applied per voter, including recovery replay. Replication means the same operation can appear on several voters.",
+      "gridPos": {"x": 0, "y": 34, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops", "min": 0}},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{instance}} {{command}}", "expr": "rate(skiff_kv_applied_operations_total{job=\"$job\"}[$window])"}
+      ]
+    },
+    {
+      "id": 13, "title": "KV keys", "type": "timeseries",
+      "description": "Keys in each voter's applied state. Values converge when the voters finish applying the same committed operations.",
+      "gridPos": {"x": 12, "y": 34, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "$prometheus"},
+      "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_kv_keys{job=\"$job\"}"}
       ]
     }
   ]

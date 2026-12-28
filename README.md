@@ -24,28 +24,10 @@ Start a voter with `Voter::start`, a `NodeConfig`, and your application's
 apply callback. Construct the config in Rust or load it from TOML.
 `Client::execute` returns the callback's result after commit and apply.
 
-Try the Redis-style KV example with `rustup` and `redis-cli`: three disk
-voters on loopback UDP unicast, no Redis server required.
-
-```sh
-cargo build --locked -p skiff-node --example distributed_kv
-demo=$(mktemp -d)
-cp examples/redis-kv/*.toml "$demo/"
-pids=
-for i in 1 2 3; do
-  target/debug/examples/distributed_kv \
-    -c "$demo/node-$i.toml" -l "127.0.0.1:$((6400+i))" &
-  pids="$pids $!"
-done
-redis-cli -p 6401
-kill $pids
-```
-
-Try `SET color blue`, `GET color`, then `DEL color`. On `TRYAGAIN`, wait for
-election or connect to the indicated voter (ports 6401–6403). `GET` goes
-through Raft too, so an isolated former leader cannot serve a stale read.
-This loopback RESP2 demo supports `PING`, `GET`, `SET`, and single-key `DEL`.
-Allow 3 GiB for the WALs.
+Run the [distributed KV example](examples/distributed-kv/README.md) with
+`redis-cli`, or use its request handler and deterministic apply callback as
+a starting point for your application. The [ledger benchmark](examples/benchmarks/README.md)
+uses the same public API.
 
 ## What’s verified
 

@@ -48,7 +48,6 @@ enum WriteGroup {
 
 struct CollectionTiming {
     reason: &'static str,
-    input_wait: Duration,
     elapsed: Duration,
 }
 
@@ -73,7 +72,6 @@ impl GroupCollector {
     }
 
     fn next_group(&mut self, batch: &mut Vec<Entry>) -> Option<WriteGroup> {
-        let waiting_since = Instant::now();
         let QueuedWrite { write, mut bytes } = self
             .next
             .take()
@@ -127,7 +125,6 @@ impl GroupCollector {
             bytes,
             collection: CollectionTiming {
                 reason,
-                input_wait: started.duration_since(waiting_since),
                 elapsed: started.elapsed(),
             },
         })
@@ -151,21 +148,21 @@ impl Completion {
         if !telemetry.enabled() {
             return self.event;
         }
+        telemetry.wal_phase("completion_pickup", self.finished.elapsed(), None);
         if let Some(collection) = self.collection {
-            telemetry.wal_group_timing(
-                collection.reason,
-                collection.input_wait,
-                collection.elapsed,
-                self.finished.elapsed(),
-            );
+            telemetry.wal_phase("collection", collection.elapsed, Some(collection.reason));
         }
-        if let Event::HardStatePersisted(_) = &self.event {
-            telemetry.hard_state_persisted(self.elapsed);
-        } else {
-            telemetry.log_persisted(self.elapsed, self.writes as u64, self.bytes);
-            if let Some(sync_ns) = self.checkpoint_sync_ns {
-                telemetry.wal_checkpoint(sync_ns);
-            }
+        let phase = match self.event {
+            Event::HardStatePersisted(_) => "hard_state",
+            Event::LogSuffixReplaced(_) => "replace_suffix",
+            _ => "append_group",
+        };
+        telemetry.wal_phase(phase, self.elapsed, None);
+        if !matches!(self.event, Event::HardStatePersisted(_)) {
+            telemetry.log_persisted(self.writes as u64, self.bytes);
+        }
+        if let Some(sync_ns) = self.checkpoint_sync_ns {
+            telemetry.wal_phase("checkpoint", Duration::from_nanos(sync_ns), None);
         }
         self.event
     }
@@ -189,6 +186,10 @@ pub(crate) trait Persistence {
 
     fn blocked_reason(&self) -> Option<&'static str> {
         (!self.ready()).then_some("other")
+    }
+
+    fn pending_bytes(&self) -> usize {
+        0
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {
@@ -362,6 +363,10 @@ impl Persistence for Writer {
         }
     }
 
+    fn pending_bytes(&self) -> usize {
+        self.pending_bytes
+    }
+
     fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {
         self.flush()?;
         match self.completions.recv_timeout(timeout) {
@@ -471,6 +476,7 @@ mod tests {
         }
         assert_eq!(writer.staged.len(), 2);
         assert_eq!(writer.staged_bytes, 80);
+        assert_eq!(writer.pending_bytes(), 152);
         assert!(!writer.ready());
         let completion = writer.poll(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(completion.bytes, 72);
@@ -483,6 +489,7 @@ mod tests {
             }
         );
         assert!(writer.ready());
+        assert_eq!(writer.pending_bytes(), 80);
         writer
             .submit(Write::HardState(HardState {
                 current_term: 2,
@@ -498,7 +505,7 @@ mod tests {
                 through: 3
             }
         );
-        assert_eq!(writer.pending_bytes, 0);
+        assert_eq!(writer.pending_bytes(), 0);
     }
 
     #[test]

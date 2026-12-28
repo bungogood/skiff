@@ -68,7 +68,8 @@ application ID selects a new WAL; it does not migrate old data.
 cancel an admitted command. `Voter::shutdown` stops new admissions, finishes
 local writes, and releases the WAL without waiting for a quorum.
 
-See the [three-voter configs](../examples/redis-kv/) and [KV demo](../README.md#embed-it-or-try-it).
+See the [distributed KV example](../examples/distributed-kv/README.md) for
+the application source and three-voter configs.
 The retired standalone CLI used `data_dir/payload-v1`. Those logs stay in
 their original namespace; the embedding API does not migrate their commands.
 
@@ -156,7 +157,7 @@ for proof-only edits, and rerun `verify.sh` after edits to extracted Rust.
 | Transport → core | [TransportContract](../verification/TransportContract.lean): UDP admits complete datagrams; TCP length framing returns a whole sent frame from a frame boundary. Both models supply the same provenance property, which lifts through a shared decoder. Delivery can be lost, delayed, duplicated, or reordered at the core boundary. |
 | Storage → core | [StorageContract](../verification/StorageContract.lean) and [WalPublication](../verification/WalPublication.lean): a completion witnesses an exact stable prefix. [DurableVote](../verification/DurableVote.lean) checks the validator shared by memory and disk, and proves one vote per term in a linear history of writes and modeled two-slot recovery. |
 | Core | [CommitCertificate](../verification/CommitCertificate.lean) composes the leader's quorum rank and extracted Rust commit calculation: each advance has a majority witnessing the exact prefix in the modeled match history. [Election](../verification/Election.lean) connects granted replies to recorded votes and proves election uniqueness for majorities backed by durable histories. |
-| Election across terms | [LeaderCompleteness](../verification/LeaderCompleteness.lean): later elected leaders keep the committed prefix, given log-origin and vote evidence from a voter shared by the commit and election majorities. |
+| Election across terms | [VoteLog](../verification/VoteLog.lean) supplies the log evidence for [LeaderCompleteness](../verification/LeaderCompleteness.lean). In the modeled history, a shared voter's exact ACK prefix survives until its later freshness check, even if recovery sees an interrupted suffix cut. |
 | Core → client | [ClientContract](../verification/ClientContract.lean) identifies the result on successful apply. Ending the wait without a reply leaves worker progress unchanged: the request may expire in the queue, commit later, or already be committed. Retrying submits a new request. |
 
 The adapter models assume correct source attribution under the crash-fault
@@ -176,10 +177,14 @@ tests](../crates/skiff-core/tests/leader_quorum.rs)); those events only carry
 their intended meaning when the adapters supply the corresponding evidence.
 [LogMatching](../verification/LogMatching.lean) connects the follower's
 durable ACK prefix to the leader's exact entries given term origin and
-endpoint agreement. The Rust refinement must establish those premises and
-show that an intersecting voter had the required log prefix when it checked
-the candidate's freshness. The hard-state recovery model assumes a synced
-slot survives and damaged bytes do not decode as a different valid generation.
+endpoint agreement. The vote-log proof uses the extracted Rust replacement
+guard and freshness comparison. Its trace begins at the durable ACK and
+ends at the freshness check for the vote counted in the later election.
+The Rust refinement still has to derive that trace: order the ACK before
+the counted vote's check, associate each replacement with the leader that
+sent it, and tie the candidate's advertised log to its election snapshot.
+The hard-state recovery model assumes a synced slot survives and damaged
+bytes do not decode as a different valid generation.
 At the client boundary,
 `Service::apply` and the Rust channels still need to be connected to the
 model. [ProofAudit](../verification/ProofAudit.lean) checks the exported

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "examples/benchmarks", "examples/distributed-kv", "examples/kernel-bypass"]
 resolver = "3"
 
 [workspace.package]
@@ -17,6 +17,7 @@ libc = "0.2"
 opentelemetry = { version = "0.32", features = ["metrics"] }
 socket2 = "0.6"
 skiff-core = { version = "=1.0.0-rc.1", path = "crates/skiff-core" }
+skiff-node = { version = "=1.0.0-rc.1", path = "crates/skiff-node" }
 skiff-storage = { version = "=1.0.0-rc.1", path = "crates/skiff-storage" }
 skiff-transport = { version = "=1.0.0-rc.1", path = "crates/skiff-transport" }
 thiserror = "2"

@@ -23,8 +23,5 @@ skiff-storage.workspace = true
 skiff-transport.workspace = true
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 
-[dev-dependencies]
-clap.workspace = true
-
 [lints]
 workspace = true

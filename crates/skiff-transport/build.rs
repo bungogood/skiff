@@ -12,9 +12,9 @@ fn main() {
 
 #[cfg(any(feature = "af-xdp", feature = "dpdk"))]
 fn compile(name: &str, packages: &[&str]) {
-    let source = format!("examples/bypass/{name}.c");
+    let source = format!("src/bypass/{name}.c");
     println!("cargo:rerun-if-changed={source}");
-    println!("cargo:rerun-if-changed=examples/bypass/probe.h");
+    println!("cargo:rerun-if-changed=src/bypass/probe.h");
     let mut build = cc::Build::new();
     build.file(source);
     if name == "dpdk" && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {

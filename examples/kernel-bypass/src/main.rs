@@ -1,6 +1,6 @@
 #[cfg(not(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk"))))]
 fn main() -> std::process::ExitCode {
-    eprintln!("bypass_rx requires Linux and --features af-xdp or dpdk");
+    eprintln!("skiff-bypass-rx requires Linux and --features af-xdp or dpdk");
     std::process::ExitCode::FAILURE
 }
 
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         #[cfg(feature = "dpdk")]
         [backend, seconds, separator, eal @ ..] if backend == "dpdk" && separator == "--" => {
-            let eal_arguments = std::iter::once("bypass_rx")
+            let eal_arguments = std::iter::once("skiff-bypass-rx")
                 .chain(eal.iter().map(String::as_str))
                 .map(CString::new)
                 .collect::<Result<Vec<_>, _>>()?;
@@ -40,8 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: bypass_rx xdp IFACE QUEUE XSKMAP zero-copy|copy SECONDS\n\
-                        or: bypass_rx dpdk SECONDS -- EAL_ARGS"
+                "usage: skiff-bypass-rx xdp IFACE QUEUE XSKMAP zero-copy|copy SECONDS\n\
+                        or: skiff-bypass-rx dpdk SECONDS -- EAL_ARGS"
                     .into(),
             );
         }

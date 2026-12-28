@@ -134,7 +134,6 @@ struct Outbound {
     destination: SocketAddr,
     frame: Frame,
     kind: OutboundKind,
-    logical_deliveries: usize,
     queued_at: Option<Instant>,
     append_range: Option<AppendRange>,
 }
@@ -144,6 +143,12 @@ struct AppendRange {
     term: Term,
     first: LogIndex,
     through: LogIndex,
+}
+
+struct CommitSample {
+    term: Term,
+    index: LogIndex,
+    admitted: Instant,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -240,6 +245,7 @@ pub(crate) struct Runtime<
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
+    commit_sample: Option<CommitSample>,
     inbound: VecDeque<ReceivedDatagram>,
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
@@ -344,6 +350,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             peers,
             sources,
             application,
+            commit_sample: None,
             inbound: VecDeque::new(),
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
@@ -441,8 +448,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             })?;
             if retry.is_some() {
                 self.application.proposal_admission(None);
-            } else {
-                self.telemetry.proposals_admitted(1);
             }
         }
         Ok(())
@@ -487,7 +492,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_append = false;
         let mut saw_gap = false;
         let mut processed = 0;
-        let mut decoded = 0;
         let mut reply = None;
         let mut reset_election = false;
         while self.storage.ready() && processed < RECEIVE_WORK {
@@ -499,7 +503,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
             if let Some(message) = self.inbound_appends.pop_front() {
                 processed += 1;
-                decoded += 1;
                 saw_append = true;
                 self.receive_message(
                     self.inbound_append_source,
@@ -514,17 +517,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             };
             processed += 1;
             if datagram.truncated {
-                self.telemetry.malformed_datagram();
+                self.telemetry.rejected_input("truncated_frame", 1);
                 continue;
             }
             let Some(&from) = self.sources.get(&datagram.source) else {
-                self.telemetry.unknown_source_datagram();
+                self.telemetry.rejected_input("unknown_source", 1);
                 continue;
             };
             let Ok(message) =
                 protocol::decode_packet_into(datagram.bytes, &mut self.inbound_appends)
             else {
-                self.telemetry.malformed_datagram();
+                self.telemetry.rejected_input("malformed_frame", 1);
                 continue;
             };
             self.inbound_append_source = from;
@@ -534,20 +537,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            decoded += 1;
             self.receive_message(from, message, &mut reply, &mut reset_election)?;
         }
-        self.telemetry.messages_received(decoded);
         if reset_election {
             self.reset_election_timer(Instant::now());
         }
         self.storage.flush()?;
         if saw_append {
-            let effects = self.node.step(Event::ReportAppendProgress);
+            let effects = self.step(Event::ReportAppendProgress);
             self.execute_receive_effects(effects, &mut reply)?;
         }
         if saw_gap {
-            let effects = self.node.step(Event::FlushRepairs);
+            let effects = self.step(Event::FlushRepairs);
             self.execute_receive_effects(effects, &mut reply)?;
         }
         self.flush_append_reply(&mut reply)?;
@@ -582,20 +583,20 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             && (entry.command.len() > self.append_frame_bytes - APPEND_OVERHEAD_BYTES
                 || !self.application.accepts(&entry.command))
         {
-            self.telemetry.rejected_append_payload();
+            self.telemetry.rejected_input("invalid_append_payload", 1);
             return Ok(());
         }
         match self.node.accept_next_append(from, message) {
             Ok((revision, entry)) => {
                 *reset_election = true;
                 if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
-                    let effects = self.node.step(completion.report(&self.telemetry));
+                    let effects = self.step(completion.report(&self.telemetry));
                     self.execute_receive_effects(effects, reply)?;
                 }
                 Ok(())
             }
             Err(message) => {
-                let effects = self.node.step(Event::Received { from, message });
+                let effects = self.step(Event::Received { from, message });
                 self.execute_receive_effects(effects, reply)
             }
         }
@@ -610,8 +611,25 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
-        let effects = VecDeque::from(self.node.step(event));
+        let effects = VecDeque::from(self.step(event));
         self.execute_effects(effects)
+    }
+
+    fn step(&mut self, event: Event) -> Vec<Effect> {
+        let effects = self.node.step(event);
+        if let Some(sample) = &self.commit_sample {
+            // Only the admitting leader can identify this entry from its
+            // term and index without reading the log after a suffix change.
+            if self.node.role() != Role::Leader
+                || self.node.hard_state().current_term != sample.term
+            {
+                self.commit_sample = None;
+            } else if self.node.commit_index() >= sample.index {
+                self.telemetry.proposal_committed(sample.admitted.elapsed());
+                self.commit_sample = None;
+            }
+        }
+        effects
     }
 
     #[cfg(test)]
@@ -632,6 +650,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         match self.node.propose(command) {
             Ok((revision, entry)) => {
                 let through = entry.index;
+                if self.telemetry.enabled() {
+                    // One client can have one outstanding call; do not track
+                    // an unbounded list of timed-out proposals.
+                    self.commit_sample = Some(CommitSample {
+                        term: entry.term,
+                        index: through,
+                        admitted: Instant::now(),
+                    });
+                }
                 on_admission(&mut self.application, &entry);
                 if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
                     self.deliver(completion.report(&self.telemetry))?;
@@ -657,19 +684,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_storage(&mut self, timeout: Duration) -> Result<bool, RuntimeError> {
-        let blocked = if !timeout.is_zero() && self.telemetry.enabled() {
-            self.storage
-                .blocked_reason()
-                .map(|reason| (reason, Instant::now()))
-        } else {
-            None
-        };
-        let completion = self.storage.poll(timeout);
-        if let Some((reason, started)) = blocked {
-            self.telemetry
-                .receive_storage_blocked(reason, started.elapsed());
-        }
-        let Some(completion) = completion? else {
+        let Some(completion) = self.storage.poll(timeout)? else {
             return Ok(false);
         };
         let event = completion.report(&self.telemetry);
@@ -746,7 +761,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         .application
                         .apply(&entries)
                         .map_err(|error| RuntimeError::caused_by("application", error))?;
-                    effects.extend(self.node.step(Event::ApplicationCompleted(completed)));
+                    effects.extend(self.step(Event::ApplicationCompleted(completed)));
                     continue;
                 }
             };
@@ -756,7 +771,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.flush_append_reply(reply)?;
             }
             if let Some(completion) = self.storage.submit(write)? {
-                effects.extend(self.node.step(completion.report(&self.telemetry)));
+                effects.extend(self.step(completion.report(&self.telemetry)));
             }
         }
         self.finish_append_packet(pending)
@@ -819,7 +834,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         message: &Message,
         kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
-        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind, 1)
+        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind)
     }
 
     fn queue_unicast(
@@ -844,13 +859,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             recipients.push(recipient);
         }
         if entry.is_none() {
-            self.route_unicast(
-                recipients,
-                encode(&message)?,
-                OutboundKind::Heartbeat,
-                1,
-                None,
-            )?;
+            self.route_unicast(recipients, encode(&message)?, OutboundKind::Heartbeat, None)?;
             recipients.clear();
             return Ok(());
         }
@@ -886,16 +895,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         });
         match route {
             AppendRoute::Peers(peers) => {
-                self.route_unicast(&peers, frame, OutboundKind::Append, entries, None)
+                self.route_unicast(&peers, frame, OutboundKind::Append, None)
             }
             AppendRoute::Repair(peer) => {
-                self.route_unicast(&[peer], frame, OutboundKind::GapRepair, entries, range)
+                self.route_unicast(&[peer], frame, OutboundKind::GapRepair, range)
             }
             AppendRoute::Group(group, kind) => self.enqueue_packet_with_range(
                 group,
                 frame,
                 kind,
-                entries * self.peers.len(),
                 range.filter(|_| {
                     kind == OutboundKind::GapRepair || kind == OutboundKind::MulticastLive
                 }),
@@ -908,7 +916,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         recipients: &[NodeId],
         frame: Frame,
         kind: OutboundKind,
-        entries: usize,
         repair: Option<AppendRange>,
     ) -> Result<(), RuntimeError> {
         let Some((&last, others)) = recipients.split_last() else {
@@ -916,9 +923,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         for &recipient in others {
             let destination = self.peer_address(recipient)?;
-            self.enqueue_packet_with_range(destination, frame.clone(), kind, entries, repair)?;
+            self.enqueue_packet_with_range(destination, frame.clone(), kind, repair)?;
         }
-        self.enqueue_packet_with_range(self.peer_address(last)?, frame, kind, entries, repair)
+        self.enqueue_packet_with_range(self.peer_address(last)?, frame, kind, repair)
     }
 
     fn queue_planned_append(
@@ -1000,7 +1007,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 return Ok(());
             }
             let observe = self.telemetry.enabled();
-            let (mut sent_bytes, mut logical_deliveries) = (0, 0);
+            let mut sent_bytes = 0;
             let (mut live_bytes, mut gap_bytes, mut replay_bytes) = (0, 0, 0);
             let mut udp_repair_bytes = 0;
             let mut oldest = None::<Instant>;
@@ -1008,7 +1015,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 let bytes = outbound.frame.len();
                 sent_bytes += bytes;
                 if observe {
-                    logical_deliveries += outbound.logical_deliveries;
                     if let Some(queued_at) = outbound.queued_at {
                         oldest = Some(oldest.map_or(queued_at, |time| time.min(queued_at)));
                     }
@@ -1035,15 +1041,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
             }
             if !sending_urgent && let Some(pacing) = &mut self.udp_pacing {
-                if observe && self.outbound.len() > sent {
-                    self.telemetry
-                        .paced_send_lateness(now.saturating_duration_since(pacing.next_send));
-                }
                 let repairs = sent.min(self.priority_repair_outbound);
                 self.priority_repair_outbound -= repairs;
-                if repairs != 0 {
-                    self.telemetry.priority_repairs_sent(repairs);
-                }
                 if repairs < sent {
                     pacing.priority_repairs_sent = 0;
                 } else {
@@ -1060,8 +1059,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 .outbound_bytes
                 .checked_sub(sent_bytes)
                 .expect("outbound byte accounting remains consistent");
-            self.telemetry
-                .datagrams_sent(sent, logical_deliveries, sent_bytes);
+            self.telemetry.handoff(sent, sent_bytes);
             if self.udp_pacing.is_some() && !sending_urgent {
                 break;
             }
@@ -1117,9 +1115,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         destination: SocketAddr,
         frame: Frame,
         kind: OutboundKind,
-        logical_deliveries: usize,
     ) -> Result<(), RuntimeError> {
-        self.enqueue_packet_with_range(destination, frame, kind, logical_deliveries, None)
+        self.enqueue_packet_with_range(destination, frame, kind, None)
     }
 
     fn enqueue_packet_with_range(
@@ -1127,7 +1124,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         destination: SocketAddr,
         frame: Frame,
         kind: OutboundKind,
-        logical_deliveries: usize,
         append_range: Option<AppendRange>,
     ) -> Result<(), RuntimeError> {
         let heartbeat = kind.is_heartbeat();
@@ -1180,7 +1176,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 )));
             }
             existing.frame = frame;
-            existing.logical_deliveries = logical_deliveries;
             existing.queued_at = queued_at;
             self.outbound_bytes = next_bytes;
             return Ok(());
@@ -1198,7 +1193,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             destination,
             frame,
             kind,
-            logical_deliveries,
             queued_at,
             append_range,
         };
@@ -1262,7 +1256,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.peer_durable_match(peer, index);
             }
         }
-        self.telemetry.outbound_queue(self.outbound_bytes);
+        self.telemetry.queue_charge(
+            Outbound::queued_bytes(self.outbound_bytes, self.outbound.len()),
+            self.storage.pending_bytes(),
+        );
     }
 
     fn reset_election_timer(&mut self, now: Instant) {
@@ -1450,7 +1447,7 @@ mod tests {
             let frame: Frame = vec![0; size].into();
             for _ in 0..fits {
                 runtime
-                    .enqueue_packet(destination, frame.clone(), OutboundKind::Append, 1)
+                    .enqueue_packet(destination, frame.clone(), OutboundKind::Append)
                     .unwrap();
             }
             runtime.flush_outbound().unwrap();
@@ -1458,7 +1455,7 @@ mod tests {
             assert_eq!(runtime.outbound_bytes, fits * size);
             assert!(
                 runtime
-                    .enqueue_packet(destination, frame, OutboundKind::Append, 1)
+                    .enqueue_packet(destination, frame, OutboundKind::Append)
                     .unwrap_err()
                     .to_string()
                     .contains("outbound byte limit exceeded")
@@ -1475,18 +1472,18 @@ mod tests {
         let bulk = slots - PACED_SEND_BATCH - PACED_PRIORITY_REPAIRS;
         for _ in 0..=bulk {
             runtime
-                .enqueue_packet(destination, frame.clone(), OutboundKind::Append, 1)
+                .enqueue_packet(destination, frame.clone(), OutboundKind::Append)
                 .unwrap();
         }
         assert_eq!(runtime.outbound.len(), bulk);
         for _ in 0..PACED_PRIORITY_REPAIRS {
             runtime
-                .enqueue_packet(destination, frame.clone(), OutboundKind::GapRepair, 1)
+                .enqueue_packet(destination, frame.clone(), OutboundKind::GapRepair)
                 .unwrap();
         }
         for _ in 0..PACED_SEND_BATCH {
             runtime
-                .enqueue_packet(destination, frame.clone(), OutboundKind::Control, 1)
+                .enqueue_packet(destination, frame.clone(), OutboundKind::Control)
                 .unwrap();
         }
         assert_eq!(runtime.outbound.len(), slots);
@@ -1501,7 +1498,7 @@ mod tests {
         let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 2 });
         for size in [10, 20, 30] {
             runtime
-                .enqueue_packet(destination, vec![0; size].into(), OutboundKind::Append, 1)
+                .enqueue_packet(destination, vec![0; size].into(), OutboundKind::Append)
                 .unwrap();
         }
 
@@ -1520,7 +1517,7 @@ mod tests {
         let mut runtime = runtime(sender).with_udp_pacing(1000u32.try_into().unwrap());
         for _ in 0..=PACED_SEND_BATCH {
             runtime
-                .enqueue_packet(destination, vec![1; 1024].into(), OutboundKind::Append, 1)
+                .enqueue_packet(destination, vec![1; 1024].into(), OutboundKind::Append)
                 .unwrap();
         }
         runtime.flush_outbound().unwrap();
@@ -1529,7 +1526,7 @@ mod tests {
 
         runtime.udp_pacing.as_mut().unwrap().next_send = Instant::now() + Duration::from_secs(60);
         runtime
-            .enqueue_packet(destination, vec![2].into(), OutboundKind::Control, 1)
+            .enqueue_packet(destination, vec![2].into(), OutboundKind::Control)
             .unwrap();
         runtime.flush_outbound().unwrap();
         assert_eq!(network.pending().len(), PACED_SEND_BATCH + 1);
@@ -1586,11 +1583,11 @@ mod tests {
         let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 1 })
             .with_udp_pacing(1000u32.try_into().unwrap());
         runtime
-            .enqueue_packet(destination, vec![1].into(), OutboundKind::Append, 1)
+            .enqueue_packet(destination, vec![1].into(), OutboundKind::Append)
             .unwrap();
         for _ in 0..PACED_PRIORITY_REPAIRS {
             runtime
-                .enqueue_packet(destination, vec![2].into(), OutboundKind::GapRepair, 1)
+                .enqueue_packet(destination, vec![2].into(), OutboundKind::GapRepair)
                 .unwrap();
         }
         assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS);
@@ -1598,7 +1595,7 @@ mod tests {
         runtime.flush_outbound().unwrap();
         assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS - 1);
         runtime
-            .enqueue_packet(destination, vec![3].into(), OutboundKind::GapRepair, 1)
+            .enqueue_packet(destination, vec![3].into(), OutboundKind::GapRepair)
             .unwrap();
         assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS - 1);
         assert_eq!(
@@ -1619,7 +1616,7 @@ mod tests {
             (4, OutboundKind::Append),
         ] {
             runtime
-                .enqueue_packet(destination, vec![value].into(), kind, 1)
+                .enqueue_packet(destination, vec![value].into(), kind)
                 .unwrap();
         }
         assert_eq!(runtime.urgent_outbound, 2);
@@ -1649,23 +1646,23 @@ mod tests {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
         let mut runtime = runtime(BLOCKED);
         runtime
-            .enqueue_packet(destination, vec![1; 64].into(), OutboundKind::Heartbeat, 1)
+            .enqueue_packet(destination, vec![1; 64].into(), OutboundKind::Heartbeat)
             .unwrap();
         runtime
-            .enqueue_packet(destination, vec![2; 72].into(), OutboundKind::Heartbeat, 1)
+            .enqueue_packet(destination, vec![2; 72].into(), OutboundKind::Heartbeat)
             .unwrap();
         assert_eq!(runtime.outbound.len(), 1);
         assert_eq!(runtime.outbound_bytes, 72);
         assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 2);
 
         runtime
-            .enqueue_packet(destination, vec![3; 84].into(), OutboundKind::Append, 1)
+            .enqueue_packet(destination, vec![3; 84].into(), OutboundKind::Append)
             .unwrap();
         runtime
-            .enqueue_packet(destination, vec![4; 64].into(), OutboundKind::Heartbeat, 1)
+            .enqueue_packet(destination, vec![4; 64].into(), OutboundKind::Heartbeat)
             .unwrap();
         runtime
-            .enqueue_packet(destination, vec![5; 64].into(), OutboundKind::Append, 1)
+            .enqueue_packet(destination, vec![5; 64].into(), OutboundKind::Append)
             .unwrap();
 
         assert_eq!(runtime.outbound.len(), 4);
@@ -1737,7 +1734,10 @@ mod tests {
             runtime
                 .outbound
                 .iter()
-                .all(|item| item.logical_deliveries == 1)
+                .zip(runtime.peers.values())
+                .all(|(item, peer)| {
+                    item.destination == *peer && protocol::decode(item.frame.clone()).is_ok()
+                })
         );
         let frames = runtime
             .outbound
@@ -1748,7 +1748,7 @@ mod tests {
     }
 
     #[test]
-    fn contiguous_appends_share_packets_and_keep_logical_delivery_counts() {
+    fn contiguous_appends_share_packets_without_dropping_entries() {
         let mut runtime = fanout_runtime(None);
         let effects = (1..=50)
             .flat_map(|index| {
@@ -1769,16 +1769,7 @@ mod tests {
         runtime.execute_effects(effects).unwrap();
 
         assert_eq!(runtime.outbound.len(), 6);
-        assert_eq!(
-            runtime
-                .outbound
-                .iter()
-                .map(|item| item.logical_deliveries)
-                .sum::<usize>(),
-            150
-        );
         for (packet, count) in runtime.outbound.iter().zip([41, 41, 41, 9, 9, 9]) {
-            assert_eq!(packet.logical_deliveries, count);
             assert_eq!(
                 protocol::decode_packet(packet.frame.clone())
                     .unwrap()
@@ -1802,7 +1793,7 @@ mod tests {
         assert_eq!(runtime.outbound.len(), 1);
         let item = runtime.outbound.front().unwrap();
         assert_eq!(item.destination, group);
-        assert_eq!(item.logical_deliveries, 3);
+        assert_eq!(protocol::decode(item.frame.clone()).unwrap(), append(1));
     }
 
     #[test]
@@ -1825,12 +1816,12 @@ mod tests {
         let repair = runtime.outbound.front().unwrap();
         assert_eq!(repair.destination, group);
         assert!(repair.kind == OutboundKind::GapRepair);
-        assert_eq!(repair.logical_deliveries, 3);
+        assert_eq!(protocol::decode(repair.frame.clone()).unwrap(), append(1));
         assert!(repair.append_range.is_some());
         let directed = &runtime.outbound[1];
         assert_eq!(directed.destination, runtime.peers[&2]);
         assert!(directed.directed_repair());
-        assert_eq!(directed.logical_deliveries, 1);
+        assert_eq!(protocol::decode(directed.frame.clone()).unwrap(), append(2));
         assert!(directed.append_range.is_some());
     }
 
@@ -1861,6 +1852,7 @@ mod tests {
             last_log_index: 0,
             last_log_term: 0,
         };
+        let frame = protocol::encode(&vote).unwrap();
         let mut runtime = fanout_runtime(Some(group));
 
         runtime
@@ -1874,11 +1866,6 @@ mod tests {
                 .iter()
                 .all(|item| !item.destination.ip().is_multicast())
         );
-        assert!(
-            runtime
-                .outbound
-                .iter()
-                .all(|item| item.logical_deliveries == 1)
-        );
+        assert!(runtime.outbound.iter().all(|item| item.frame == frame));
     }
 }

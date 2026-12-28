@@ -44,7 +44,7 @@
       "fieldConfig": {"defaults": {"unit": "Bps", "min": 0, "custom": {"fillOpacity": 10}}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_network_frame_bytes_sent_total{job=\"$job\"}[$window])"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_network_handoff_bytes_total{job=\"$job\"}[$window])"}
       ]
     },
     {
@@ -77,31 +77,30 @@
       "fieldConfig": {"defaults": {"unit": "ms", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "{{instance}} p50", "expr": "histogram_quantile(0.50, sum by(instance, le) (rate(skiff_wal_sync_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"},
-        {"refId": "B", "legendFormat": "{{instance}} p99", "expr": "histogram_quantile(0.99, sum by(instance, le) (rate(skiff_wal_sync_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"}
+        {"refId": "A", "legendFormat": "{{instance}} p50", "expr": "histogram_quantile(0.50, sum by(instance, le) (rate(skiff_wal_phase_duration_nanoseconds_bucket{job=\"$job\",phase=\"checkpoint\"}[$window]))) / 1e6"},
+        {"refId": "B", "legendFormat": "{{instance}} p99", "expr": "histogram_quantile(0.99, sum by(instance, le) (rate(skiff_wal_phase_duration_nanoseconds_bucket{job=\"$job\",phase=\"checkpoint\"}[$window]))) / 1e6"}
       ]
     },
     {
-      "id": 6, "title": "Frame handoffs and intended deliveries", "type": "timeseries",
-      "description": "Frames retired by the runtime and the peer deliveries they represent. A batched multicast frame can represent several entries for several peers.",
+      "id": 6, "title": "Frame handoffs", "type": "timeseries",
+      "description": "Frames retired by the runtime after handing them to the transport. One batched multicast frame may carry many entries to multiple peers.",
       "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "fieldConfig": {"defaults": {"unit": "cps", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "{{instance}} physical", "expr": "rate(skiff_network_datagrams_sent_total{job=\"$job\"}[$window])"},
-        {"refId": "B", "legendFormat": "{{instance}} logical", "expr": "rate(skiff_network_logical_deliveries_sent_total{job=\"$job\"}[$window])"}
+        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "rate(skiff_network_handoff_frames_total{job=\"$job\"}[$window])"}
       ]
     },
     {
-      "id": 7, "title": "Outbound queue", "type": "timeseries",
-      "description": "Encoded bytes waiting in the runtime queue. This does not include data already handed to the kernel or buffered inside the TCP transport.",
+      "id": 7, "title": "Admission queue charges", "type": "timeseries",
+      "description": "Bytes charged to each admission limit. Outbound includes runtime frame descriptors and payload per destination. WAL charges encoded records until the reactor takes the completion.",
       "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "fieldConfig": {"defaults": {"unit": "bytes", "min": 0, "custom": {"fillOpacity": 10}}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "Voter {{instance}}", "expr": "skiff_network_outbound_queued_bytes{job=\"$job\"}"}
+        {"refId": "A", "legendFormat": "{{instance}} {{queue}}", "expr": "skiff_queue_charge_bytes{job=\"$job\"}"}
       ]
     },
     {
@@ -116,26 +115,26 @@
       ]
     },
     {
-      "id": 9, "title": "Sender drops and priority repairs", "type": "timeseries",
-      "description": "Counts over the selected window: datagrams discarded by the paced sender queue and gap repairs given priority. Does not count kernel receive-buffer drops or all retry traffic.",
+      "id": 9, "title": "Sender drops and rejected input", "type": "timeseries",
+      "description": "Paced-queue drops and rejected input by reason. Input counts datagrams or entries depending on the reason. Neither counter measures interface drops.",
       "gridPos": {"x": 8, "y": 24, "w": 8, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
         {"refId": "A", "legendFormat": "{{instance}} sender drops", "expr": "increase(skiff_network_paced_queue_drops_total{job=\"$job\"}[$window])"},
-        {"refId": "B", "legendFormat": "{{instance}} priority repairs", "expr": "increase(skiff_network_gap_repairs_priority_sent_total{job=\"$job\"}[$window])"}
+        {"refId": "B", "legendFormat": "{{instance}} {{reason}}", "expr": "increase(skiff_replication_input_rejected_total{job=\"$job\"}[$window])"}
       ]
     },
     {
-      "id": 10, "title": "Receive waiting on storage", "type": "timeseries",
-      "description": "Fraction of wall time spent in timed storage polls while Raft delivery was gated, broken down by reason. No series means no waits of that reason were recorded.",
+      "id": 10, "title": "WAL phase latency", "type": "timeseries",
+      "description": "p99 for each WAL phase. Checkpoint time is part of append-group time; the phase percentiles are not additive.",
       "gridPos": {"x": 16, "y": 24, "w": 8, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
-      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0}},
+      "fieldConfig": {"defaults": {"unit": "ms", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "{{instance}} {{reason}}", "expr": "rate(skiff_network_receive_storage_blocked_nanoseconds_total{job=\"$job\"}[$window]) / 1e9"}
+        {"refId": "A", "legendFormat": "{{instance}} {{phase}}", "expr": "histogram_quantile(0.99, sum by(instance, phase, le) (rate(skiff_wal_phase_duration_nanoseconds_bucket{job=\"$job\"}[$window]))) / 1e6"}
       ]
     },
     {

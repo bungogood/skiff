@@ -61,10 +61,10 @@ containment results are in Skiff commit `eb7aad8`.
    containment, capture on an uplink connected to an external host (or on a
    mirror of that port) and confirm that no VLAN 20 probes leave the board.
 4. Run Skiff first with `udp-unicast` on those addresses, then with
-   `udp-multicast` in fresh data dirs. For each run, verify that all four nodes
-   report the same term, one leader, and `commit_index=1 applied_index=1`
-   after a single proposal. On the VLAN interface, capture
-   `udp port 9400` to check for group-destined appends and unicast vote
+   `udp-multicast` in fresh data dirs. Verify a write and read through the
+   leader in each run. To verify apply on all four voters, check each voter's
+   apply index through the embedding application's metrics. On the VLAN
+   interface, capture `udp port 9400` to check for group-destined appends and unicast vote
    traffic and append responses.
 
 For step 3, run this on `tpn2`–`tpn4` before sending, substituting each node's
@@ -129,5 +129,5 @@ address = "10.20.0.4:9400"
 ```
 
 ```sh
-./distributed_kv -c node-1.toml -l 127.0.0.1:6401
+./distributed-kv -c node-1.toml -l 127.0.0.1:6401
 ```
