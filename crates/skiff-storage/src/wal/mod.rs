@@ -1,4 +1,5 @@
 pub(crate) mod format;
+mod head;
 pub(crate) mod history;
 mod segment;
 mod truncate;
@@ -56,13 +57,14 @@ impl SegmentedWal {
     /// Returns an error when configuration is invalid, storage operations fail,
     /// or an existing segment fails format, checksum, or continuity validation.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
-        Ok(Self::open_scanned(directory.as_ref(), config, None, |_, _| Ok(()))?.0)
+        Ok(Self::open_scanned(directory.as_ref(), config, None, false, |_, _| Ok(()))?.0)
     }
 
     pub(crate) fn open_scanned<T>(
         directory: &Path,
         config: Config,
         scan: Option<RecoveryScan>,
+        require_head: bool,
         validate: impl FnOnce(&Self, Option<ScannedLog>) -> Result<T, Error>,
     ) -> Result<(Self, T), Error> {
         let config = config.validate()?;
@@ -70,11 +72,32 @@ impl SegmentedWal {
         fs::create_dir_all(&directory)?;
         let lock_file = acquire_lock(&directory, "writer.lock")?;
         sync_directory(&directory)?;
-        truncate::resume(&directory)?;
+        let expected_head = head::read(&directory, require_head)?;
+        let cut = truncate::resume(&directory)?;
 
         let mut segment_paths = segment::committed(&directory)?;
         segment_paths.sort_by_key(|(id, _)| *id);
+        let expected_head = cut.or(expected_head);
+        let last_segment = segment_paths.last().map(|(id, _)| *id);
+        if let Some(expected) = expected_head
+            && !last_segment.is_some_and(|id| id == expected || expected.checked_add(1) == Some(id))
+        {
+            return Err(Error::corruption(
+                &directory,
+                0,
+                "WAL head segment is missing or unexpected",
+            ));
+        }
         let (active, index, scanned) = recover_index(&directory, config, &segment_paths, scan)?;
+        if expected_head != Some(active.id)
+            && (active.generation != 0 || expected_head.is_none() && active.id != 0)
+        {
+            return Err(Error::corruption(
+                &directory,
+                0,
+                "WAL contains entries beyond its published head segment",
+            ));
+        }
         let last_index = index.last;
         let mut wal = Self {
             _lock_file: lock_file,
@@ -94,6 +117,9 @@ impl SegmentedWal {
         let validated = validate(&wal, scanned)?;
         if !segment_paths.is_empty() {
             segment::stabilize(&mut wal.active.file, wal.active.generation)?;
+        }
+        if expected_head != Some(wal.active.id) {
+            head::publish(&wal.directory, wal.active.id)?;
         }
         wal.maybe_prepare_next();
         Ok((wal, validated))
@@ -317,6 +343,9 @@ impl SegmentedWal {
             first_index,
             self.config.segment_bytes,
         )?;
+        // An activated segment can be recovered empty after a crash. Publish
+        // its ID before any append can make it necessary for recovery.
+        head::publish(&self.directory, self.active.id)?;
         let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
         index.end.segment = self.active.id;
         index.end.offset = self.active.write_offset;
@@ -558,8 +587,10 @@ mod tests {
             voted_for: None,
         });
         let (wal, scanned) =
-            SegmentedWal::open_scanned(dir.path(), config(), Some(scan), |_, scanned| Ok(scanned))
-                .unwrap();
+            SegmentedWal::open_scanned(dir.path(), config(), Some(scan), false, |_, scanned| {
+                Ok(scanned)
+            })
+            .unwrap();
         let (scan, recovered_tail) = scanned.unwrap();
         let node = Node::recover_from_scan(
             1,
@@ -573,6 +604,24 @@ mod tests {
         assert_eq!(node.durable_index(), 1);
         assert_eq!(node.log(), &[tail]);
         assert_eq!(node.take_history_read_stats().pages_loaded, 0);
+    }
+
+    #[test]
+    fn recovery_finishes_head_publication_for_an_empty_rotated_segment() {
+        let dir = tempdir().unwrap();
+        let config = config();
+        let mut wal = SegmentedWal::open(dir.path(), config).unwrap();
+        wal.append_batch(&[entry(1, 1)]).unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+
+        let prepared = segment::prepare(dir.path(), config.segment_bytes, 1).unwrap();
+        drop(segment::activate(prepared, dir.path(), 2, config.segment_bytes).unwrap());
+        assert_eq!(head::read(dir.path(), true).unwrap(), Some(0));
+
+        let wal = SegmentedWal::open(dir.path(), config).unwrap();
+        assert_eq!(wal.durable_index(), 1);
+        assert_eq!(head::read(dir.path(), true).unwrap(), Some(1));
     }
 
     #[test]

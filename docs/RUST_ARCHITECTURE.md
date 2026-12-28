@@ -24,8 +24,9 @@ ordinary persistence effect queue.
 - The WAL syncs records and an alternate checkpoint together. Recovery validates
   the physically selected prefix, including terms and record checksums, before
   making that checkpoint stable. An incomplete newest batch can expose the
-  older valid prefix. Truncation intents finish an interrupted cut before
-  reusing the suffix; missing or unsupported segments fail startup.
+  older valid prefix. The durable WAL head detects a missing published tail
+  segment. A truncation intent updates the head before reusing the suffix.
+  This does not detect a rollback of the whole directory to an older copy.
 - The log keeps a hot tail and sparse disk positions rather than materializing
   the full WAL at startup. Apply is in order and has an independent completion
   watermark. A restarted application begins with empty state; a new committed
@@ -34,7 +35,7 @@ ordinary persistence effect queue.
 
 ## Transport
 
-V8 frames use CRC32C and bounded append batches. UDP delivers a frame per
+V9 frames use CRC32C and bounded append batches. UDP delivers a frame per
 datagram; TCP adds a two-byte length. Each new command is one `SP1` entry:
 LZ4 when smaller, otherwise raw. Replication and the WAL use the same payload
 bytes. Encoding a wire frame and writing a WAL record are separate copies;
@@ -57,10 +58,12 @@ DPDK are opt-in Linux receive paths; see [setup and evidence](KERNEL_BYPASS.md).
 Use `NodeConfig::new(id, bind, data_dir, peers)` for default UDP unicast, or
 `NodeConfig::from_toml_file(path)` for deployment settings. Relative paths
 from TOML are resolved from its directory. Unknown keys fail startup.
-`Voter::start(config, application_id, apply)` opens
-`data_dir/applications/<application_id>` and returns a voter and its client.
-All peers need the same application format and frame limit. A new
-application ID selects a new WAL; it does not migrate old data.
+Run `Voter::bootstrap(&config, application_id)` once for a new voter.
+`Voter::start(config, application_id, apply)` reopens
+`data_dir/applications/<application_id>` and checks its voter, membership,
+and application IDs. All peers need the same application format and frame
+limit. Never bootstrap to replace lost voter storage. Older development
+directories are unsupported; start a fresh cluster in new directories.
 
 `Client::execute` returns the local application result after commit and apply.
 `NotLeader`, `Busy`, and `Unavailable` are pre-admission failures;

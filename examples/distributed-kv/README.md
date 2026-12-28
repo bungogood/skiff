@@ -6,13 +6,16 @@ agreement and persists their logs. No Redis server is needed.
 
 ## Run three voters
 
-From the repository root, with Rust and `redis-cli` installed and at least
+From the repository root in Bash, with Rust and `redis-cli` installed and at least
 3 GiB free for the WALs:
 
 ```sh
 cargo build --locked -p distributed-kv
 demo=$(mktemp -d)
 cp examples/distributed-kv/node-*.toml "$demo/"
+for i in 1 2 3; do
+  target/debug/distributed-kv -c "$demo/node-$i.toml" --init
+done
 pids=
 for i in 1 2 3; do
   target/debug/distributed-kv \
@@ -27,7 +30,8 @@ Try `PING`, `SET color blue`, `GET color`, and `DEL color`. If you get
 `6401`, `6402`, or `6403`. `GET` also goes through Raft so an isolated former
 leader cannot serve a stale value. Exit `redis-cli` and run `kill $pids`
 to stop the processes. Reuse the same configs to replay their state on
-restart, or use a fresh directory for a clean run.
+restart, skipping `--init`. Use fresh directories for older development
+builds or for a clean run.
 
 ## See the metrics
 
@@ -54,10 +58,11 @@ OTLP endpoint configured, the demo does not start an exporter.
 
 ## Adapt it to your application
 
-Start with [src/main.rs](src/main.rs). The example has three application
-pieces: the RESP request handler, the command encoder, and the deterministic
-`apply` callback. `Voter::start` binds that callback to a local WAL
-namespace. `Client::execute` returns the callback's typed reply after commit
+Start with [src/kv.rs](src/kv.rs) for the replicated command format,
+deterministic apply, and typed reply. [src/main.rs](src/main.rs) translates
+between that interface and RESP. `Voter::bootstrap` creates storage once;
+`Voter::start` reopens it with your callback. `Client::execute` returns the
+typed reply after commit
 and local apply; if the outcome is unknown, retry only when the operation
 is safe to repeat.
 

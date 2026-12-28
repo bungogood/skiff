@@ -19,6 +19,13 @@ and rejects duplicates. The output reports p50/p95/p99 client latency, the
 total user bytes applied on each voter, and elapsed time through the last
 observed apply. It does not measure saturation, RESP overhead, or NIC rate.
 
+## Published measurements
+
+This loopback run is a smoke test. New published performance results use
+three Vultr bare-metal Linux hosts, one disk-backed voter per host, and a
+private network. See the [measurement plan](../../TODO.md#3-produce-publishable-performance-evidence)
+for the comparison and required run artifacts.
+
 ## Historical runs
 
 The [retired transport-capacity runner](https://github.com/bungogood/skiff/blob/ed55d641267474401f4ad2ab4b03a3796e0f8cb3/examples/benchmarks/README.md)

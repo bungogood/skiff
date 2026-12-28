@@ -58,6 +58,7 @@ fn start(path: &Path, operations: usize, width: usize) -> Result<LedgerVoter, Er
     let progress = Arc::clone(&applied);
     let mut seen = vec![false; operations];
     let config = NodeConfig::from_toml_file(path)?;
+    Voter::bootstrap(&config, "bench-ledger-v1")?;
     let (node, client) = Voter::start(config, "bench-ledger-v1", move |command| {
         // Commit a warm-up marker before timing.
         if command.is_empty() {

@@ -2,40 +2,92 @@
 
 ## Release candidate
 
-`1.0.0-rc.1` targets fixed-membership, disk-backed voters running one
-application through `Voter` and `Client`. Wire v9 prefixes each batched
-command with its length; upgrade voters together. Existing WALs use the same
-format.
+`1.0.0-rc.1` targets a fixed-membership, disk-backed Raft library. Applications
+own command encoding, deterministic apply, replies, and metrics export.
+Upgrade voters together for wire v9. The WAL record format is unchanged;
+older development directories are unsupported.
 
-- [ ] Validate the candidate on macOS and Linux from a clean checkout, build
-  the Linux AArch64 node, and verify workspace packages and a separate
-  embedding crate. Keep the Git revision and tested toolchain with results.
-- [ ] Exercise real Linux crash boundaries around term/vote sync, checkpoint
-  publication, rotation, and suffix cuts. Establish exactly what survives
-  before making a stable durability claim.
-- [ ] Run three private hosts through exact apply, follower loss/repair,
-  restart, and leader failover on the candidate. Retest pinned TCP TLS and
-  UDP DTLS; separate copy-mode bypass from Turing hardware zero-copy.
-- [ ] Pin client fault behavior: no reply before commit and local apply,
-  no stale read from a minority, no misrouted reply after a log replacement,
-  and clear handling of unknown outcomes. Verify shutdown/reopen and replay.
+### 1. Fix the contracts and make the code reviewable
 
-## After the candidate
+- [x] Separate explicit first boot from reopening a voter. Bind storage to its
+  voter, membership, and application namespace. Make fresh directory creation
+  durable and define what missing or rolled-back storage can be detected.
+  Cover a missing last segment and the wrong voter directory.
+- [x] Route follower append admission through the same core transition and
+  effect interpreter as other received messages.
+- [ ] Apply the same rule to leader proposal, replication fanout, and outbound
+  backpressure: one owner for each decision, with no duplicate fast path
+  unless the bare-metal measurements justify it.
+- [ ] Yield between replay batches; isolate or account for blocking cold reads
+  and application callbacks. Verify that a stalled WAL or outbound queue does
+  not starve safe control work. Define when an idle restarted voter is ready
+  and how a current-term barrier establishes replay without client traffic.
+- [ ] Keep each change small enough for one maintainer to review. A reader
+  should be able to follow admission → WAL → commit → apply, or one recovery
+  path, without reconstructing side effects across unrelated modules. Prefer
+  deleting duplicate paths to moving code into more files. Keep the 2,000-line
+  Rust reduction goal as a like-for-like comparison against `ed55d64`; report
+  production and test/example changes separately. Preserve fault coverage,
+  comment the invariants, and drop compatibility paths for development formats.
 
-- Connect actual Rust acceptance, WAL publication, and quorum selection to
-  exact prefix evidence, then prove election preservation. Pin extraction
-  in CI and mutate callers as well as predicates. See the
-  [proof boundary](docs/RUST_ARCHITECTURE.md#lean-verification).
-- Bound replay, cold WAL reads, and outbound work so they cannot starve
-  elections or control traffic. Add a current-term barrier for idle restart.
-- Keep WAL vector batches for the candidate. On macOS, a preallocated SPSC
-  ring improved 32-write in-memory handoff latency but did not consistently
-  lower durable client p99 across three loopback disk voters. Revisit with a
-  matched Linux workload if profiling points to the handoff.
-- Drive matched fixed offers from the [application benchmark](examples/benchmarks/README.md).
-  Separate compression, admission lag, repair, and full-voter drain. Measure
-  interface and WAL bytes and CPU before adding more fast paths.
-- Bound durable history with snapshots and safe reclamation; treat membership
-  changes as a separate feature.
+### 2. Verify the public contract
 
-[Previous roadmap and experiments](https://github.com/bungogood/skiff/blob/ed55d64/TODO.md)
+- [ ] From a clean Linux checkout, run workspace checks and Lean verification,
+  build the AArch64 node, verify the packages, and run a separate embedding
+  crate. Add a small Ubuntu CI smoke for the documented KV and ledger commands.
+- [ ] Exercise Linux crash boundaries at term/vote sync, checkpoint publication,
+  rotation, and suffix cuts. Separate process kills from simulated or actual
+  storage loss. Check exact acknowledged contents and votes after reopen.
+- [ ] On three disk voters, verify follower loss and repair, leader failover,
+  minority read rejection, full restart, and exact ordered apply. Confirm no
+  reply before local apply or to a replaced entry. Document `OutcomeUnknown`
+  and demonstrate safe application-level retry after a lost reply. Retest
+  the supported TCP TLS and UDP DTLS paths.
+
+### 3. Produce publishable performance evidence
+
+All new published performance numbers come from **three Vultr bare-metal
+Linux hosts in one region**, with one disk-backed voter per host and workload
+traffic on a private network. Local runs are for smoke tests and debugging;
+older VM, loopback, and lab measurements remain historical.
+
+- [ ] Preflight the exact Vultr network attachment: verify one multicast send
+  reaches both followers, record the private interfaces and MTU, and confirm
+  failover on that network before starting paid measurement runs.
+- [ ] Keep the closed-loop [ledger smoke](examples/benchmarks/README.md).
+  Drive scheduled arrivals independently of replies for the cluster benchmark.
+  Compare kernel UDP unicast and multicast first, at matched offers with the
+  same WAL policy, payload sizes, and entropy. Separate compressible and
+  pseudorandom inputs, sparse latency and sustained load, and clean and
+  follower-loss runs. Keep saturation and profiled runs separately labeled.
+- [ ] Verify exact ordered apply on all three voters. Publish scheduled,
+  admitted, replied, failed/unknown, and applied counts; client latency
+  distributions with sample counts; slowest-voter goodput, repair and drain;
+  and CPU including polling cores. Report user, encoded, WAL, and interface
+  bytes separately. Save the SHA, commands, configs, payload seed, hardware,
+  kernel, network/storage settings, telemetry settings, and raw results.
+
+### 4. Make the public repo easy to assess
+
+- [ ] Keep the README to one page: the design, a runnable example, and links to
+  correctness and reproducible results. Fix the wire-version and proof-link
+  drift. State the fixed-membership and log-growth limits, and distinguish
+  checked Rust helpers, conditional theorems, and open refinement.
+- [ ] Give the KV demo a short failover/repair walkthrough with expected output
+  and reliable cleanup. State its connection limits and separate local `PING`
+  from a committed request. Tag the candidate with its validation record and
+  a pinned dependency example.
+
+## Deferred
+
+- Complete the reachable-Rust proof linking append admission, WAL publication
+  and quorum evidence to later elections. Keep the
+  [proof boundary](docs/RUST_ARCHITECTURE.md#lean-verification) current.
+- Keep vector-batch WAL handoff. Revisit SPSC or bypass tuning only if the
+  Vultr baseline identifies a bottleneck. Qualify AF_XDP copy, strict
+  zero-copy, and DPDK separately on supported hardware before comparing
+  them with kernel UDP at equal load and correctness.
+- Add snapshots and safe WAL reclamation only when needed for bounded
+  durable history. Membership changes are separate work.
+
+[Historical roadmap and experiments](https://github.com/bungogood/skiff/blob/ed55d64/TODO.md)

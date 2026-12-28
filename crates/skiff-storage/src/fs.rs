@@ -1,5 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -89,4 +89,13 @@ pub(crate) fn preallocate(file: &File, capacity: u64) -> io::Result<()> {
 
 pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     File::open(directory)?.sync_all()
+}
+
+pub(crate) fn publish_file(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let prep = directory.join(format!("{name}.prep"));
+    let mut file = File::create(&prep)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(prep, directory.join(name))?;
+    sync_directory(directory)
 }

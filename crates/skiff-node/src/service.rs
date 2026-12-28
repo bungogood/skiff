@@ -116,11 +116,28 @@ pub struct Voter {
 }
 
 impl Voter {
-    /// Open one disk voter on a dedicated thread and return its only client.
+    /// Initialize storage for a new voter without starting it.
     ///
-    /// `application_id` selects a WAL namespace. Use the same ID and frame
-    /// limit across peers. Changing
-    /// IDs selects new storage; it does not migrate application commands.
+    /// Never bootstrap an existing voter to replace lost or damaged storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid configuration or initialized storage.
+    pub fn bootstrap(config: &NodeConfig, application_id: &str) -> Result<(), VoterError> {
+        validate_storage_config(config, application_id)?;
+        disk::open_storage(
+            config,
+            application_id,
+            skiff_storage::VoterStorage::Bootstrap,
+        )?;
+        Ok(())
+    }
+
+    /// Open one initialized disk voter on a dedicated thread and return its only client.
+    ///
+    /// Use the same application ID and frame limit across peers. Startup
+    /// requires storage created by [`Self::bootstrap`] with matching voter,
+    /// peer, and application IDs.
     ///
     /// All peers run the same deterministic, replay-safe callback against
     /// initially empty application state. After restart, the first committed
@@ -137,15 +154,8 @@ impl Voter {
         application_id: &str,
         apply: impl FnMut(&[u8]) -> io::Result<R> + Send + 'static,
     ) -> Result<(Self, Client<R>), VoterError> {
-        if !(1..=64).contains(&application_id.len())
-            || !application_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
-            return Err("invalid application ID".into());
-        }
-        config.validate()?;
-        let wal = config.data_dir.join("applications").join(application_id);
+        validate_storage_config(&config, application_id)?;
+        let application_id = application_id.to_owned();
         let command_limit =
             payload::max_command_bytes(config.append_frame_bytes() - APPEND_OVERHEAD_BYTES);
         let (requests, receive) = mpsc::sync_channel(1);
@@ -163,13 +173,14 @@ impl Voter {
                     pending: None,
                     telemetry: telemetry.clone(),
                 };
-                let mut runtime = match disk::open(&config, application, wal, telemetry.clone()) {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return Ok(());
-                    }
-                };
+                let mut runtime =
+                    match disk::open(&config, application, &application_id, telemetry.clone()) {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return Ok(());
+                        }
+                    };
                 let result = if ready.send(Ok(())).is_ok() {
                     catch_unwind(AssertUnwindSafe(|| runtime.run(&worker_stop)))
                         .map_err(|_| -> VoterError { "voter thread panicked".into() })
@@ -230,6 +241,18 @@ impl Voter {
             .join()
             .map_err(|_| -> VoterError { "voter thread panicked".into() })?
     }
+}
+
+fn validate_storage_config(config: &NodeConfig, application_id: &str) -> Result<(), VoterError> {
+    if !(1..=64).contains(&application_id.len())
+        || !application_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err("invalid application ID".into());
+    }
+    config.validate()?;
+    Ok(())
 }
 
 impl Drop for Voter {

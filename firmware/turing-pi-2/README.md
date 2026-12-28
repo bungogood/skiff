@@ -129,5 +129,6 @@ address = "10.20.0.4:9400"
 ```
 
 ```sh
+./distributed-kv -c node-1.toml --init
 ./distributed-kv -c node-1.toml -l 127.0.0.1:6401
 ```

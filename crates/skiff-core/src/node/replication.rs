@@ -267,56 +267,6 @@ pub(super) struct PendingReplacement {
 }
 
 impl Node {
-    /// Accepts an ordinary new entry from the already-established leader.
-    /// The caller must reserve write capacity and reset the election timer
-    /// on success, then report durability through the usual event.
-    ///
-    /// # Errors
-    ///
-    /// Returns the unchanged message for processing with [`Self::step`] if
-    /// it needs term handling, repair, a barrier, or an immediate response.
-    pub fn accept_next_append(
-        &mut self,
-        from: NodeId,
-        message: Message,
-    ) -> Result<(LogRevision, Entry), Message> {
-        let Message::AppendEntries {
-            term,
-            prev_log_index,
-            prev_log_term,
-            leader_commit,
-            entry: Some(entry),
-        } = &message
-        else {
-            return Err(message);
-        };
-        if self.pending_write.is_some()
-            || self.log.history_error.borrow().is_some()
-            || *term == 0
-            || *term != self.hard_state.current_term
-            || *prev_log_index != self.last_log_index()
-            || self.log.term_at(*prev_log_index) != Some(*prev_log_term)
-            || prev_log_index.checked_add(1) != Some(entry.index)
-            || !valid_entry_term(entry, *prev_log_term, *term)
-        {
-            return Err(message);
-        }
-        let RoleState::Follower(Some(progress)) = &mut self.role else {
-            return Err(message);
-        };
-        if progress.matched.leader != from {
-            return Err(message);
-        }
-        progress.stage_new_entry(&mut self.log, entry, *leader_commit);
-        let Message::AppendEntries {
-            entry: Some(entry), ..
-        } = message
-        else {
-            unreachable!("validated next append");
-        };
-        Ok((self.log.revision, entry))
-    }
-
     pub(super) fn heartbeat_timeout(&mut self, retry: bool) -> Vec<Effect> {
         let RoleState::Leader(peers) = &mut self.role else {
             return Vec::new();
@@ -424,7 +374,7 @@ impl Node {
         }
         if entry
             .as_ref()
-            .is_some_and(|entry| entry.index != prev_log_index.saturating_add(1))
+            .is_some_and(|entry| prev_log_index.checked_add(1) != Some(entry.index))
         {
             return self.reject_append(leader, self.last_log_index() + 1);
         }

@@ -19,6 +19,8 @@ prefix and binds the appended batch. Recovery validates the candidate; an
 incomplete new batch can fall back to the previous verified checkpoint. This
 assumes bytes from successful syncs survive.
 
-The version 2 manifest rejects earlier data directories. A synchronized
-manifest also prevents an initialized node with missing WAL segments from
-silently reopening as an empty node.
+The storage manifest binds a voter directory to its voter, peer, and
+application IDs. `wal.head` records the active segment before it accepts
+entries. Reopen rejects missing published segments without adding another
+sync to ordinary WAL groups. A rollback of all storage files together is
+outside this check.

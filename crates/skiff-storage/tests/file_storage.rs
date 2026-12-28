@@ -4,7 +4,7 @@ use std::os::unix::fs::FileExt;
 use skiff_core::{
     Effect, Entry, Event, HardState, Message, Node, RecoveredState, RecoveryError, Write,
 };
-use skiff_storage::{Config, Error, FileStorage, Storage, wal_record_bytes};
+use skiff_storage::{Config, Error, FileStorage, Storage, VoterStorage, wal_record_bytes};
 use tempfile::TempDir;
 
 const SMALL_WAL: Config = Config {
@@ -43,7 +43,7 @@ fn facade_persists_and_recovers_both_stores() {
     }
     assert_eq!(
         fs::read(directory.path().join("storage.manifest")).unwrap(),
-        b"SKIFFSTORAGE\x02"
+        b"SKIFFSTORAGE\x03"
     );
 
     let storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
@@ -97,6 +97,65 @@ fn initialized_facade_rejects_deleted_wal_segments() {
             .join("segment-00000000000000000000.wal")
             .exists()
     );
+}
+
+#[test]
+fn voter_reopen_requires_bootstrap_and_matching_identity() {
+    use VoterStorage::{Bootstrap, Reopen};
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("applications/kv");
+    let open =
+        |id, peers, app, mode| FileStorage::open_voter(&path, SMALL_WAL, id, peers, app, mode);
+
+    assert!(open(1, [2, 3], "kv", Reopen).is_err());
+    assert!(!path.exists());
+    drop(open(1, [2, 3], "kv", Bootstrap).unwrap());
+    assert!(open(1, [2, 3], "kv", Bootstrap).is_err());
+    assert!(open(2, [1, 3], "kv", Reopen).is_err());
+    assert!(open(1, [2, 4], "kv", Reopen).is_err());
+    assert!(open(1, [2, 3], "other", Reopen).is_err());
+    drop(open(1, [3, 2], "kv", Reopen).unwrap());
+
+    fs::remove_file(path.join("wal.head")).unwrap();
+    assert!(open(1, [2, 3], "kv", Reopen).is_err());
+    assert!(!path.join("wal.head").exists());
+}
+
+#[test]
+fn voter_rejects_a_missing_newest_wal_segment() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path();
+    let config = Config {
+        segment_bytes: 4096 + 4 * 40,
+        ..SMALL_WAL
+    };
+    let open = |mode| FileStorage::open_voter(path, config, 1, [2, 3], "kv", mode);
+    let (mut storage, _) = open(VoterStorage::Bootstrap).unwrap();
+    storage
+        .persist_hard_state(HardState {
+            current_term: 2,
+            voted_for: Some(1),
+        })
+        .unwrap();
+    let entries: Vec<_> = (1..=7).map(entry).collect();
+    storage.append_log(&entries).unwrap();
+    assert_eq!(storage.sync_log().unwrap(), 7);
+    drop(storage);
+
+    let missing = path.join("segment-00000000000000000001.wal");
+    let saved = path.join("saved");
+    fs::rename(&missing, &saved).unwrap();
+    assert!(matches!(
+        open(VoterStorage::Reopen),
+        Err(Error::Corruption {
+            detail: "WAL head segment is missing or unexpected",
+            ..
+        })
+    ));
+    fs::rename(&saved, &missing).unwrap();
+    let (storage, _) = open(VoterStorage::Reopen).unwrap();
+    assert_eq!(storage.recovered_state().unwrap().log, entries);
 }
 
 #[test]

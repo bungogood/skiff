@@ -6,7 +6,7 @@ use super::format::{
     HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader,
     decode_segment_header, encode_header_slot,
 };
-use super::segment;
+use super::{head, segment};
 use crate::{Error, fs::sync_directory};
 
 const INTENT: &str = "truncate.pending";
@@ -64,11 +64,11 @@ fn write_intent(directory: &Path, header: SegmentHeader) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn resume(directory: &Path) -> Result<(), Error> {
+pub(super) fn resume(directory: &Path) -> Result<Option<u64>, Error> {
     let path = directory.join(INTENT);
     let mut file = match File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if file.metadata()?.len() != HEADER_SLOT_BYTES as u64 {
@@ -91,7 +91,7 @@ pub(super) fn resume(directory: &Path) -> Result<(), Error> {
         segment::read_header(&mut File::open(path)?, path)?;
     }
     finish(directory, header, paths)?;
-    Ok(())
+    Ok(Some(header.id))
 }
 
 fn finish(
@@ -105,9 +105,9 @@ fn finish(
             fs::remove_file(path)?;
         }
     }
-    // The intent stays recoverable until the shortened header and every
-    // deletion are durable. No caller may reuse the cut region before this.
-    sync_directory(directory)?;
+    // This sync also persists the deletions. Leave the intent until recovery
+    // can see the new head without it.
+    head::publish(directory, header.id)?;
     fs::remove_file(directory.join(INTENT))?;
     sync_directory(directory)?;
     Ok(file)

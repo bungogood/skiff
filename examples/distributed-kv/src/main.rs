@@ -1,13 +1,12 @@
 //! A Redis-style client interface for three disk-backed Skiff voters.
 
+use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use std::{collections::BTreeMap, env};
 
-use bytes::Bytes;
 use clap::Parser;
 use opentelemetry::{KeyValue, metrics::MeterProvider as _};
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig as _};
@@ -17,20 +16,31 @@ use opentelemetry_sdk::{
 };
 use skiff_node::{Client, ClientError, NodeConfig, Voter, VoterError};
 
+mod kv;
+use kv::{Command, Reply, State};
+
+const APPLICATION_ID: &str = "redis-kv-v2";
+
 #[derive(Parser)]
 #[command(about = "Serve a Redis-style key-value store on one Skiff voter")]
 struct Args {
     #[arg(short, long)]
     config: PathBuf,
-    #[arg(short, long)]
-    listen: SocketAddr,
+    #[arg(short, long, required_unless_present = "init")]
+    listen: Option<SocketAddr>,
+    /// Initialize storage for a new voter and exit.
+    #[arg(long, conflicts_with = "listen")]
+    init: bool,
 }
 
 fn main() -> Result<(), VoterError> {
     let args = Args::parse();
-    let listener = TcpListener::bind(args.listen)?;
-    let mut state = BTreeMap::new();
     let mut config = NodeConfig::from_toml_file(&args.config)?;
+    if args.init {
+        return Voter::bootstrap(&config, APPLICATION_ID);
+    }
+    let listener = TcpListener::bind(args.listen.ok_or("listen address is required")?)?;
+    let mut state = State::new();
     let provider = metrics_provider(listener.local_addr()?)?;
     let metrics = if let Some(provider) = &provider {
         config = config.with_meter_provider(provider);
@@ -50,10 +60,11 @@ fn main() -> Result<(), VoterError> {
     } else {
         None
     };
-    let (voter, mut client) = Voter::start(config, "redis-kv-v1", move |command| {
-        let (operation, reply) = apply(&mut state, command)?;
+    let (voter, mut client) = Voter::start(config, APPLICATION_ID, move |bytes| {
+        let command = Command::decode(bytes)?;
+        let reply = command.apply(&mut state);
         if let Some((operations, keys)) = &metrics {
-            operations.add(1, &[KeyValue::new("command", operation)]);
+            operations.add(1, &[KeyValue::new("command", command.name())]);
             keys.record(state.len() as u64, &[]);
         }
         Ok(reply)
@@ -91,7 +102,7 @@ fn metrics_provider(listen: SocketAddr) -> Result<Option<SdkMeterProvider>, Vote
     ))
 }
 
-fn serve(listener: &TcpListener, client: &mut Client<Bytes>) {
+fn serve(listener: &TcpListener, client: &mut Client<Reply>) {
     for socket in listener.incoming() {
         let Ok(socket) = socket else {
             break;
@@ -100,7 +111,7 @@ fn serve(listener: &TcpListener, client: &mut Client<Bytes>) {
     }
 }
 
-fn connection(socket: TcpStream, client: &mut Client<Bytes>) -> io::Result<()> {
+fn connection(socket: TcpStream, client: &mut Client<Reply>) -> io::Result<()> {
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_secs(60)))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -114,39 +125,47 @@ fn connection(socket: TcpStream, client: &mut Client<Bytes>) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         };
-        let response = match args.as_slice() {
-            [name] if name.eq_ignore_ascii_case(b"PING") => Ok(Bytes::from_static(b"+PONG\r\n")),
-            [name, key, value] if name.eq_ignore_ascii_case(b"SET") => {
-                execute(client, b'S', key, value)
+        let output = input.get_mut();
+        let command = match args.as_slice() {
+            [name] if name.eq_ignore_ascii_case(b"PING") => {
+                output.write_all(b"+PONG\r\n")?;
+                continue;
             }
-            [name, key] if name.eq_ignore_ascii_case(b"GET") => execute(client, b'G', key, b""),
-            [name, key] if name.eq_ignore_ascii_case(b"DEL") => execute(client, b'D', key, b""),
-            _ => Ok(Bytes::from_static(
-                b"-ERR expected PING, GET key, SET key value, or DEL key\r\n",
-            )),
+            [name, key, value] if name.eq_ignore_ascii_case(b"SET") => Command::Set(key, value),
+            [name, key] if name.eq_ignore_ascii_case(b"GET") => Command::Get(key),
+            [name, key] if name.eq_ignore_ascii_case(b"DEL") => Command::Del(key),
+            _ => {
+                output.write_all(b"-ERR expected PING, GET key, SET key value, or DEL key\r\n")?;
+                continue;
+            }
         };
+        let response = command
+            .encode()
+            .ok_or(ClientError::CommandTooLarge)
+            .and_then(|bytes| client.execute(&bytes, Duration::from_secs(3)));
         match response {
-            Ok(reply) => input.get_mut().write_all(&reply)?,
+            Ok(reply) => write_reply(output, reply)?,
             Err(error @ (ClientError::NotLeader(_) | ClientError::Busy)) => {
-                write!(input.get_mut(), "-TRYAGAIN {error}\r\n")?;
+                write!(output, "-TRYAGAIN {error}\r\n")?;
             }
-            Err(error) => write!(input.get_mut(), "-ERR {error}\r\n")?,
+            Err(error) => write!(output, "-ERR {error}\r\n")?,
         }
     }
 }
 
-fn execute(
-    client: &mut Client<Bytes>,
-    op: u8,
-    key: &[u8],
-    value: &[u8],
-) -> Result<Bytes, ClientError> {
-    let mut command = Vec::with_capacity(3 + key.len() + value.len());
-    command.push(op);
-    command.extend_from_slice(&u16::try_from(key.len()).expect("bounded key").to_be_bytes());
-    command.extend_from_slice(key);
-    command.extend_from_slice(value);
-    client.execute(&command, Duration::from_secs(3))
+fn write_reply(output: &mut impl Write, reply: Reply) -> io::Result<()> {
+    match reply {
+        Reply::Stored => output.write_all(b"+OK\r\n"),
+        Reply::Deleted(true) => output.write_all(b":1\r\n"),
+        Reply::Deleted(false) => output.write_all(b":0\r\n"),
+        Reply::Value(None) => output.write_all(b"$-1\r\n"),
+        Reply::Value(Some(value)) => {
+            let mut reply = format!("${}\r\n", value.len()).into_bytes();
+            reply.extend_from_slice(&value);
+            reply.extend_from_slice(b"\r\n");
+            output.write_all(&reply)
+        }
+    }
 }
 
 fn read_request(
@@ -193,41 +212,6 @@ fn read_length(input: &mut impl BufRead, prefix: u8) -> io::Result<Option<usize>
         .parse()
         .map_err(|_| invalid())?;
     Ok(Some(len))
-}
-
-fn apply(
-    state: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    command: &[u8],
-) -> io::Result<(&'static str, Bytes)> {
-    let [op, high, low, body @ ..] = command else {
-        return Err(invalid());
-    };
-    let (key, value) = body
-        .split_at_checked(usize::from(u16::from_be_bytes([*high, *low])))
-        .ok_or_else(invalid)?;
-    match op {
-        b'S' => {
-            state.insert(key.to_vec(), value.to_vec());
-            Ok(("set", Bytes::from_static(b"+OK\r\n")))
-        }
-        b'G' if value.is_empty() => {
-            let Some(value) = state.get(key) else {
-                return Ok(("get", Bytes::from_static(b"$-1\r\n")));
-            };
-            let mut reply = format!("${}\r\n", value.len()).into_bytes();
-            reply.extend_from_slice(value);
-            reply.extend_from_slice(b"\r\n");
-            Ok(("get", reply.into()))
-        }
-        b'D' if value.is_empty() => {
-            let removed = state.remove(key).is_some();
-            Ok((
-                "del",
-                Bytes::from_static(if removed { b":1\r\n" } else { b":0\r\n" }),
-            ))
-        }
-        _ => Err(invalid()),
-    }
 }
 
 fn invalid() -> io::Error {

@@ -11,6 +11,8 @@
 //!
 //! fn run() -> Result<(), VoterError> {
 //!     let config = NodeConfig::from_toml_file("node.toml")?;
+//!     // Provision once for a new voter. On restart, call only `start`.
+//!     Voter::bootstrap(&config, "counter-v1")?;
 //!     let mut count = 0_u64;
 //!     let (voter, mut client) = Voter::start(config, "counter-v1", move |command| {
 //!         if command != b"increment" {

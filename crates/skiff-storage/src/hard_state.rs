@@ -45,16 +45,20 @@ impl HardStateStore {
     /// Returns an error when another hard-state writer owns the directory,
     /// storage operations fail, or neither generation has a valid checksum.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::open_in(directory.as_ref(), true)
-    }
-
-    pub(crate) fn open_existing(directory: &Path) -> Result<Self, Error> {
-        Self::open_in(directory, false)
-    }
-
-    fn open_in(directory: &Path, create: bool) -> Result<Self, Error> {
+        let directory = directory.as_ref();
         fs::create_dir_all(directory)?;
-        let lock_file = acquire_lock(directory, LOCK_FILE_NAME)?;
+        Self::open_locked(directory, Self::lock(directory)?, true)
+    }
+
+    pub(crate) fn lock(directory: &Path) -> Result<File, Error> {
+        acquire_lock(directory, LOCK_FILE_NAME)
+    }
+
+    pub(crate) fn open_locked(
+        directory: &Path,
+        lock_file: File,
+        create: bool,
+    ) -> Result<Self, Error> {
         sync_directory(directory)?;
         let path = directory.join(FILE_NAME);
         let open = || OpenOptions::new().read(true).write(true).open(&path);

@@ -11,7 +11,7 @@ mod hard_state;
 mod memory;
 mod wal;
 
-pub use file_storage::FileStorage;
+pub use file_storage::{FileStorage, VoterStorage};
 pub use hard_state::HardStateStore;
 pub use memory::MemoryStorage;
 pub use wal::{SegmentedWal, wal_record_bytes};

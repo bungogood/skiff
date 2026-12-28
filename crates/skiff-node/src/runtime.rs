@@ -493,7 +493,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_gap = false;
         let mut processed = 0;
         let mut reply = None;
-        let mut reset_election = false;
         while self.storage.ready() && processed < RECEIVE_WORK {
             if let Some(effects) = self.node.resume_append() {
                 processed += 1;
@@ -504,12 +503,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Some(message) = self.inbound_appends.pop_front() {
                 processed += 1;
                 saw_append = true;
-                self.receive_message(
-                    self.inbound_append_source,
-                    message,
-                    &mut reply,
-                    &mut reset_election,
-                )?;
+                self.receive_message(self.inbound_append_source, message, &mut reply)?;
                 continue;
             }
             let Some(datagram) = self.inbound.pop_front() else {
@@ -537,10 +531,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            self.receive_message(from, message, &mut reply, &mut reset_election)?;
-        }
-        if reset_election {
-            self.reset_election_timer(Instant::now());
+            self.receive_message(from, message, &mut reply)?;
         }
         self.storage.flush()?;
         if saw_append {
@@ -575,7 +566,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         from: NodeId,
         message: Message,
         reply: &mut Option<AppendReply>,
-        reset_election: &mut bool,
     ) -> Result<(), RuntimeError> {
         if let Message::AppendEntries {
             entry: Some(entry), ..
@@ -586,20 +576,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.telemetry.rejected_input("invalid_append_payload", 1);
             return Ok(());
         }
-        match self.node.accept_next_append(from, message) {
-            Ok((revision, entry)) => {
-                *reset_election = true;
-                if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
-                    let effects = self.step(completion.report(&self.telemetry));
-                    self.execute_receive_effects(effects, reply)?;
-                }
-                Ok(())
-            }
-            Err(message) => {
-                let effects = self.step(Event::Received { from, message });
-                self.execute_receive_effects(effects, reply)
-            }
-        }
+        let effects = self.step(Event::Received { from, message });
+        self.execute_receive_effects(effects, reply)
     }
 
     fn execute_receive_effects(

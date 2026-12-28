@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use skiff_storage::{Config, FileStorage};
+use skiff_core::Node;
+use skiff_storage::{Config, FileStorage, VoterStorage};
 use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
 
 use crate::config::{MulticastRx, NodeConfig, Transport};
@@ -15,7 +16,7 @@ type DiskRuntime<A> = Runtime<Box<dyn DatagramTransport>, Writer, A>;
 pub(super) fn open<A: Application>(
     config: &NodeConfig,
     application: A,
-    data_dir: PathBuf,
+    application_id: &str,
     telemetry: Telemetry,
 ) -> Result<DiskRuntime<A>, Box<dyn std::error::Error + Send + Sync>> {
     let peers = config
@@ -28,12 +29,7 @@ pub(super) fn open<A: Application>(
         _ => None,
     };
     let transport = open_transport(config, multicast_group)?;
-    let (storage, node) = FileStorage::open_node(
-        data_dir,
-        Config::default(),
-        config.node_id,
-        peers.keys().copied(),
-    )?;
+    let (storage, node) = open_storage(config, application_id, VoterStorage::Reopen)?;
     let writer = Writer::spawn(
         storage,
         WriterLimits {
@@ -66,6 +62,21 @@ pub(super) fn open<A: Application>(
         runtime = runtime.with_udp_pacing(rate);
     }
     Ok(runtime)
+}
+
+pub(super) fn open_storage(
+    config: &NodeConfig,
+    application_id: &str,
+    mode: VoterStorage,
+) -> Result<(FileStorage, Node), skiff_storage::Error> {
+    FileStorage::open_voter(
+        config.data_dir.join("applications").join(application_id),
+        Config::default(),
+        config.node_id,
+        config.peers.iter().map(|peer| peer.id),
+        application_id,
+        mode,
+    )
 }
 
 fn open_transport(

@@ -158,41 +158,22 @@ fn follower_never_acknowledges_before_durability() {
 }
 
 #[test]
-fn in_order_append_fast_path_preserves_durable_ack_and_commit() {
-    let mut fast = follower();
-    let mut ordinary = follower();
-    let first = append(Some(entry(1)), 0);
-    assert_eq!(
-        fast.accept_next_append(1, first.clone()),
-        Err(first.clone())
-    );
-    receive(&mut fast, first.clone());
-    receive(&mut ordinary, first);
-
-    for index in 2..=4 {
-        let message = append(Some(entry(index)), 4);
+fn in_order_appends_commit_only_through_the_completed_prefix() {
+    let mut node = follower();
+    for index in 1..=4 {
         assert_eq!(
-            fast.accept_next_append(3, message.clone()),
-            Err(message.clone())
+            receive(&mut node, append(Some(entry(index)), 4)),
+            [
+                Effect::ResetTimer(Timer::Election),
+                Effect::Persist(Write::Append(LogRevision::INITIAL, entry(index))),
+            ]
         );
-        assert_eq!(
-            fast.accept_next_append(1, message.clone()),
-            Ok((LogRevision::INITIAL, entry(index)))
-        );
-        receive(&mut ordinary, message);
     }
-    assert_eq!(fast.log(), ordinary.log());
-    assert_eq!(fast.commit_index(), 0);
-    assert_eq!(
-        fast.step(Event::ReportAppendProgress),
-        ordinary.step(Event::ReportAppendProgress)
-    );
+    assert_eq!(node.commit_index(), 0);
     for through in [2, 4] {
-        assert_eq!(
-            fast.step(initial_durable(through)),
-            ordinary.step(initial_durable(through))
-        );
-        assert_eq!(fast.commit_index(), through);
+        let effects = node.step(initial_durable(through));
+        assert!(effects.contains(&durable_ack(1, 1, through)));
+        assert_eq!(node.commit_index(), through);
     }
 }
 
