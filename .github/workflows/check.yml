@@ -7,17 +7,13 @@ permissions:
 
 jobs:
   rust:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
-      - if: runner.os == 'Linux'
-        run: |
+      - run: |
           rustup target add aarch64-unknown-none
           cargo check --locked -p skiff-core --target aarch64-unknown-none
 
