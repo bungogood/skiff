@@ -79,7 +79,7 @@ fn wire_magic_must_match() {
         retry_index: 3,
     };
     let frame = encode(&ack).unwrap();
-    assert_eq!(&frame[..3], b"SK\x0b");
+    assert_eq!(&frame[..3], b"SK\x0c");
     for magic in [b"XK", b"SX"] {
         let packet = edit(frame.clone(), |bytes| {
             bytes[..2].copy_from_slice(magic);
@@ -106,7 +106,12 @@ fn heartbeat_and_zero_byte_command_are_distinct() {
         entry: Some(entry(92, 12, b"")),
     };
     assert_eq!(encode(&heartbeat).unwrap().len(), 40);
-    assert_eq!(encode(&append).unwrap().len(), 48);
+    let frame = encode(&append).unwrap();
+    assert_eq!(frame.len(), 44);
+    assert_eq!(
+        AppendBatch::new(append.clone()).unwrap().finish(),
+        (frame, 1)
+    );
     round_trip(&heartbeat);
     round_trip(&append);
 }
@@ -133,7 +138,7 @@ fn decoded_command_shares_the_frame_allocation() {
         prev_log_index: 40,
         prev_log_term: 5,
         leader_commit: 41,
-        entry: Some(entry(41, 12, b"shared command")),
+        entry: Some(entry(41, 11, b"shared command")),
     })
     .unwrap();
     let command_start = APPEND_OVERHEAD_BYTES - CHECKSUM_BYTES;
@@ -210,14 +215,14 @@ fn append_gap_round_trips_only_valid_nonempty_ranges() {
 #[test]
 fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
     assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
-    assert_eq!(MAX_COMMAND_BYTES, 1_404);
+    assert_eq!(MAX_COMMAND_BYTES, 1_400);
 
     let message = Message::AppendEntries {
         term: 9,
         prev_log_index: 10,
         prev_log_term: 8,
         leader_commit: 10,
-        entry: Some(entry(11, 9, &vec![0x5a; MAX_COMMAND_BYTES])),
+        entry: Some(entry(11, 8, &vec![0x5a; MAX_COMMAND_BYTES])),
     };
 
     let encoded = encode(&message).unwrap();
@@ -226,9 +231,9 @@ fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
     assert!(!batch.try_push(&Message::AppendEntries {
         term: 9,
         prev_log_index: 11,
-        prev_log_term: 9,
+        prev_log_term: 8,
         leader_commit: 10,
-        entry: Some(entry(12, 9, b"wide")),
+        entry: Some(entry(12, 8, b"wide")),
     }));
     assert_eq!(batch.finish(), (encoded.clone(), 1));
     assert_eq!(decode(encoded).unwrap(), message);
@@ -347,7 +352,7 @@ fn empty_commands_still_respect_the_batch_entry_limit() {
     assert_eq!(count, 256);
     assert_eq!(frame.len(), 42 + 256 * 2);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
-    for count in [1u16, 257, u16::MAX] {
+    for count in [0u16, 1, 257, u16::MAX] {
         let malformed = edit(frame.clone(), |bytes| {
             bytes[36..38].copy_from_slice(&count.to_be_bytes());
             rewrite_checksum(bytes);
@@ -462,11 +467,11 @@ fn append_requires_the_full_entry_term() {
             prev_log_index: 0,
             prev_log_term: 0,
             leader_commit: 0,
-            entry: Some(entry(1, 2, b"")),
+            entry: Some(entry(1, 1, b"")),
         })
         .unwrap(),
         |bytes| {
-            bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
+            bytes.drain(38..46);
             rewrite_checksum(bytes);
         },
     );
@@ -482,7 +487,7 @@ fn unsupported_version_is_rejected() {
     })
     .unwrap();
     let old_version = edit(encoded.clone(), |bytes| {
-        bytes[2] = 9;
+        bytes[2] = 11;
         rewrite_checksum(bytes);
     });
     let old_header = edit(old_version.clone(), |bytes| {
@@ -501,8 +506,8 @@ fn unknown_kind_is_rejected() {
         granted: false,
     })
     .unwrap();
-    // Retired batch kinds must stay rejected.
-    for kind in [10, 12, 0x8a, 0x8b, 0x8c, 0x8d, u8::MAX] {
+    // Retired append kinds must stay rejected.
+    for kind in [5, 10, 12, 0x8a, 0x8b, 0x8c, 0x8d, u8::MAX] {
         let malformed = edit(encoded.clone(), |bytes| {
             bytes[3] = kind;
             rewrite_checksum(bytes);

@@ -5,7 +5,7 @@ use lz4_flex::block::{
 
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
-const RAW_HEADER_BYTES: usize = 1;
+pub(crate) const RAW_HEADER_BYTES: usize = 1;
 const LZ4_HEADER_BYTES: usize = 1 + size_of::<u16>();
 const MAX_EXPANDED_BYTES: usize = 8 * 1024;
 

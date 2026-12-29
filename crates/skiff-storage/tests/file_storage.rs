@@ -40,7 +40,7 @@ fn facade_persists_and_recovers_both_stores() {
     }
     assert_eq!(
         fs::read(directory.path().join("storage.manifest")).unwrap(),
-        b"SKIFFSTORAGE\x05"
+        b"SKIFFSTORAGE\x06"
     );
 
     let storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();

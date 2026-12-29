@@ -9,10 +9,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use skiff_core::NodeId;
 use skiff_transport::UDP_ENCRYPTION_OVERHEAD;
-use skiff_transport::protocol::{MAX_DATAGRAM_BYTES, MIN_APPEND_FRAME_BYTES};
+use skiff_transport::protocol::{APPEND_OVERHEAD_BYTES, MAX_DATAGRAM_BYTES};
 
 use crate::runtime::max_wal_record_bytes;
 
+const MIN_APPEND_FRAME_BYTES: usize = APPEND_OVERHEAD_BYTES + crate::payload::RAW_HEADER_BYTES;
 const MAX_REPLICATION_WINDOW: u32 = 524_288;
 const MAX_WAL_GROUP_DELAY_US: u64 = 250_000;
 const MAX_BUDGET_BYTES: u64 = 64 * 1024 * 1024;

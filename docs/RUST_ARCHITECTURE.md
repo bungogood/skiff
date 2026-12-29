@@ -36,7 +36,8 @@ ordinary persistence effect queue.
 
 ## Transport
 
-V11 frames use CRC32C and bounded append batches. UDP delivers a frame per
+V12 frames use CRC32C. One or more appends share the same bounded batch
+layout, with the entry term stored only for inherited entries. UDP delivers a frame per
 datagram; TCP adds a two-byte length. A command has a one-byte codec tag.
 LZ4 also carries the expanded length and is selected only if the whole payload
 is smaller than raw. Replication and the WAL use the same payload
@@ -52,8 +53,9 @@ In a deterministic nine-voter test, four appends produced 32 unicast send
 effects or four multicast effects before runtime packing. That is a packet
 fanout comparison, not a throughput result.
 
-The WAL and wire formats are independent of the package version. V11
-requires freshly bootstrapped voter storage. AF_XDP and
+The WAL and wire formats are independent of the package version. V12
+requires freshly bootstrapped voter storage: the maximum command shrank
+by four bytes so it always fits when inherited. AF_XDP and
 DPDK are opt-in Linux receive paths; see [setup and evidence](KERNEL_BYPASS.md).
 
 ## Node configuration
