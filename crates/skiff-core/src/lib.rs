@@ -7,6 +7,7 @@ mod node;
 
 pub use model::{
     Effect, Entry, Event, HardState, HistoryEntry, HistoryReadStats, LogHistory, LogIndex,
-    LogRevision, Message, NodeId, ProposalError, RecoveredState, Role, Term, Timer, Write,
+    LogPosition, LogRevision, Message, NodeId, ProposalError, RecoveredState, Role, Term, Timer,
+    Write,
 };
-pub use node::{Node, RecoveryError, RecoveryScan};
+pub use node::{Node, RecoveryError, RecoveryScan, SnapshotPlan};

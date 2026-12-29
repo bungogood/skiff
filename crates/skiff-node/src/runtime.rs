@@ -13,7 +13,10 @@ use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
 
-use crate::telemetry::Telemetry;
+use crate::{
+    snapshot::{Checkpoint, Incoming, Offer, SnapshotDecoder, Transfer},
+    telemetry::Telemetry,
+};
 
 mod persistence;
 pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_bytes};
@@ -21,13 +24,9 @@ pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_b
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
-const MAX_PACED_OUTBOUND_BYTES: usize = 32 * 1024 * 1024;
-const PACED_SEND_BATCH: usize = 64;
-const PACED_PRIORITY_REPAIRS: usize = 8;
-const PACED_FRAME_OVERHEAD: usize = 70;
-const MAX_DEFERRED_RETRIES: u8 = 3;
+const SEND_BATCH: usize = 64;
+const CONTROL_RESERVE: usize = Outbound::queued_bytes(SEND_BATCH * MAX_DATAGRAM_BYTES, SEND_BATCH);
 const IDLE_SLEEP: Duration = Duration::from_millis(1);
-const PACER_OVERDUE_WAIT: Duration = Duration::from_micros(20);
 const METRICS_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +34,6 @@ pub(crate) struct RuntimeConfig {
     pub(crate) election_timeout: (Duration, Duration),
     pub(crate) heartbeat_interval: Duration,
     pub(crate) multicast_group: Option<SocketAddr>,
-    pub(crate) replicate_before_sync: bool,
     pub(crate) append_frame_bytes: usize,
 }
 
@@ -78,32 +76,49 @@ impl std::error::Error for RuntimeError {
 
 pub(crate) trait Application {
     type Error: std::error::Error + Send + Sync + 'static;
+    type SnapshotState: Send + 'static;
 
-    fn accepts(&self, _command: &[u8]) -> bool {
+    fn accepts(&mut self, _command: &[u8]) -> bool {
         true
     }
 
-    /// Monotonic process-lifetime totals of applied user commands and bytes.
     fn next_proposal(&mut self, _node: &Node) -> Option<Bytes> {
         None
     }
 
     fn proposal_admission(&mut self, _entry: Option<&Entry>) {}
 
+    fn take_checkpoint(&mut self) -> Option<Checkpoint> {
+        None
+    }
+
+    fn snapshot_decoder(&self) -> Option<SnapshotDecoder<Self::SnapshotState>> {
+        None
+    }
+
+    fn install_snapshot(
+        &mut self,
+        _position: skiff_core::LogPosition,
+        _state: Self::SnapshotState,
+    ) -> Self::SnapshotState {
+        unreachable!("only snapshot-capable applications install images")
+    }
+
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error>;
 }
 
-/// Minimal state-machine boundary until commands acquire application semantics.
+/// The deterministic harness checks the exact application order.
 #[derive(Debug, Default)]
 pub(crate) struct ContiguousApplication {
-    applied_index: LogIndex,
+    applied: LogIndex,
 }
 
 impl Application for ContiguousApplication {
     type Error = RuntimeError;
+    type SnapshotState = ();
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error> {
-        let mut expected = self.applied_index.saturating_add(1);
+        let mut expected = self.applied.saturating_add(1);
         for entry in entries {
             if entry.index != expected {
                 return Err(RuntimeError::new(format!(
@@ -115,18 +130,17 @@ impl Application for ContiguousApplication {
                 .checked_add(1)
                 .ok_or_else(|| RuntimeError::new("application index overflow"))?;
         }
-        let completed = entries
-            .last()
-            .map_or(self.applied_index, |entry| entry.index);
-        self.applied_index = completed;
-        Ok(completed)
+        if let Some(entry) = entries.last() {
+            self.applied = entry.index;
+        }
+        Ok(self.applied)
     }
 }
 
 impl ContiguousApplication {
     #[cfg(test)]
     pub(crate) fn applied_index(&self) -> LogIndex {
-        self.applied_index
+        self.applied
     }
 }
 
@@ -158,14 +172,7 @@ enum OutboundKind {
     MulticastLive,
     MulticastReplay,
     Heartbeat,
-    Keepalive,
     Control,
-}
-
-impl OutboundKind {
-    fn is_heartbeat(self) -> bool {
-        self == Self::Heartbeat || self == Self::Keepalive
-    }
 }
 
 impl Outbound {
@@ -179,57 +186,17 @@ impl Outbound {
     }
 }
 
-struct UdpPacing {
-    megabits_per_second: std::num::NonZeroU32,
-    next_send: Instant,
-    deferred_retries: u8,
-    priority_repairs_sent: usize,
-    datagram_overhead: usize,
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Peer(NodeId),
+    Group,
 }
 
-impl UdpPacing {
-    fn until_send(&self, now: Instant) -> Duration {
-        // A send can become due during the receive or proposal turn. Recheck
-        // promptly, but leave a short wait if the socket is still blocked.
-        self.next_send
-            .checked_duration_since(now)
-            .unwrap_or(PACER_OVERDUE_WAIT)
-    }
-
-    fn send_time(&self, bytes: usize, datagrams: usize) -> Duration {
-        let wire_bytes = bytes + datagrams * (PACED_FRAME_OVERHEAD + self.datagram_overhead);
-        let ns = (wire_bytes as u64 * 8_000).div_ceil(u64::from(self.megabits_per_second.get()));
-        Duration::from_nanos(ns)
-    }
-
-    fn sent(&mut self, now: Instant, bytes: usize, datagrams: usize) {
-        let interval = self.send_time(bytes, datagrams);
-        // Preserve the schedule after a slightly late wake, but recover at
-        // most half a batch's service time after an idle period or stall.
-        let start = self
-            .next_send
-            .max(now.checked_sub(interval / 2).unwrap_or(now));
-        self.next_send = start + interval;
-    }
-
-    fn heartbeat(&mut self, backlog: bool) -> Event {
-        if backlog && self.deferred_retries < MAX_DEFERRED_RETRIES {
-            self.deferred_retries += 1;
-            Event::HeartbeatKeepalive
-        } else {
-            // A lagging peer must get a retry opportunity even if another
-            // peer keeps the send queue continuously busy.
-            self.deferred_retries = 0;
-            Event::HeartbeatTimeout
-        }
-    }
-}
-
-#[derive(PartialEq)]
-enum AppendRoute {
-    Peers(Vec<NodeId>),
-    Repair(NodeId),
-    Group(SocketAddr, OutboundKind),
+#[derive(Default)]
+struct AppendPackets {
+    pending: Option<(OutboundKind, AppendBatch)>,
+    targets: Vec<Destination>,
+    next_targets: Vec<Destination>,
 }
 
 type AppendReply = (NodeId, Message);
@@ -245,19 +212,19 @@ pub(crate) struct Runtime<
     peers: BTreeMap<NodeId, SocketAddr>,
     sources: BTreeMap<SocketAddr, NodeId>,
     application: A,
+    snapshots: Option<Transfer<A::SnapshotState>>,
     commit_sample: Option<CommitSample>,
     inbound: VecDeque<ReceivedDatagram>,
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
-    submitted_log: Option<Event>,
+    effects: VecDeque<Effect>,
+    replay_entries: Vec<Entry>,
     busy_poll: bool,
-    replicate_before_sync: bool,
     append_frame_bytes: usize,
+    append_packets: AppendPackets,
     outbound: VecDeque<Outbound>,
     outbound_bytes: usize,
     urgent_outbound: usize,
-    priority_repair_outbound: usize,
-    udp_pacing: Option<UdpPacing>,
     multicast_group: Option<SocketAddr>,
     election_min: Duration,
     election_span_ms: u128,
@@ -350,19 +317,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             peers,
             sources,
             application,
+            snapshots: None,
             commit_sample: None,
             inbound: VecDeque::new(),
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
-            submitted_log: None,
+            effects: VecDeque::new(),
+            replay_entries: Vec::new(),
             busy_poll: false,
-            replicate_before_sync: config.replicate_before_sync,
             append_frame_bytes: config.append_frame_bytes,
+            append_packets: AppendPackets::default(),
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             urgent_outbound: 0,
-            priority_repair_outbound: 0,
-            udp_pacing: None,
             multicast_group: config.multicast_group,
             election_min,
             election_span_ms,
@@ -382,14 +349,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self
     }
 
-    pub(crate) fn with_udp_pacing(mut self, megabits_per_second: std::num::NonZeroU32) -> Self {
-        self.udp_pacing = Some(UdpPacing {
-            megabits_per_second,
-            next_send: Instant::now(),
-            deferred_retries: 0,
-            priority_repairs_sent: 0,
-            datagram_overhead: self.transport.datagram_overhead(),
-        });
+    pub(crate) fn with_snapshot_transfer(mut self, transfer: Transfer<A::SnapshotState>) -> Self {
+        self.snapshots = Some(transfer);
         self
     }
 
@@ -398,46 +359,50 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         while !stop.load(Ordering::Relaxed) {
             self.turn(stop, &mut next_snapshot)?;
         }
+        if self.snapshots.is_some() {
+            self.storage.finish_staging()?;
+            self.activate_local_checkpoint()?;
+        }
         Ok(())
     }
 
     fn turn(&mut self, stop: &AtomicBool, next_snapshot: &mut Instant) -> Result<(), RuntimeError> {
+        let replay_pending = self.node.applied_index() < self.node.commit_index();
         while self.poll_storage(Duration::ZERO)? {}
+        self.poll_snapshots()?;
         self.flush_outbound()?;
         let receive_needs_poll = self.receive()?;
         let now = Instant::now();
         if !stop.load(Ordering::Relaxed) {
             self.poll_proposal()?;
+            if let Some(checkpoint) = self.application.take_checkpoint() {
+                self.storage.submit_checkpoint(checkpoint)?;
+            }
         }
         if self.node.role() == Role::Leader {
             if now >= self.heartbeat_deadline {
-                self.heartbeat()?;
-            }
-            self.storage.flush()?;
-            if let Some(submitted) = self.submitted_log.take() {
-                self.deliver(submitted)?;
+                self.deliver(Event::HeartbeatTimeout)?;
             }
         } else if now >= self.election_deadline && self.storage.ready() {
             self.deliver(Event::ElectionTimeout)?;
+        }
+        if replay_pending && !stop.load(Ordering::Relaxed) {
+            self.deliver(Event::ResumeApplication)?;
         }
         if self.telemetry.enabled() && now >= *next_snapshot {
             self.observe_metrics();
             *next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
         }
-        if receive_needs_poll && self.storage.ready() {
+        if self.node.applied_index() < self.node.commit_index()
+            || receive_needs_poll && self.storage.ready()
+        {
             return Ok(());
         }
         if self.busy_poll {
             std::hint::spin_loop();
             return Ok(());
         }
-        let mut wait = IDLE_SLEEP;
-        if let Some(pacing) = &self.udp_pacing
-            && self.outbound.len() > self.urgent_outbound
-        {
-            wait = wait.min(pacing.until_send(Instant::now()));
-        }
-        self.poll_storage(wait)?;
+        self.poll_storage(IDLE_SLEEP)?;
         Ok(())
     }
 
@@ -451,22 +416,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             }
         }
         Ok(())
-    }
-
-    fn heartbeat(&mut self) -> Result<(), RuntimeError> {
-        let backlog = self.udp_pacing.as_ref().is_some_and(|pacing| {
-            self.outbound.len() > self.urgent_outbound
-                && pacing.send_time(self.outbound_bytes, self.outbound.len())
-                    >= self.heartbeat_interval / 4
-        });
-        let heartbeat = self
-            .udp_pacing
-            .as_mut()
-            .map_or(Event::HeartbeatTimeout, |pacing| pacing.heartbeat(backlog));
-        if backlog && heartbeat == Event::HeartbeatTimeout {
-            self.deliver(Event::HeartbeatKeepalive)?;
-        }
-        self.deliver(heartbeat)
     }
 
     #[cfg(test)]
@@ -494,10 +443,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut processed = 0;
         let mut reply = None;
         while self.storage.ready() && processed < RECEIVE_WORK {
-            if let Some(effects) = self.node.resume_append() {
+            if self.node.resume_append_into(&mut self.effects) {
                 processed += 1;
                 saw_append = true;
-                self.execute_receive_effects(effects, &mut reply)?;
+                self.queue_effects(Some(&mut reply))?;
                 continue;
             }
             if let Some(message) = self.inbound_appends.pop_front() {
@@ -535,12 +484,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
         self.storage.flush()?;
         if saw_append {
-            let effects = self.step(Event::ReportAppendProgress);
-            self.execute_receive_effects(effects, &mut reply)?;
+            self.step(Event::ReportAppendProgress);
+            self.queue_effects(Some(&mut reply))?;
         }
         if saw_gap {
-            let effects = self.step(Event::FlushRepairs);
-            self.execute_receive_effects(effects, &mut reply)?;
+            self.step(Event::FlushRepairs);
+            self.queue_effects(Some(&mut reply))?;
         }
         self.flush_append_reply(&mut reply)?;
         self.flush_outbound()?;
@@ -576,25 +525,30 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.telemetry.rejected_input("invalid_append_payload", 1);
             return Ok(());
         }
-        let effects = self.step(Event::Received { from, message });
-        self.execute_receive_effects(effects, reply)
-    }
-
-    fn execute_receive_effects(
-        &mut self,
-        effects: Vec<Effect>,
-        reply: &mut Option<AppendReply>,
-    ) -> Result<(), RuntimeError> {
-        self.queue_effects(effects.into(), Some(reply))
+        self.step(Event::Received { from, message });
+        self.queue_effects(Some(reply))
     }
 
     fn deliver(&mut self, event: Event) -> Result<(), RuntimeError> {
-        let effects = VecDeque::from(self.step(event));
-        self.execute_effects(effects)
+        self.step(event);
+        self.queue_effects(None)?;
+        self.flush_outbound()
     }
 
-    fn step(&mut self, event: Event) -> Vec<Effect> {
-        let effects = self.node.step(event);
+    fn step(&mut self, event: Event) {
+        let serving_term = self
+            .snapshots
+            .as_ref()
+            .filter(|_| self.node.role() == Role::Leader)
+            .map(|_| self.node.hard_state().current_term);
+        self.node.step_into(event, &mut self.effects);
+        if let Some(previous_term) = serving_term
+            && (self.node.role() != Role::Leader
+                || self.node.hard_state().current_term != previous_term)
+            && let Some(snapshots) = &self.snapshots
+        {
+            snapshots.withdraw();
+        }
         if let Some(sample) = &self.commit_sample {
             // Only the admitting leader can identify this entry from its
             // term and index without reading the log after a suffix change.
@@ -607,7 +561,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.commit_sample = None;
             }
         }
-        effects
     }
 
     #[cfg(test)]
@@ -640,9 +593,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 on_admission(&mut self.application, &entry);
                 if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
                     self.deliver(completion.report(&self.telemetry))?;
-                }
-                if self.replicate_before_sync {
-                    self.submitted_log = Some(Event::LogSubmitted { revision, through });
+                } else {
+                    self.storage.flush()?;
+                    self.deliver(Event::LogSubmitted { revision, through })?;
                 }
                 Ok(None)
             }
@@ -670,19 +623,129 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(true)
     }
 
+    fn poll_snapshots(&mut self) -> Result<(), RuntimeError> {
+        if let Some(snapshots) = &mut self.snapshots
+            && let Some(incoming) = snapshots
+                .poll()
+                .map_err(|error| RuntimeError::caused_by("snapshot reception", error))?
+        {
+            self.install_snapshot(incoming)?;
+        }
+        self.activate_local_checkpoint()
+    }
+
+    fn drain_snapshot_writes(&mut self) -> Result<(), RuntimeError> {
+        while !self.storage.snapshot_idle() {
+            self.poll_storage(IDLE_SLEEP)?;
+        }
+        Ok(())
+    }
+
+    fn activate_local_checkpoint(&mut self) -> Result<(), RuntimeError> {
+        let Some(checkpoint) = self.storage.take_prepared_checkpoint() else {
+            return Ok(());
+        };
+        let position = checkpoint.prepared.position();
+        if position == self.node.retained_floor() {
+            checkpoint.request.complete(Ok(position));
+            return Ok(());
+        }
+        let result: Result<bool, RuntimeError> = (|| {
+            self.drain_snapshot_writes()?;
+            if let Some(plan) = self.node.plan_local_snapshot(position) {
+                self.storage
+                    .activate_snapshot(checkpoint.prepared, plan.keep_suffix())?;
+                self.node.activate_snapshot(plan);
+                if let Some(transfer) = &self.snapshots {
+                    transfer.withdraw();
+                }
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })();
+        checkpoint.request.complete(match &result {
+            Ok(true) => Ok(position),
+            Ok(false) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "checkpoint is no longer ahead of the retained log boundary",
+            )),
+            Err(error) => Err(std::io::Error::other(error.to_string())),
+        });
+        result.map(|_| ())
+    }
+
+    fn install_snapshot(
+        &mut self,
+        incoming: Incoming<A::SnapshotState>,
+    ) -> Result<(), RuntimeError> {
+        self.drain_snapshot_writes()?;
+        let Incoming {
+            leader,
+            offer,
+            prepared,
+            state,
+        } = incoming;
+        let transfer = self
+            .snapshots
+            .as_ref()
+            .expect("snapshot receiver is configured");
+        let Some(plan) = self
+            .node
+            .plan_snapshot_install(leader, offer.term, offer.position)
+        else {
+            transfer.release(state);
+            return Ok(());
+        };
+        if let Err(error) = self.storage.activate_snapshot(prepared, plan.keep_suffix()) {
+            transfer.release(state);
+            return Err(error);
+        }
+        self.node.activate_snapshot(plan);
+        let previous = self.application.install_snapshot(offer.position, state);
+        transfer.release(previous);
+        self.inbound.clear();
+        self.inbound_appends.clear();
+        self.outbound.clear();
+        self.outbound_bytes = 0;
+        self.urgent_outbound = 0;
+        self.reset_election_timer(Instant::now());
+        // Only the ordinary AppendEntries anchor probe may acknowledge the
+        // snapshot. Publication itself carries no peer match credit.
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn execute_effects(&mut self, effects: VecDeque<Effect>) -> Result<(), RuntimeError> {
-        self.queue_effects(effects, None)?;
+        self.effects = effects;
+        self.queue_effects(None)?;
         self.flush_outbound()
     }
 
     fn queue_effects(
         &mut self,
-        mut effects: VecDeque<Effect>,
-        mut receive_reply: Option<&mut Option<AppendReply>>,
+        receive_reply: Option<&mut Option<AppendReply>>,
     ) -> Result<(), RuntimeError> {
-        let mut pending = None;
-        let mut recipients = Vec::new();
-        while let Some(effect) = effects.pop_front() {
+        // Only the recipient buffers survive an effect batch, including a turn
+        // that contains multiple decoded messages or synchronous completions.
+        let mut packets = std::mem::take(&mut self.append_packets);
+        let result = self.packetize_effects(receive_reply, &mut packets);
+        if result.is_err() {
+            self.effects.clear();
+            packets.pending = None;
+            packets.targets.clear();
+            packets.next_targets.clear();
+        }
+        self.append_packets = packets;
+        result
+    }
+
+    fn packetize_effects(
+        &mut self,
+        mut receive_reply: Option<&mut Option<AppendReply>>,
+        packets: &mut AppendPackets,
+    ) -> Result<(), RuntimeError> {
+        while let Some(effect) = self.effects.pop_front() {
             match &effect {
                 Effect::Send {
                     message: Message::AppendEntries { entry: Some(_), .. },
@@ -691,7 +754,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 | Effect::MulticastAppend(_)
                 | Effect::MulticastReplay(_)
                 | Effect::Repair { .. } => {}
-                _ => self.finish_append_packet(pending.take())?,
+                _ => self.finish_append_packet(packets)?,
             }
             let write = match effect {
                 Effect::HistoryReadFailed(error) => {
@@ -701,29 +764,41 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 Effect::Persist(write) => write,
                 Effect::Send { recipient, message } => {
-                    if let Some(reply) = receive_reply.as_deref_mut()
-                        && self.defer_append_reply(reply, recipient, &message)?
-                    {
-                        continue;
-                    }
-                    self.queue_unicast(
-                        recipient,
-                        message,
-                        &mut effects,
-                        &mut recipients,
-                        &mut pending,
-                    )?;
+                    let message = if let Some(reply) = receive_reply.as_deref_mut() {
+                        let Some(message) = self.defer_append_reply(reply, recipient, message)?
+                        else {
+                            continue;
+                        };
+                        message
+                    } else {
+                        message
+                    };
+                    self.queue_unicast(recipient, message, packets)?;
                     continue;
                 }
-                Effect::SendKeepalive { recipient, message } => {
-                    self.queue_control(recipient, &message, OutboundKind::Keepalive)?;
+                Effect::SnapshotRequired {
+                    recipient,
+                    term,
+                    position,
+                } => {
+                    self.offer_snapshot(recipient, Offer { term, position })?;
+                    continue;
+                }
+                Effect::ReceiveSnapshot {
+                    leader,
+                    term,
+                    position,
+                } => {
+                    if let Some(transfer) = &mut self.snapshots {
+                        transfer.fetch(leader, Offer { term, position });
+                    }
                     continue;
                 }
                 Effect::MulticastAppend(_) | Effect::MulticastReplay(_) | Effect::Repair { .. } => {
                     if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
                     }
-                    self.queue_planned_append(effect, &mut pending)?;
+                    self.queue_planned_append(effect, packets)?;
                     continue;
                 }
                 Effect::ResetTimer(Timer::Election) => {
@@ -734,12 +809,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.heartbeat_deadline = Instant::now() + self.heartbeat_interval;
                     continue;
                 }
-                Effect::Apply(entries) => {
+                Effect::Apply { after, through } => {
+                    let entries = self
+                        .node
+                        .application_entries(after, through, &mut self.replay_entries)
+                        .map_err(|error| {
+                            RuntimeError::new(format!("committed log read failed: {error}"))
+                        })?;
                     let completed = self
                         .application
-                        .apply(&entries)
+                        .apply(entries)
                         .map_err(|error| RuntimeError::caused_by("application", error))?;
-                    effects.extend(self.step(Event::ApplicationCompleted(completed)));
+                    self.replay_entries.clear();
+                    self.step(Event::ApplicationCompleted(completed));
                     continue;
                 }
             };
@@ -749,35 +831,50 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.flush_append_reply(reply)?;
             }
             if let Some(completion) = self.storage.submit(write)? {
-                effects.extend(self.step(completion.report(&self.telemetry)));
+                self.step(completion.report(&self.telemetry));
             }
         }
-        self.finish_append_packet(pending)
+        self.finish_append_packet(packets)
+    }
+
+    fn offer_snapshot(&mut self, recipient: NodeId, offer: Offer) -> Result<(), RuntimeError> {
+        let Some(transfer) = &self.snapshots else {
+            return Ok(());
+        };
+        transfer.advertise(recipient, offer);
+        self.queue_control(
+            recipient,
+            &Message::SnapshotOffer {
+                term: offer.term,
+                position: offer.position,
+            },
+            OutboundKind::Control,
+        )
     }
 
     fn defer_append_reply(
         &mut self,
         reply: &mut Option<AppendReply>,
         recipient: NodeId,
-        message: &Message,
-    ) -> Result<bool, RuntimeError> {
+        message: Message,
+    ) -> Result<Option<Message>, RuntimeError> {
         let Message::AppendResponse {
             term,
             accepted,
             match_index,
             ..
-        } = message
+        } = &message
         else {
             self.flush_append_reply(reply)?;
-            return Ok(false);
+            return Ok(Some(message));
         };
         if let Some((peer, previous @ Message::AppendResponse { .. })) = reply
             && *peer == recipient
         {
             // Replays can produce one reply per entry. Keep identical replies
             // once and retain the highest already-durable success in this term.
-            if previous == message {
-                return Ok(true);
+            if *previous == message {
+                return Ok(None);
             }
             if let Message::AppendResponse {
                 term: previous_term,
@@ -789,14 +886,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 && *previous_term == *term
             {
                 if match_index > previous_match {
-                    *previous = message.clone();
+                    *previous = message;
                 }
-                return Ok(true);
+                return Ok(None);
             }
         }
         self.flush_append_reply(reply)?;
-        *reply = Some((recipient, message.clone()));
-        Ok(true)
+        *reply = Some((recipient, message));
+        Ok(None)
     }
 
     fn flush_append_reply(&mut self, reply: &mut Option<AppendReply>) -> Result<(), RuntimeError> {
@@ -812,150 +909,121 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         message: &Message,
         kind: OutboundKind,
     ) -> Result<(), RuntimeError> {
-        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind)
+        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind, None)
     }
 
     fn queue_unicast(
         &mut self,
         recipient: NodeId,
         message: Message,
-        effects: &mut VecDeque<Effect>,
-        recipients: &mut Vec<NodeId>,
-        pending: &mut Option<(AppendRoute, AppendBatch)>,
+        packets: &mut AppendPackets,
     ) -> Result<(), RuntimeError> {
         let Message::AppendEntries { entry, .. } = &message else {
             return self.queue_control(recipient, &message, OutboundKind::Control);
         };
-        recipients.push(recipient);
-        while let Some(Effect::Send { message: next, .. }) = effects.front() {
+        packets.next_targets.push(Destination::Peer(recipient));
+        while let Some(Effect::Send { message: next, .. }) = self.effects.front() {
             if next != &message {
                 break;
             }
-            let Some(Effect::Send { recipient, .. }) = effects.pop_front() else {
+            let Some(Effect::Send { recipient, .. }) = self.effects.pop_front() else {
                 unreachable!("matched send effect")
             };
-            recipients.push(recipient);
+            packets.next_targets.push(Destination::Peer(recipient));
         }
         if entry.is_none() {
-            self.route_unicast(recipients, encode(&message)?, OutboundKind::Heartbeat, None)?;
-            recipients.clear();
+            self.route_packet(
+                &packets.next_targets,
+                encode(&message)?,
+                OutboundKind::Heartbeat,
+                None,
+            )?;
+            packets.next_targets.clear();
             return Ok(());
         }
-        // The core groups equal sends. Share the encoded packet across the run
-        // as long as every append has the same recipients.
-        if let Some((AppendRoute::Peers(peers), batch)) = pending
-            && peers == recipients
+        self.queue_append(message, OutboundKind::Append, packets)
+    }
+
+    fn queue_append(
+        &mut self,
+        message: Message,
+        kind: OutboundKind,
+        packets: &mut AppendPackets,
+    ) -> Result<(), RuntimeError> {
+        // Only co-pack consecutive appends with identical routing and semantics.
+        if let Some((current, batch)) = &mut packets.pending
+            && *current == kind
+            && packets.targets == packets.next_targets
             && batch.try_push(&message)
         {
-            recipients.clear();
+            packets.next_targets.clear();
             return Ok(());
         }
-        self.start_append_run(
-            AppendRoute::Peers(std::mem::take(recipients)),
-            message,
-            pending,
-        )
-    }
-
-    fn finish_append_packet(
-        &mut self,
-        pending: Option<(AppendRoute, AppendBatch)>,
-    ) -> Result<(), RuntimeError> {
-        let Some((route, batch)) = pending else {
-            return Ok(());
-        };
-        let (term, first) = batch.start_position();
-        let (frame, entries) = batch.finish();
-        let range = self.multicast_group.map(|_| AppendRange {
-            term,
-            first,
-            through: first + (entries as u64 - 1),
-        });
-        match route {
-            AppendRoute::Peers(peers) => {
-                self.route_unicast(&peers, frame, OutboundKind::Append, None)
-            }
-            AppendRoute::Repair(peer) => {
-                self.route_unicast(&[peer], frame, OutboundKind::GapRepair, range)
-            }
-            AppendRoute::Group(group, kind) => self.enqueue_packet_with_range(
-                group,
-                frame,
-                kind,
-                range.filter(|_| {
-                    kind == OutboundKind::GapRepair || kind == OutboundKind::MulticastLive
-                }),
-            ),
-        }
-    }
-
-    fn route_unicast(
-        &mut self,
-        recipients: &[NodeId],
-        frame: Frame,
-        kind: OutboundKind,
-        repair: Option<AppendRange>,
-    ) -> Result<(), RuntimeError> {
-        let Some((&last, others)) = recipients.split_last() else {
-            return Ok(());
-        };
-        for &recipient in others {
-            let destination = self.peer_address(recipient)?;
-            self.enqueue_packet_with_range(destination, frame.clone(), kind, repair)?;
-        }
-        self.enqueue_packet_with_range(self.peer_address(last)?, frame, kind, repair)
+        self.finish_append_packet(packets)?;
+        packets.pending = Some((kind, start_append_packet(message, self.append_frame_bytes)?));
+        std::mem::swap(&mut packets.targets, &mut packets.next_targets);
+        Ok(())
     }
 
     fn queue_planned_append(
         &mut self,
         effect: Effect,
-        pending: &mut Option<(AppendRoute, AppendBatch)>,
+        packets: &mut AppendPackets,
     ) -> Result<(), RuntimeError> {
-        let group_route = |kind| {
-            let Some(group) = self.multicast_group else {
+        let (recipient, kind, message) = match effect {
+            Effect::MulticastAppend(message) => (None, OutboundKind::MulticastLive, message),
+            Effect::MulticastReplay(message) => (None, OutboundKind::MulticastReplay, message),
+            Effect::Repair { recipient, message } => (recipient, OutboundKind::GapRepair, message),
+            _ => unreachable!("matched a planned append"),
+        };
+        let target = match recipient {
+            Some(peer) => Destination::Peer(peer),
+            None if self.multicast_group.is_some() => Destination::Group,
+            None => {
                 return Err(RuntimeError::new(
                     "multicast append requires a multicast group",
                 ));
-            };
-            Ok(AppendRoute::Group(group, kind))
+            }
         };
-        let (route, message) = match effect {
-            Effect::MulticastAppend(message) => {
-                (group_route(OutboundKind::MulticastLive)?, message)
-            }
-            Effect::MulticastReplay(message) => {
-                (group_route(OutboundKind::MulticastReplay)?, message)
-            }
-            Effect::Repair { recipient, message } => {
-                let route = match recipient {
-                    Some(peer) => AppendRoute::Repair(peer),
-                    None => group_route(OutboundKind::GapRepair)?,
-                };
-                (route, message)
-            }
-            _ => unreachable!("matched a planned append"),
-        };
-        if let Some((current, batch)) = pending
-            && *current == route
-            && batch.try_push(&message)
-        {
-            return Ok(());
-        }
-        self.start_append_run(route, message, pending)
+        packets.next_targets.push(target);
+        self.queue_append(message, kind, packets)
     }
 
-    fn start_append_run(
-        &mut self,
-        route: AppendRoute,
-        message: Message,
-        pending: &mut Option<(AppendRoute, AppendBatch)>,
-    ) -> Result<(), RuntimeError> {
-        self.finish_append_packet(pending.take())?;
-        *pending = Some((
-            route,
-            start_append_packet(message, self.append_frame_bytes)?,
-        ));
+    fn finish_append_packet(&mut self, packets: &mut AppendPackets) -> Result<(), RuntimeError> {
+        let Some((kind, batch)) = packets.pending.take() else {
+            return Ok(());
+        };
+        let (term, first) = batch.start_position();
+        let (frame, entries) = batch.finish();
+        let range = (self.multicast_group.is_some()
+            && matches!(kind, OutboundKind::GapRepair | OutboundKind::MulticastLive))
+        .then(|| AppendRange {
+            term,
+            first,
+            through: first + (entries as u64 - 1),
+        });
+        self.route_packet(&packets.targets, frame, kind, range)?;
+        packets.targets.clear();
         Ok(())
+    }
+
+    fn route_packet(
+        &mut self,
+        targets: &[Destination],
+        frame: Frame,
+        kind: OutboundKind,
+        range: Option<AppendRange>,
+    ) -> Result<(), RuntimeError> {
+        // Share the encoding across peers, moving it into the final slot.
+        let (&last, others) = targets.split_last().expect("packet has a destination");
+        let address = |runtime: &Self, target| match target {
+            Destination::Peer(peer) => runtime.peer_address(peer),
+            Destination::Group => Ok(runtime.multicast_group.expect("validated multicast group")),
+        };
+        for &target in others {
+            self.enqueue_packet(address(self, target)?, frame.clone(), kind, range)?;
+        }
+        self.enqueue_packet(address(self, last)?, frame, kind, range)
     }
 
     fn peer_address(&self, recipient: NodeId) -> Result<SocketAddr, RuntimeError> {
@@ -968,19 +1036,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
         let multicast = self.multicast_group.is_some();
         while !self.outbound.is_empty() {
-            let now = Instant::now();
-            let sending_urgent = self.urgent_outbound != 0;
-            let count = if sending_urgent {
-                self.urgent_outbound
-            } else if let Some(pacing) = &self.udp_pacing {
-                if now < pacing.next_send {
-                    break;
-                }
-                PACED_SEND_BATCH
-            } else {
-                self.outbound.len()
-            };
-            let sent = self.handoff_outbound(count)?;
+            let sent = self.handoff_outbound()?;
             if sent == 0 {
                 return Ok(());
             }
@@ -989,7 +1045,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             let (mut live_bytes, mut gap_bytes, mut replay_bytes) = (0, 0, 0);
             let mut udp_repair_bytes = 0;
             let mut oldest = None::<Instant>;
-            for outbound in self.outbound.range(..sent) {
+            for outbound in self.outbound.drain(..sent) {
                 let bytes = outbound.frame.len();
                 sent_bytes += bytes;
                 if observe {
@@ -1008,6 +1064,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         _ => {}
                     }
                 }
+                if let Some(range) = outbound.append_range {
+                    if outbound.kind == OutboundKind::MulticastLive {
+                        self.node.live_send_resolved(range.term, range.through);
+                    } else {
+                        let peer = self.sources.get(&outbound.destination).copied();
+                        self.node
+                            .repair_handed_off(range.term, peer, range.first, range.through);
+                    }
+                }
             }
             self.telemetry.multicast_bytes_sent(
                 live_bytes,
@@ -1018,35 +1083,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Some(queued_at) = oldest {
                 self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
             }
-            if !sending_urgent && let Some(pacing) = &mut self.udp_pacing {
-                let repairs = sent.min(self.priority_repair_outbound);
-                self.priority_repair_outbound -= repairs;
-                if repairs < sent {
-                    pacing.priority_repairs_sent = 0;
-                } else {
-                    pacing.priority_repairs_sent += repairs;
-                }
-            }
-            self.retire_sent(sent);
-            if sending_urgent {
-                self.urgent_outbound -= sent;
-            } else if let Some(pacing) = &mut self.udp_pacing {
-                pacing.sent(now, sent_bytes, sent);
-            }
+            self.urgent_outbound = self.urgent_outbound.saturating_sub(sent);
             self.outbound_bytes = self
                 .outbound_bytes
                 .checked_sub(sent_bytes)
                 .expect("outbound byte accounting remains consistent");
             self.telemetry.handoff(sent, sent_bytes);
-            if self.udp_pacing.is_some() && !sending_urgent {
-                break;
-            }
         }
         Ok(())
     }
 
-    fn handoff_outbound(&mut self, count: usize) -> Result<usize, RuntimeError> {
-        let count = count.min(self.outbound.len());
+    fn handoff_outbound(&mut self) -> Result<usize, RuntimeError> {
+        let count = self.outbound.len().min(SEND_BATCH);
         let mut datagrams = self.outbound.range(..count).map(|item| Datagram {
             destination: item.destination,
             bytes: &item.frame,
@@ -1054,17 +1102,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Some(first) = datagrams.next() else {
             return Ok(0);
         };
-        let result = if count <= PACED_SEND_BATCH {
-            let mut batch = [first; PACED_SEND_BATCH];
-            for (slot, datagram) in batch[1..count].iter_mut().zip(datagrams) {
-                *slot = datagram;
-            }
-            self.transport.try_send(&batch[..count])
-        } else {
-            let batch: Vec<_> = std::iter::once(first).chain(datagrams).collect();
-            self.transport.try_send(&batch)
-        };
-        match result {
+        let mut batch = [first; SEND_BATCH];
+        for (slot, datagram) in batch[1..count].iter_mut().zip(datagrams) {
+            *slot = datagram;
+        }
+        match self.transport.try_send(&batch[..count]) {
             Err(TransportError::WouldBlock) => Ok(0),
             Ok(sent) if sent <= count => Ok(sent),
             Ok(_) => Err(RuntimeError::new(
@@ -1074,153 +1116,69 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
     }
 
-    fn retire_sent(&mut self, sent: usize) {
-        for outbound in self.outbound.drain(..sent) {
-            if let Some(range) = outbound.append_range {
-                if outbound.kind == OutboundKind::MulticastLive {
-                    self.node.live_send_resolved(range.term, range.through);
-                } else {
-                    let peer = self.sources.get(&outbound.destination).copied();
-                    self.node
-                        .repair_handed_off(range.term, peer, range.first, range.through);
-                }
-            }
-        }
-    }
-
     fn enqueue_packet(
-        &mut self,
-        destination: SocketAddr,
-        frame: Frame,
-        kind: OutboundKind,
-    ) -> Result<(), RuntimeError> {
-        self.enqueue_packet_with_range(destination, frame, kind, None)
-    }
-
-    fn enqueue_packet_with_range(
         &mut self,
         destination: SocketAddr,
         frame: Frame,
         kind: OutboundKind,
         append_range: Option<AppendRange>,
     ) -> Result<(), RuntimeError> {
-        let heartbeat = kind.is_heartbeat();
-        let urgent = self.udp_pacing.is_some()
-            && (kind == OutboundKind::Control || kind == OutboundKind::Keepalive);
-        let priority_repair = kind == OutboundKind::GapRepair
-            && self.udp_pacing.as_ref().is_some_and(|pacing| {
-                self.priority_repair_outbound + pacing.priority_repairs_sent
-                    < PACED_PRIORITY_REPAIRS
-            });
-        let queued_at = self.telemetry.enabled().then(Instant::now);
-        let max_bytes = if self.udp_pacing.is_some() {
-            // Preserve room for control and a bounded set of exact repairs.
-            let reserve = if urgent {
-                0
-            } else if priority_repair {
-                PACED_SEND_BATCH
-            } else {
-                PACED_SEND_BATCH + PACED_PRIORITY_REPAIRS
-            };
-            MAX_PACED_OUTBOUND_BYTES - Outbound::queued_bytes(reserve * MAX_DATAGRAM_BYTES, reserve)
-        } else {
+        let urgent = matches!(kind, OutboundKind::Control | OutboundKind::Heartbeat);
+        let max_bytes = if urgent {
             MAX_OUTBOUND_BYTES
-        };
-        let frames = self.outbound.len();
-        let lane = if urgent {
-            0..self.urgent_outbound
         } else {
-            self.urgent_outbound..frames
+            MAX_OUTBOUND_BYTES - CONTROL_RESERVE
         };
-        if heartbeat
-            && let Some(existing) = self.outbound.range_mut(lane).rev().find(|outbound| {
-                outbound.destination == destination && (!urgent || outbound.kind.is_heartbeat())
+        let replace = if kind == OutboundKind::Heartbeat {
+            (0..self.urgent_outbound).rev().find(|&index| {
+                let packet = &self.outbound[index];
+                packet.destination == destination && packet.kind == OutboundKind::Heartbeat
             })
-            && existing.kind.is_heartbeat()
-        {
-            let next_bytes = self
-                .outbound_bytes
-                .checked_sub(existing.frame.len())
-                .and_then(|total| total.checked_add(frame.len()))
-                .ok_or_else(|| RuntimeError::new("outbound byte count overflow"))?;
-            let queued_bytes = Outbound::queued_bytes(next_bytes, frames);
-            if queued_bytes > max_bytes && next_bytes > self.outbound_bytes {
-                if self.udp_pacing.is_some() {
-                    self.telemetry.paced_queue_drop();
-                    return Ok(());
-                }
-                return Err(RuntimeError::new(format!(
-                    "outbound byte limit exceeded: {queued_bytes} > {max_bytes}"
-                )));
-            }
-            existing.frame = frame;
-            existing.queued_at = queued_at;
-            self.outbound_bytes = next_bytes;
-            return Ok(());
+        } else {
+            None
+        };
+        let charge = |runtime: &Self| {
+            let old_bytes = replace.map_or(0, |index| runtime.outbound[index].frame.len());
+            let next_bytes = (runtime.outbound_bytes - old_bytes).saturating_add(frame.len());
+            let frames = runtime.outbound.len() + usize::from(replace.is_none());
+            (next_bytes, Outbound::queued_bytes(next_bytes, frames))
+        };
+        let (mut next_bytes, mut queued_bytes) = charge(self);
+        // Large effects may cross the limit even on a writable socket.
+        if queued_bytes > max_bytes && replace.is_none() {
+            self.flush_outbound()?;
+            (next_bytes, queued_bytes) = charge(self);
         }
-
-        let Some(next_bytes) = self.reserve_outbound(frame.len(), max_bytes)? else {
+        if queued_bytes > max_bytes && (replace.is_none() || next_bytes > self.outbound_bytes) {
+            self.telemetry.outbound_queue_drop();
+            // Keep the live watermark moving so the dropped packet is repairable.
             if kind == OutboundKind::MulticastLive
                 && let Some(range) = append_range
             {
                 self.node.live_send_resolved(range.term, range.through);
             }
             return Ok(());
-        };
+        }
+
         let outbound = Outbound {
             destination,
             frame,
             kind,
-            queued_at,
+            queued_at: self.telemetry.enabled().then(Instant::now),
             append_range,
         };
-        self.push_outbound(outbound, urgent, priority_repair);
-        self.outbound_bytes = next_bytes;
-        Ok(())
-    }
-
-    fn push_outbound(&mut self, outbound: Outbound, urgent: bool, priority_repair: bool) {
-        if urgent {
+        if let Some(index) = replace {
+            let existing = &mut self.outbound[index];
+            existing.frame = outbound.frame;
+            existing.queued_at = outbound.queued_at;
+        } else if urgent {
             self.outbound.insert(self.urgent_outbound, outbound);
             self.urgent_outbound += 1;
-        } else if priority_repair {
-            self.outbound.insert(
-                self.urgent_outbound + self.priority_repair_outbound,
-                outbound,
-            );
-            self.priority_repair_outbound += 1;
         } else {
             self.outbound.push_back(outbound);
         }
-    }
-
-    fn reserve_outbound(
-        &mut self,
-        bytes: usize,
-        max_bytes: usize,
-    ) -> Result<Option<usize>, RuntimeError> {
-        // A large replication effect can exceed the queue even on a writable
-        // socket. Send the queued prefix before applying the backlog limit.
-        let queued_bytes = |runtime: &Self| {
-            Outbound::queued_bytes(
-                runtime.outbound_bytes.saturating_add(bytes),
-                runtime.outbound.len() + 1,
-            )
-        };
-        if queued_bytes(self) > max_bytes {
-            self.flush_outbound()?;
-        }
-        let queued_bytes = queued_bytes(self);
-        if queued_bytes > max_bytes {
-            if self.udp_pacing.is_some() {
-                self.telemetry.paced_queue_drop();
-                return Ok(None);
-            }
-            return Err(RuntimeError::new(format!(
-                "outbound byte limit exceeded: {queued_bytes} > {max_bytes}"
-            )));
-        }
-        Ok(Some(self.outbound_bytes + bytes))
+        self.outbound_bytes = next_bytes;
+        Ok(())
     }
 
     fn observe_metrics(&self) {
@@ -1272,7 +1230,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use skiff_core::{Effect, Entry, Event, HardState, Message, Node, Write};
-    use skiff_storage::{MemoryStorage, Storage};
+    use skiff_storage::MemoryStorage;
     use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
     use skiff_transport::{
         Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
@@ -1280,9 +1238,8 @@ mod tests {
     };
 
     use super::{
-        IDLE_SLEEP, MAX_DEFERRED_RETRIES, MAX_OUTBOUND_BYTES, MAX_PACED_OUTBOUND_BYTES, Outbound,
-        OutboundKind, PACED_PRIORITY_REPAIRS, PACED_SEND_BATCH, Persistence, Runtime,
-        RuntimeConfig, RuntimeError, persistence::Completion,
+        CONTROL_RESERVE, MAX_OUTBOUND_BYTES, Outbound, OutboundKind, Persistence, Runtime,
+        RuntimeConfig, RuntimeError, SEND_BATCH, persistence::Completion,
     };
     use crate::telemetry::Telemetry;
 
@@ -1291,7 +1248,6 @@ mod tests {
         election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
         heartbeat_interval: Duration::from_millis(25),
         multicast_group: None,
-        replicate_before_sync: false,
         append_frame_bytes: MAX_DATAGRAM_BYTES,
     };
 
@@ -1301,11 +1257,12 @@ mod tests {
 
     impl DatagramTransport for PartialThenBlockedTransport {
         fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, TransportError> {
+            assert!(datagrams.len() <= SEND_BATCH);
             if self.sent_prefix == 0 {
                 return Err(TransportError::WouldBlock);
             }
             let sent = self.sent_prefix.min(datagrams.len());
-            self.sent_prefix = 0;
+            self.sent_prefix -= sent;
             Ok(sent)
         }
 
@@ -1421,62 +1378,61 @@ mod tests {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
         for size in [1, MAX_DATAGRAM_BYTES] {
             let mut runtime = runtime(BLOCKED);
-            let fits = MAX_OUTBOUND_BYTES / Outbound::queued_bytes(size, 1);
+            let fits = (MAX_OUTBOUND_BYTES - CONTROL_RESERVE) / Outbound::queued_bytes(size, 1);
             let frame: Frame = vec![0; size].into();
             for _ in 0..fits {
                 runtime
-                    .enqueue_packet(destination, frame.clone(), OutboundKind::Append)
+                    .enqueue_packet(destination, frame.clone(), OutboundKind::Append, None)
                     .unwrap();
             }
             runtime.flush_outbound().unwrap();
             assert_eq!(runtime.outbound.len(), fits);
             assert_eq!(runtime.outbound_bytes, fits * size);
-            assert!(
-                runtime
-                    .enqueue_packet(destination, frame, OutboundKind::Append)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("outbound byte limit exceeded")
-            );
+            runtime
+                .enqueue_packet(destination, frame, OutboundKind::Append, None)
+                .unwrap();
+            assert_eq!(runtime.outbound.len(), fits);
         }
     }
 
     #[test]
-    fn paced_queue_reserves_bytes_for_control_and_priority_repairs() {
+    fn saturated_data_queue_reserves_space_and_hands_control_off_first() {
         let destination = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(BLOCKED);
         let frame: Frame = vec![0; MAX_DATAGRAM_BYTES].into();
-        let slots = MAX_PACED_OUTBOUND_BYTES / Outbound::queued_bytes(frame.len(), 1);
-        let bulk = slots - PACED_SEND_BATCH - PACED_PRIORITY_REPAIRS;
+        let bulk = (MAX_OUTBOUND_BYTES - CONTROL_RESERVE) / Outbound::queued_bytes(frame.len(), 1);
         for _ in 0..=bulk {
             runtime
-                .enqueue_packet(destination, frame.clone(), OutboundKind::Append)
+                .enqueue_packet(destination, frame.clone(), OutboundKind::Append, None)
                 .unwrap();
         }
         assert_eq!(runtime.outbound.len(), bulk);
-        for _ in 0..PACED_PRIORITY_REPAIRS {
+        for _ in 0..SEND_BATCH {
             runtime
-                .enqueue_packet(destination, frame.clone(), OutboundKind::GapRepair)
+                .enqueue_packet(destination, frame.clone(), OutboundKind::Control, None)
                 .unwrap();
         }
-        for _ in 0..PACED_SEND_BATCH {
-            runtime
-                .enqueue_packet(destination, frame.clone(), OutboundKind::Control)
-                .unwrap();
-        }
-        assert_eq!(runtime.outbound.len(), slots);
-        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS);
-        assert_eq!(runtime.urgent_outbound, PACED_SEND_BATCH);
-        assert_eq!(runtime.outbound_bytes, slots * frame.len());
+        runtime.transport.sent_prefix = SEND_BATCH;
+        runtime.flush_outbound().unwrap();
+        assert_eq!(runtime.urgent_outbound, 0);
+        assert_eq!(runtime.outbound.len(), bulk);
+        assert_eq!(runtime.outbound_bytes, bulk * frame.len());
     }
 
     #[test]
     fn partial_send_removes_only_sent_datagram_bytes() {
         let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 2 });
-        for size in [10, 20, 30] {
+        let mut runtime = runtime(PartialThenBlockedTransport {
+            sent_prefix: SEND_BATCH + 2,
+        });
+        for size in std::iter::repeat_n(1, SEND_BATCH).chain([10, 20, 30]) {
             runtime
-                .enqueue_packet(destination, vec![0; size].into(), OutboundKind::Append)
+                .enqueue_packet(
+                    destination,
+                    vec![0; size].into(),
+                    OutboundKind::Append,
+                    None,
+                )
                 .unwrap();
         }
 
@@ -1487,114 +1443,17 @@ mod tests {
     }
 
     #[test]
-    fn udp_pacing_limits_append_bursts_without_blocking_control() {
+    fn heartbeats_coalesce_without_displacing_other_control_or_data() {
         let destination = "127.0.0.1:9102".parse().unwrap();
-        let network = SimulatedNetwork::default();
-        let sender = network.bind("127.0.0.1:9101".parse().unwrap()).unwrap();
-        let _receiver = network.bind(destination).unwrap();
-        let mut runtime = runtime(sender).with_udp_pacing(1000u32.try_into().unwrap());
-        for _ in 0..=PACED_SEND_BATCH {
-            runtime
-                .enqueue_packet(destination, vec![1; 1024].into(), OutboundKind::Append)
-                .unwrap();
-        }
-        runtime.flush_outbound().unwrap();
-        assert_eq!(network.pending().len(), PACED_SEND_BATCH);
-        assert_eq!(runtime.outbound_bytes, 1024);
-
-        runtime.udp_pacing.as_mut().unwrap().next_send = Instant::now() + Duration::from_secs(60);
-        runtime
-            .enqueue_packet(destination, vec![2].into(), OutboundKind::Control)
-            .unwrap();
-        runtime.flush_outbound().unwrap();
-        assert_eq!(network.pending().len(), PACED_SEND_BATCH + 1);
-        assert_eq!(runtime.urgent_outbound, 0);
-        assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 1);
-
-        runtime.udp_pacing.as_mut().unwrap().next_send = Instant::now();
-        runtime.flush_outbound().unwrap();
-        assert_eq!(network.pending().len(), PACED_SEND_BATCH + 2);
-        assert_eq!(runtime.outbound_bytes, 0);
-    }
-
-    #[test]
-    fn pacing_recovers_small_wakeup_delays_without_banking_idle_credit() {
-        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
-        let pacing = runtime.udp_pacing.as_mut().unwrap();
-        let scheduled = pacing.next_send;
-        let step = Duration::from_micros(100);
-        assert_eq!(
-            pacing.until_send(scheduled.checked_sub(step).unwrap()),
-            step
-        );
-        assert!(pacing.until_send(scheduled + step) < IDLE_SLEEP);
-        let interval = pacing.send_time(32 * 1024, 32);
-        let slightly_late = scheduled + interval / 4;
-
-        pacing.sent(slightly_late, 32 * 1024, 32);
-        assert_eq!(pacing.next_send, scheduled + interval);
-
-        let long_after_due = scheduled + Duration::from_secs(1);
-        pacing.sent(long_after_due, 32 * 1024, 32);
-        assert_eq!(
-            pacing.next_send.duration_since(long_after_due),
-            interval.checked_sub(interval / 2).unwrap()
-        );
-    }
-
-    #[test]
-    fn paced_backlog_only_defers_retries_for_a_bounded_time() {
-        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
-        let pacing = runtime.udp_pacing.as_mut().unwrap();
-        for _ in 0..MAX_DEFERRED_RETRIES {
-            assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
-        }
-        assert_eq!(pacing.heartbeat(true), Event::HeartbeatTimeout);
-        assert_eq!(pacing.heartbeat(true), Event::HeartbeatKeepalive);
-        assert_eq!(pacing.heartbeat(false), Event::HeartbeatTimeout);
-        assert_eq!(pacing.deferred_retries, 0);
-    }
-
-    #[test]
-    fn targeted_repairs_get_a_bounded_head_start() {
-        let destination = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(PartialThenBlockedTransport { sent_prefix: 1 })
-            .with_udp_pacing(1000u32.try_into().unwrap());
-        runtime
-            .enqueue_packet(destination, vec![1].into(), OutboundKind::Append)
-            .unwrap();
-        for _ in 0..PACED_PRIORITY_REPAIRS {
-            runtime
-                .enqueue_packet(destination, vec![2].into(), OutboundKind::GapRepair)
-                .unwrap();
-        }
-        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS);
-        assert_eq!(runtime.outbound.back().unwrap().frame.as_ref(), [1]);
-        runtime.flush_outbound().unwrap();
-        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS - 1);
-        runtime
-            .enqueue_packet(destination, vec![3].into(), OutboundKind::GapRepair)
-            .unwrap();
-        assert_eq!(runtime.priority_repair_outbound, PACED_PRIORITY_REPAIRS - 1);
-        assert_eq!(
-            runtime.outbound[PACED_PRIORITY_REPAIRS - 1].frame.as_ref(),
-            [1]
-        );
-        assert_eq!(runtime.outbound.back().unwrap().frame.as_ref(), [3]);
-    }
-
-    #[test]
-    fn paced_keepalives_coalesce_without_displacing_other_control() {
-        let destination = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(BLOCKED).with_udp_pacing(1000u32.try_into().unwrap());
+        let mut runtime = runtime(BLOCKED);
         for (value, kind) in [
-            (1, OutboundKind::Keepalive),
+            (1, OutboundKind::Heartbeat),
             (2, OutboundKind::Control),
-            (3, OutboundKind::Keepalive),
+            (3, OutboundKind::Heartbeat),
             (4, OutboundKind::Append),
         ] {
             runtime
-                .enqueue_packet(destination, vec![value].into(), kind)
+                .enqueue_packet(destination, vec![value].into(), kind, None)
                 .unwrap();
         }
         assert_eq!(runtime.urgent_outbound, 2);
@@ -1617,34 +1476,6 @@ mod tests {
         });
         assert!(runtime.receive().unwrap());
         assert!(!runtime.receive().unwrap());
-    }
-
-    #[test]
-    fn coalesces_only_consecutive_per_recipient_heartbeats() {
-        let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
-        let mut runtime = runtime(BLOCKED);
-        runtime
-            .enqueue_packet(destination, vec![1; 64].into(), OutboundKind::Heartbeat)
-            .unwrap();
-        runtime
-            .enqueue_packet(destination, vec![2; 72].into(), OutboundKind::Heartbeat)
-            .unwrap();
-        assert_eq!(runtime.outbound.len(), 1);
-        assert_eq!(runtime.outbound_bytes, 72);
-        assert_eq!(runtime.outbound.front().unwrap().frame.as_ref()[0], 2);
-
-        runtime
-            .enqueue_packet(destination, vec![3; 84].into(), OutboundKind::Append)
-            .unwrap();
-        runtime
-            .enqueue_packet(destination, vec![4; 64].into(), OutboundKind::Heartbeat)
-            .unwrap();
-        runtime
-            .enqueue_packet(destination, vec![5; 64].into(), OutboundKind::Append)
-            .unwrap();
-
-        assert_eq!(runtime.outbound.len(), 4);
-        assert_eq!(runtime.outbound_bytes, 72 + 84 + 64 + 64);
     }
 
     fn fanout_runtime(

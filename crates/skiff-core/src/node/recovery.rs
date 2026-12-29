@@ -1,13 +1,9 @@
 use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
-use core::{
-    cell::{Cell, RefCell},
-    error::Error,
-    fmt,
-};
+use core::{cell::Cell, error::Error, fmt};
 
-use crate::{Entry, HardState, LogHistory, LogIndex, LogRevision, NodeId, RecoveredState, Term};
+use crate::{Entry, HardState, LogHistory, LogIndex, LogPosition, NodeId, RecoveredState, Term};
 
-use super::{LogState, Node, RoleState};
+use super::{LogState, Node, RoleState, log::Anchor};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecoveryError {
@@ -48,6 +44,8 @@ impl Error for RecoveryError {}
 #[derive(Clone, Debug)]
 pub struct RecoveryScan {
     hard_state: HardState,
+    anchor: Anchor,
+    checkpoint: LogPosition,
     through: LogIndex,
     byte_end: u64,
     tail_term: Term,
@@ -60,12 +58,60 @@ impl RecoveryScan {
     pub const fn new(hard_state: HardState) -> Self {
         Self {
             hard_state,
+            anchor: Anchor {
+                position: LogPosition { index: 0, term: 0 },
+                byte_end: 0,
+            },
+            checkpoint: LogPosition { index: 0, term: 0 },
             through: 0,
             byte_end: 0,
             tail_term: 0,
             tail_len: 0,
             error: None,
         }
+    }
+
+    /// Validate the retained suffix of a selected snapshot. The caller must
+    /// restore the committed application image before processing events.
+    #[must_use]
+    pub fn from_snapshot(hard_state: HardState, position: LogPosition, byte_end: u64) -> Self {
+        let error = if position.index == 0 {
+            Some(RecoveryError::InvalidHistoryPosition(position.index))
+        } else {
+            validate_recovered_entry(
+                position.index,
+                position.index,
+                0,
+                position.term,
+                hard_state.current_term,
+            )
+            .err()
+        };
+        Self {
+            hard_state,
+            anchor: Anchor { position, byte_end },
+            checkpoint: position,
+            through: position.index,
+            byte_end,
+            tail_term: position.term,
+            tail_len: 0,
+            error,
+        }
+    }
+
+    /// Keep older WAL history readable while recovering the application at
+    /// a selected checkpoint. Supply this before scanning any WAL records.
+    #[must_use]
+    pub fn with_checkpoint(mut self, position: LogPosition) -> Self {
+        if self.through != self.anchor.position.index
+            || position.index <= self.anchor.position.index
+            || position.term < self.anchor.position.term
+            || position.term == 0
+        {
+            self.error = Some(RecoveryError::InvalidHistoryPosition(position.index));
+        }
+        self.checkpoint = position;
+        self
     }
 
     /// Record Raft metadata without retaining the command. A semantic error is
@@ -75,6 +121,10 @@ impl RecoveryScan {
             return;
         }
         if command_len > isize::MAX as usize {
+            self.error = Some(RecoveryError::InvalidHistoryPosition(index));
+            return;
+        }
+        if index == self.checkpoint.index && term != self.checkpoint.term {
             self.error = Some(RecoveryError::InvalidHistoryPosition(index));
             return;
         }
@@ -101,7 +151,7 @@ impl RecoveryScan {
 impl Node {
     #[must_use]
     pub fn new(id: NodeId, peer_ids: impl IntoIterator<Item = NodeId>) -> Option<Self> {
-        Self::recover(id, peer_ids, RecoveredState::default()).ok()
+        Self::empty(id, peer_ids, HardState::default()).ok()
     }
 
     /// Restores a node from durable hard state and a complete durable log.
@@ -118,39 +168,42 @@ impl Node {
         peer_ids: impl IntoIterator<Item = NodeId>,
         recovered: RecoveredState,
     ) -> Result<Self, RecoveryError> {
+        let mut node = Self::empty(id, peer_ids, recovered.hard_state)?;
+        let mut scan = RecoveryScan::new(recovered.hard_state);
+        node.log.byte_ends.reserve_exact(recovered.log.len());
+        for entry in &recovered.log {
+            let end = scan.byte_end.saturating_add(entry.replication_bytes());
+            scan.record(entry.index, entry.term, entry.command.len(), end);
+            if let Some(error) = scan.error {
+                return Err(error);
+            }
+            node.log.byte_ends.push(end);
+        }
+        node.log.entries = recovered.log;
+        node.log.durable_index = scan.through;
+        node.log.replication_index = scan.through;
+        Ok(node)
+    }
+
+    fn empty(
+        id: NodeId,
+        peer_ids: impl IntoIterator<Item = NodeId>,
+        hard_state: HardState,
+    ) -> Result<Self, RecoveryError> {
         let voters = validate_voters(id, peer_ids)?;
-        validate_recovered_state(&voters, &recovered)?;
+        validate_recovered_vote(
+            hard_state,
+            hard_state
+                .voted_for
+                .is_none_or(|voter| voters.contains(&voter)),
+        )?;
         let quorum_matches = Vec::with_capacity(voters.len());
-        let durable_index = recovered.log.last().map_or(0, |entry| entry.index);
-        let mut offset = 0;
-        let byte_ends = recovered
-            .log
-            .iter()
-            .map(|entry| {
-                offset += entry.replication_bytes();
-                offset
-            })
-            .collect();
         Ok(Self {
             id,
             voters,
-            hard_state: recovered.hard_state,
+            hard_state,
             role: RoleState::Follower(None),
-            log: LogState {
-                entries: recovered.log,
-                byte_ends,
-                base: 0,
-                base_bytes: 0,
-                history: None,
-                history_error: RefCell::default(),
-                inherited_index: 0,
-                revision: LogRevision::INITIAL,
-                replication_index: durable_index,
-                durable_index,
-                commit_index: 0,
-                apply_requested_index: 0,
-                applied_index: 0,
-            },
+            log: LogState::default(),
             pending_write: None,
             replication_window: Self::DEFAULT_REPLICATION_WINDOW,
             replication_window_bytes: u64::MAX,
@@ -161,9 +214,9 @@ impl Node {
         })
     }
 
-    /// Restores a node from the storage scan of its durable prefix.
-    /// `history` and `tail` must supply the same selected prefix as `scan`.
-    /// Only the tail entry is retained in the hot log.
+    /// Restores a node from the storage scan of its retained log.
+    /// `history` and `tail` must supply the same retained suffix as `scan`.
+    /// Restore its selected application image before processing events.
     ///
     /// # Errors
     ///
@@ -176,30 +229,30 @@ impl Node {
         tail: Option<Entry>,
         history: Box<dyn LogHistory>,
     ) -> Result<Self, RecoveryError> {
-        let mut node = Self::recover(
-            id,
-            peer_ids,
-            RecoveredState {
-                hard_state: scan.hard_state,
-                log: Vec::new(),
-            },
-        )?;
+        let mut node = Self::empty(id, peer_ids, scan.hard_state)?;
         if let Some(error) = scan.error {
             return Err(error);
         }
         if scan.through != durable_index {
             return Err(RecoveryError::InvalidHistoryPosition(durable_index));
         }
+        if scan.checkpoint.index > durable_index {
+            return Err(RecoveryError::InvalidHistoryPosition(scan.checkpoint.index));
+        }
+        let floor = scan.anchor.position.index;
+        node.log.anchor = scan.anchor;
+        node.log.hot_base = floor;
+        node.log.hot_base_bytes = scan.anchor.byte_end;
         match tail {
-            None if durable_index == 0 => {}
+            None if durable_index == floor => {}
             Some(entry)
-                if durable_index != 0
+                if durable_index > floor
                     && entry.index == durable_index
                     && entry.term == scan.tail_term
                     && entry.command.len() == scan.tail_len =>
             {
-                node.log.base = durable_index - 1;
-                node.log.base_bytes = scan.byte_end - entry.replication_bytes();
+                node.log.hot_base = durable_index - 1;
+                node.log.hot_base_bytes = scan.byte_end - entry.replication_bytes();
                 node.log.push(entry);
             }
             _ => return Err(RecoveryError::InvalidHistoryPosition(durable_index)),
@@ -207,6 +260,9 @@ impl Node {
         node.log.history = Some(history);
         node.log.replication_index = durable_index;
         node.log.durable_index = durable_index;
+        node.log.commit_index = scan.checkpoint.index;
+        node.log.apply_requested_index = scan.checkpoint.index;
+        node.log.applied_index = scan.checkpoint.index;
         Ok(node)
     }
 }
@@ -254,30 +310,6 @@ fn validate_voters(
         return Err(RecoveryError::TooFewVoters);
     }
     Ok(voters)
-}
-
-fn validate_recovered_state(
-    voters: &BTreeSet<NodeId>,
-    recovered: &RecoveredState,
-) -> Result<(), RecoveryError> {
-    let vote_is_member = recovered
-        .hard_state
-        .voted_for
-        .is_none_or(|voter| voters.contains(&voter));
-    validate_recovered_vote(recovered.hard_state, vote_is_member)?;
-    let mut previous_term = 0;
-    for (offset, entry) in recovered.log.iter().enumerate() {
-        let expected = offset as LogIndex + 1;
-        validate_recovered_entry(
-            expected,
-            entry.index,
-            previous_term,
-            entry.term,
-            recovered.hard_state.current_term,
-        )?;
-        previous_term = entry.term;
-    }
-    Ok(())
 }
 
 fn validate_recovered_vote(state: HardState, vote_is_member: bool) -> Result<(), RecoveryError> {

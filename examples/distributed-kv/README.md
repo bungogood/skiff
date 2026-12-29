@@ -33,6 +33,15 @@ to stop the processes. Reuse the same configs to replay their state on
 restart, skipping `--init`. Use fresh directories for older development
 builds or for a clean run.
 
+`SAVE` saves the contacted voter's local applied state, on the leader or a
+follower. Wait for `OK` before testing a restart. The KV map shares an
+immutable root with a background writer, and Skiff restores the image
+before replaying the committed suffix. `SAVE` waits on the Redis connection;
+the voter continues to process Raft traffic during image serialization.
+The example configs retain the full WAL. To enable segment reclamation and
+automatic follower installation, configure [snapshot transfer](../../docs/SNAPSHOTS.md)
+on all voters.
+
 ## See the metrics
 
 Optionally start the included [Grafana stack](../grafana/README.md) and set
@@ -60,11 +69,11 @@ OTLP endpoint configured, the demo does not start an exporter.
 
 Start with [src/kv.rs](src/kv.rs) for the replicated command format,
 deterministic apply, and typed reply. [src/main.rs](src/main.rs) translates
-between that interface and RESP. `Voter::bootstrap` creates storage once;
-`Voter::start` reopens it with your callback. `Client::execute` returns the
-typed reply after commit
-and local apply; if the outcome is unknown, retry only when the operation
-is safe to repeat.
+between that interface and RESP. `Voter::bootstrap` creates storage once.
+The example reopens it with `Voter::start_with_snapshots`. Its state machine
+also implements `SnapshotStateMachine` for capture and restore.
+`Client::execute` returns the typed reply after commit and local apply; if
+the outcome is unknown, retry only if the operation is safe to repeat.
 
 For a file-sharing service, the same pattern can replicate operations such
 as publishing a file reference or changing its permissions. Keep the file

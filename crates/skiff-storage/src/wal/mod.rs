@@ -1,6 +1,6 @@
 pub(crate) mod format;
-mod head;
 pub(crate) mod history;
+mod root;
 mod segment;
 mod truncate;
 
@@ -8,41 +8,48 @@ pub use format::wal_record_bytes;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Seek, SeekFrom, Write};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 use crc32c::crc32c_append;
-use skiff_core::{Entry, LogIndex, RecoveryScan};
+use skiff_core::{Entry, HardState, LogIndex, LogPosition, RecoveryScan, Term};
 
 use crate::fs::{acquire_lock, sync_directory, sync_with_timing};
-use crate::{Config, Error};
+use crate::{Config, Error, PreparedSnapshot, snapshot};
 
-use format::{
-    HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SegmentHeader, encode_header_slot, encode_record,
-    record_len,
-};
+use format::{Record, SEGMENT_HEADER_BYTES, SegmentHeader, encode_record, record_len};
 use history::{INDEX_STRIDE, Index, Position, Reader};
+use root::Root;
 use segment::{ActiveSegment, PreparedSegment};
 
-pub(crate) fn has_committed_segments(directory: &Path) -> Result<bool, Error> {
-    Ok(!segment::committed(directory)?.is_empty())
-}
-
 pub(crate) type ScannedLog = (RecoveryScan, Option<Entry>);
+
+/// Which WAL entries remain visible after a snapshot is selected.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotLog {
+    /// Keep all entries for replay and follower repair.
+    Full,
+    /// Keep entries after a matching durable anchor.
+    Suffix,
+    /// Replace all entries with the snapshot anchor.
+    Empty,
+}
 
 pub struct SegmentedWal {
     _lock_file: File,
     directory: PathBuf,
     config: Config,
     active: ActiveSegment,
+    root: Root,
     last_index: LogIndex,
     durable_index: LogIndex,
     index: Arc<RwLock<Index>>,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
     write_buffer: Vec<u8>,
+    append_marks: Vec<(LogIndex, Position)>,
     batch_start: u64,
     batch_crc: u32,
     last_checkpoint_sync_ns: Option<u64>,
@@ -63,8 +70,8 @@ impl SegmentedWal {
     pub(crate) fn open_scanned<T>(
         directory: &Path,
         config: Config,
-        scan: Option<RecoveryScan>,
-        require_head: bool,
+        hard_state: Option<HardState>,
+        require_root: bool,
         validate: impl FnOnce(&Self, Option<ScannedLog>) -> Result<T, Error>,
     ) -> Result<(Self, T), Error> {
         let config = config.validate()?;
@@ -72,30 +79,49 @@ impl SegmentedWal {
         fs::create_dir_all(&directory)?;
         let lock_file = acquire_lock(&directory, "writer.lock")?;
         sync_directory(&directory)?;
-        let expected_head = head::read(&directory, require_head)?;
-        let cut = truncate::resume(&directory)?;
-
-        let mut segment_paths = segment::committed(&directory)?;
-        segment_paths.sort_by_key(|(id, _)| *id);
-        let expected_head = cut.or(expected_head);
-        let last_segment = segment_paths.last().map(|(id, _)| *id);
-        if let Some(expected) = expected_head
-            && !last_segment.is_some_and(|id| id == expected || expected.checked_add(1) == Some(id))
-        {
-            return Err(Error::corruption(
-                &directory,
-                0,
-                "WAL head segment is missing or unexpected",
-            ));
+        let discovered = segment::committed(&directory)?;
+        if require_root && discovered.is_empty() {
+            return Err(Error::MissingWalSegments { directory });
         }
-        let (active, index, scanned) = recover_index(&directory, config, &segment_paths, scan)?;
-        if expected_head != Some(active.id)
-            && (active.generation != 0 || expected_head.is_none() && active.id != 0)
-        {
+        let mut root = Root::read(&directory, require_root)?;
+        if let Some(snapshot) = root.and_then(Root::floor) {
+            File::open(snapshot::image_path(&directory, snapshot.index))?;
+        }
+        truncate::resume(&directory, root.as_mut(), &discovered)?;
+        let segment_paths = if let Some(selected) = root {
+            let start = discovered.partition_point(|(id, _)| *id < selected.first);
+            let end = discovered.partition_point(|(id, _)| *id <= selected.active);
+            let segment_paths = &discovered[start..end];
+            if segment_paths.last().map(|(id, _)| *id) != Some(selected.active) {
+                return Err(Error::corruption(
+                    &directory,
+                    0,
+                    "WAL root's active segment is missing",
+                ));
+            }
+            if segment_paths.first().map(|(id, _)| *id) != Some(selected.first) {
+                return Err(Error::corruption(
+                    &directory,
+                    0,
+                    "WAL root's first segment is missing",
+                ));
+            }
+            segment_paths
+        } else {
+            &discovered
+        };
+        let (active, index, scanned) = recover_index(
+            &directory,
+            config,
+            segment_paths,
+            root.unwrap_or_default(),
+            hard_state,
+        )?;
+        if root.is_none() && (active.id != 0 || active.generation != 0 || index.last != 0) {
             return Err(Error::corruption(
                 &directory,
                 0,
-                "WAL contains entries beyond its published head segment",
+                "WAL contains entries without a published root",
             ));
         }
         let last_index = index.last;
@@ -105,11 +131,13 @@ impl SegmentedWal {
             config,
             batch_start: active.write_offset,
             active,
+            root: root.unwrap_or_default(),
             last_index,
             durable_index: last_index,
             index: Arc::new(RwLock::new(index)),
             preparation: None,
             write_buffer: Vec::new(),
+            append_marks: Vec::new(),
             batch_crc: 0,
             last_checkpoint_sync_ns: None,
             poisoned: false,
@@ -118,8 +146,24 @@ impl SegmentedWal {
         if !segment_paths.is_empty() {
             segment::stabilize(&mut wal.active.file, wal.active.generation)?;
         }
-        if expected_head != Some(wal.active.id) {
-            head::publish(&wal.directory, wal.active.id)?;
+        if root.is_none() {
+            wal.root.publish(&wal.directory)?;
+        }
+        if let Some(floor) = wal.root.floor() {
+            let images = snapshot::obsolete_images(&wal.directory, floor.index)?;
+            if !images.is_empty()
+                || discovered
+                    .first()
+                    .is_some_and(|(id, _)| *id < wal.root.first)
+            {
+                // Validate the selected image before deleting anything left
+                // behind by an interrupted activation.
+                snapshot::restore(&wal.directory, floor, |reader| {
+                    io::copy(reader, &mut io::sink())
+                })?;
+                segment::reclaim_prefix(&wal.directory, &discovered, wal.root.first)?;
+                snapshot::reclaim_images(&wal.directory, images)?;
+            }
         }
         wal.maybe_prepare_next();
         Ok((wal, validated))
@@ -135,16 +179,47 @@ impl SegmentedWal {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        self.index.read().map_err(|_| Error::Poisoned)?.visit(
-            &self.directory,
-            range,
-            |_, entry| entries.push(entry),
-        )?;
+        self.index
+            .read()
+            .map_err(|_| Error::Poisoned)?
+            .visit_records(&self.directory, range, |_, record, buffer| {
+                entries.push(record.take_entry(buffer));
+            })?;
         Ok(entries)
     }
 
     pub(crate) fn reader(&self) -> Reader {
         Reader::new(self.directory.clone(), Arc::clone(&self.index))
+    }
+
+    pub(crate) fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Error> {
+        self.lookup(index, Record::take_entry)
+    }
+
+    pub(crate) fn term(&self, index: LogIndex) -> Result<Option<Term>, Error> {
+        match index {
+            0 => Ok(Some(0)),
+            index if index == self.retained_floor().index => Ok(Some(self.retained_floor().term)),
+            index => self.lookup(index, |record, _| record.term),
+        }
+    }
+
+    fn lookup<T>(
+        &self,
+        index: LogIndex,
+        mut select: impl FnMut(Record, &mut Vec<u8>) -> T,
+    ) -> Result<Option<T>, Error> {
+        if index <= self.retained_floor().index || index > self.last_index {
+            return Ok(None);
+        }
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        self.index.read().map_err(|_| Error::Poisoned)?.lookup(
+            &self.directory,
+            index,
+            |_, record, buffer| select(record, buffer),
+        )
     }
 
     #[must_use]
@@ -155,6 +230,163 @@ impl SegmentedWal {
     #[must_use]
     pub fn durable_index(&self) -> LogIndex {
         self.durable_index
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn snapshot_position(&self) -> std::io::Result<Option<LogPosition>> {
+        if self.poisoned {
+            return Err(std::io::Error::other(Error::Poisoned));
+        }
+        Ok(self.root.snapshot)
+    }
+
+    pub(crate) fn retained_floor(&self) -> LogPosition {
+        self.root.floor().unwrap_or_default()
+    }
+
+    pub(crate) fn select_snapshot(
+        &mut self,
+        prepared: PreparedSnapshot,
+        log: SnapshotLog,
+    ) -> Result<LogPosition, Error> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        let position = prepared.position();
+        let previous = self.root.snapshot;
+        if previous == Some(position)
+            && (log == SnapshotLog::Full || log == SnapshotLog::Suffix && self.root.retained)
+        {
+            return Ok(position);
+        }
+        if log == SnapshotLog::Full && self.root.retained {
+            return Err(Error::CompactedLog(self.retained_floor()));
+        }
+        if position.index == 0
+            || position.index == LogIndex::MAX
+            || position.term == 0
+            || previous.is_some_and(|previous| {
+                position.index < previous.index
+                    || position.term < previous.term
+                    || (position.index == previous.index
+                        && (log == SnapshotLog::Empty || position != previous))
+            })
+        {
+            return Err(Error::InvalidSnapshotPosition(position));
+        }
+        let anchor_segment = if log == SnapshotLog::Empty {
+            None
+        } else {
+            if position.index > self.durable_index {
+                return Err(Error::InvalidSnapshotPosition(position));
+            }
+            let anchor = self.index.read().map_err(|_| Error::Poisoned)?.lookup(
+                &self.directory,
+                position.index,
+                |location, record, _| (location.segment, record.term),
+            )?;
+            let Some((id, term)) = anchor else {
+                return Err(Error::InvalidSnapshotPosition(position));
+            };
+            if position.term != term {
+                return Err(Error::InvalidSnapshotPosition(position));
+            }
+            Some(id)
+        };
+        let result = if log == SnapshotLog::Full {
+            let next = Root {
+                snapshot: Some(position),
+                ..self.root
+            };
+            select_image(&self.directory, &mut self.root, prepared, next).map(|()| {
+                if let Some(previous) = previous {
+                    let _ = fs::remove_file(snapshot::image_path(&self.directory, previous.index));
+                }
+            })
+        } else {
+            self.compact_snapshot(prepared, anchor_segment)
+        };
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result.map(|()| position)
+    }
+
+    fn compact_snapshot(
+        &mut self,
+        prepared: PreparedSnapshot,
+        anchor_segment: Option<u64>,
+    ) -> Result<(), Error> {
+        let position = prepared.position();
+        let first_index = position.index + 1;
+        let segments = segment::committed(&self.directory)?;
+        let mut next = Root {
+            snapshot: Some(position),
+            retained: true,
+            anchorless: anchor_segment.is_none(),
+            ..self.root
+        };
+        let fresh = if let Some(id) = anchor_segment {
+            next.first = id;
+            None
+        } else {
+            let id = segments
+                .last()
+                .map_or(self.root.active, |(id, _)| *id)
+                .max(self.root.active)
+                .checked_add(1)
+                .ok_or_else(|| {
+                    Error::corruption(&self.directory, 0, "segment IDs are exhausted")
+                })?;
+            if let Some(preparation) = self.preparation.take()
+                && let Ok(Ok(prepared)) = preparation.join()
+            {
+                prepared.discard()?;
+            }
+            let prepared = segment::prepare(&self.directory, self.config.segment_bytes, id)?;
+            let active = segment::activate(
+                prepared,
+                &self.directory,
+                first_index,
+                self.config.segment_bytes,
+            )?;
+            next.first = id;
+            next.active = id;
+            Some(active)
+        };
+        let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
+        let first = if let Some(active) = &fresh {
+            Position::segment_start(active.id, 0)
+        } else {
+            // Resolve the first visible record before removing any sparse marks.
+            indexed
+                .lookup(&self.directory, first_index, |location, _, _| location)?
+                .unwrap_or(indexed.end)
+        };
+        select_image(&self.directory, &mut self.root, prepared, next)?;
+        if let Some(active) = fresh {
+            self.active = active;
+            self.batch_start = self.active.write_offset;
+            self.batch_crc = 0;
+            self.last_index = position.index;
+            self.durable_index = position.index;
+            indexed.last = position.index;
+            indexed.end = first;
+            indexed.positions.clear();
+        } else {
+            indexed.positions = indexed.positions.split_off(&first_index);
+        }
+        indexed.first = first_index;
+        indexed.positions.insert(first_index, first);
+        indexed.revision += 1;
+        segment::reclaim_prefix(&self.directory, &segments, next.first)?;
+        drop(indexed);
+        let images = snapshot::obsolete_images(&self.directory, position.index)?;
+        snapshot::reclaim_images(&self.directory, images)?;
+        Ok(())
     }
 
     pub(crate) fn last_checkpoint_sync_ns(&self) -> Option<u64> {
@@ -204,6 +436,10 @@ impl SegmentedWal {
         if self.durable_index != self.last_index
             || entry.index == 0
             || entry.index > self.durable_index
+            || self
+                .root
+                .snapshot
+                .is_some_and(|snapshot| entry.index <= snapshot.index)
         {
             return Err(Error::InvalidSuffixReplacement(entry.index));
         }
@@ -220,28 +456,18 @@ impl SegmentedWal {
             prepared.discard()?;
         }
         let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
-        let mut cut = None;
-        indexed.visit(
-            &self.directory,
-            entry.index..entry.index.saturating_add(1),
-            |position, _| cut = Some(position),
-        )?;
-        let cut = cut.expect("replacement index is present");
+        let cut = indexed
+            .lookup(&self.directory, entry.index, |position, _, _| position)?
+            .expect("replacement index is present");
         let header = truncate::plan(&self.directory, cut.segment, cut.offset, entry.index - 1)?;
-        let file = truncate::publish(&self.directory, header)?;
-        self.active = ActiveSegment {
-            id: header.id,
-            first_index: header.first_index,
-            file,
-            write_offset: header.write_offset,
-            generation: header.generation,
-        };
+        let file = truncate::publish(&self.directory, header, &mut self.root)?;
+        self.active = ActiveSegment::new(file, header);
         self.batch_start = header.write_offset;
         self.batch_crc = 0;
         self.last_index = header.durable_index;
         self.durable_index = header.durable_index;
         indexed.positions.split_off(&entry.index);
-        if cut.offset == SEGMENT_HEADER_BYTES {
+        if entry.index == indexed.first || cut.offset == SEGMENT_HEADER_BYTES {
             indexed.positions.insert(entry.index, cut);
         }
         indexed.end = cut;
@@ -254,57 +480,57 @@ impl SegmentedWal {
     }
 
     fn append_validated(&mut self, entries: &[Entry], mut bytes: u64) -> Result<(), Error> {
-        let mut position = 0;
-        while position < entries.len() {
+        let mut pending = entries;
+        while let Some(first) = pending.first() {
             let available = self.config.segment_bytes - self.active.write_offset;
             self.write_buffer.clear();
-            self.write_buffer
-                .reserve(usize::try_from(available.min(bytes)).map_err(|_| {
-                    Error::RecordTooLarge {
-                        index: entries[position].index,
-                    }
-                })?);
+            self.append_marks.clear();
+            self.write_buffer.reserve(
+                usize::try_from(available.min(bytes))
+                    .map_err(|_| Error::RecordTooLarge { index: first.index })?,
+            );
+            let mut end = Position {
+                segment: self.active.id,
+                offset: self.active.write_offset,
+                bytes_before: 0,
+            };
             let mut accepted = 0;
-            for entry in &entries[position..] {
+            for entry in pending {
                 let length = record_len(entry).expect("validated WAL record length");
                 if self.write_buffer.len() as u64 + u64::from(length) > available {
                     break;
                 }
+                if entry.index.is_multiple_of(INDEX_STRIDE) {
+                    self.append_marks.push((entry.index, end));
+                }
                 let checksum = encode_record(entry, length, &mut self.write_buffer);
                 self.batch_crc = crc32c_append(self.batch_crc, &checksum.to_be_bytes());
+                end.advance(u64::from(length), entry.replication_bytes());
                 accepted += 1;
             }
 
             if accepted == 0 {
-                self.rotate(entries[position].index)?;
+                self.rotate(first.index)?;
                 continue;
             }
 
             self.active.write_records(&self.write_buffer)?;
-            let written = self.write_buffer.len() as u64;
-            self.record_append(written, &entries[position..position + accepted])?;
-            position += accepted;
-            bytes -= written;
-        }
-        Ok(())
-    }
-
-    fn record_append(&mut self, bytes: u64, entries: &[Entry]) -> Result<(), Error> {
-        let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
-        let mut position = index.end;
-        for entry in entries {
-            if entry.index.is_multiple_of(INDEX_STRIDE) {
-                index.positions.insert(entry.index, position);
+            bytes -= self.write_buffer.len() as u64;
+            self.active.write_offset = end.offset;
+            self.last_index = pending[accepted - 1].index;
+            pending = &pending[accepted..];
+            let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
+            let base = index.end.bytes_before;
+            for (entry, mut mark) in self.append_marks.drain(..) {
+                mark.bytes_before += base;
+                index.positions.insert(entry, mark);
             }
-            position.offset += u64::from(record_len(entry).expect("validated WAL record length"));
-            position.bytes_before += entry.replication_bytes();
+            end.bytes_before += base;
+            index.end = end;
+            index.last = self.last_index;
+            drop(index);
+            self.maybe_prepare_next();
         }
-        index.end = position;
-        self.active.write_offset += bytes;
-        self.last_index += entries.len() as u64;
-        index.last = self.last_index;
-        drop(index);
-        self.maybe_prepare_next();
         Ok(())
     }
 
@@ -343,12 +569,10 @@ impl SegmentedWal {
             first_index,
             self.config.segment_bytes,
         )?;
-        // An activated segment can be recovered empty after a crash. Publish
-        // its ID before any append can make it necessary for recovery.
-        head::publish(&self.directory, self.active.id)?;
+        self.root.active = self.active.id;
+        self.root.publish(&self.directory)?;
         let mut index = self.index.write().map_err(|_| Error::Poisoned)?;
-        index.end.segment = self.active.id;
-        index.end.offset = self.active.write_offset;
+        index.end = Position::segment_start(self.active.id, index.end.bytes_before);
         let end = index.end;
         index.positions.insert(first_index, end);
         drop(index);
@@ -379,9 +603,7 @@ impl SegmentedWal {
 
     fn checkpoint_active(&mut self) -> Result<(), Error> {
         let header = self.next_checkpoint_header()?;
-        let slot_offset = header.generation % 2 * HEADER_SLOT_BYTES as u64;
-        self.active.file.seek(SeekFrom::Start(slot_offset))?;
-        self.active.file.write_all(&encode_header_slot(header))?;
+        segment::write_header(&mut self.active.file, header)?;
         let sync_ns = sync_with_timing(&self.active.file)?;
         self.active.generation = header.generation;
         self.durable_index = self.last_index;
@@ -408,21 +630,40 @@ impl SegmentedWal {
     }
 }
 
+fn select_image(
+    directory: &Path,
+    current: &mut Root,
+    prepared: PreparedSnapshot,
+    next: Root,
+) -> Result<(), Error> {
+    // An already selected image stays reachable while retaining less of its WAL.
+    if current.snapshot != next.snapshot {
+        prepared.make_reachable(directory)?;
+    }
+    next.publish(directory)?;
+    *current = next;
+    Ok(())
+}
+
 fn recover_index(
     directory: &Path,
     config: Config,
     paths: &[(u64, PathBuf)],
-    mut scan: Option<RecoveryScan>,
+    root: Root,
+    hard_state: Option<HardState>,
 ) -> Result<(ActiveSegment, Index, Option<ScannedLog>), Error> {
+    let floor = root.floor().unwrap_or_default();
+    let mut scan = hard_state.map(|state| match root.snapshot {
+        Some(position) if root.retained => RecoveryScan::from_snapshot(state, position, 0),
+        Some(position) => RecoveryScan::new(state).with_checkpoint(position),
+        None => RecoveryScan::new(state),
+    });
     let mut index = Index {
         positions: BTreeMap::new(),
-        last: 0,
+        first: floor.index + 1,
+        last: floor.index,
         revision: 0,
-        end: Position {
-            segment: 0,
-            offset: SEGMENT_HEADER_BYTES,
-            bytes_before: 0,
-        },
+        end: Position::segment_start(root.first, 0),
     };
     if paths.is_empty() {
         let prepared = segment::prepare(directory, config.segment_bytes, 0)?;
@@ -431,73 +672,124 @@ fn recover_index(
         return Ok((active, index, scan.map(|scan| (scan, None))));
     }
     let mut tail = None;
-    for (position, (id, path)) in paths.iter().enumerate() {
-        if *id != position as u64 {
+    let mut tail_buffer = Vec::new();
+    let mut buffer = Vec::new();
+    let mut anchor_found = false;
+    for (ordinal, (id, path)) in paths.iter().enumerate() {
+        if id.checked_sub(root.first) != Some(ordinal as u64) {
             return Err(Error::corruption(path, 0, "segment IDs are not contiguous"));
         }
-        let active = position + 1 == paths.len();
+        let active = ordinal + 1 == paths.len();
+        let straddles_floor = ordinal == 0 && root.retained && !root.anchorless;
         let base = index.end.bytes_before;
-        let (header, (marks, byte_end, selected, segment_tail)) = segment::recover(
-            path,
-            active,
-            || (Vec::new(), base, scan.clone(), None),
-            |(marks, byte_end, candidate, entry), offset, record, buffer| {
-                if record.index.is_multiple_of(INDEX_STRIDE) {
-                    marks.push((
-                        record.index,
-                        Position {
-                            segment: *id,
-                            offset,
-                            bytes_before: *byte_end,
-                        },
-                    ));
-                }
-                *byte_end = byte_end
-                    .checked_add(Entry::replication_bytes_for(record.command_len))
-                    .ok_or_else(|| {
-                        Error::corruption(path, offset, "replication byte position overflow")
-                    })?;
-                if let Some(scan) = candidate {
-                    scan.record(record.index, record.term, record.command_len, *byte_end);
-                    if let Some(buffer) = buffer {
-                        *entry = Some(record.into_entry(std::mem::take(buffer)));
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        validate_segment(path, header, *id, config.segment_bytes, index.last + 1)?;
-        scan = selected;
-        if segment_tail.is_some() {
-            tail = segment_tail;
-        }
-        index.positions.extend(marks);
-        index.positions.insert(
-            header.first_index,
-            Position {
-                segment: *id,
-                offset: SEGMENT_HEADER_BYTES,
-                bytes_before: base,
-            },
-        );
-        index.last = header.durable_index;
-        index.end = Position {
-            segment: *id,
-            offset: header.write_offset,
-            bytes_before: byte_end,
-        };
-        if active {
-            let active = ActiveSegment {
-                id: header.id,
-                first_index: header.first_index,
-                file: segment::reopen(path)?,
-                write_offset: header.write_offset,
-                generation: header.generation,
+        let mut retry = false;
+        let (header, candidate, record) = segment::recover(path, active, |file, header| {
+            if std::mem::replace(&mut retry, true) {
+                index.positions.split_off(&(index.last + 1));
+            }
+            let mut candidate = SegmentScan {
+                raft: scan.clone(),
+                end: Position {
+                    segment: *id,
+                    offset: header.write_offset,
+                    bytes_before: base,
+                },
+                contains_anchor: false,
             };
-            return Ok((active, index, scan.map(|scan| (scan, tail))));
+            let record =
+                segment::read_prefix(file, path, header, &mut buffer, |offset, record| {
+                    candidate.record(path, offset, record, root.snapshot, &mut index)
+                })?;
+            Ok((header, candidate, record))
+        })?;
+        let expected = (!straddles_floor).then_some(index.last + 1);
+        validate_segment(path, header, *id, config.segment_bytes, expected)?;
+        if straddles_floor && !candidate.contains_anchor {
+            return Err(Error::corruption(
+                path,
+                0,
+                "first WAL segment lacks the retained anchor",
+            ));
+        }
+        anchor_found |= candidate.contains_anchor;
+        scan = candidate.raft;
+        if scan.is_some()
+            && let Some(record) = record.filter(|record| record.index > floor.index)
+        {
+            tail = Some(record);
+            std::mem::swap(&mut tail_buffer, &mut buffer);
+        }
+        if !straddles_floor {
+            index
+                .positions
+                .insert(header.first_index, Position::segment_start(*id, base));
+        }
+        index.last = header.durable_index;
+        index.end = candidate.end;
+        if active {
+            if root.snapshot.is_some() && !root.anchorless && !anchor_found {
+                return Err(Error::corruption(
+                    directory,
+                    0,
+                    "WAL root's snapshot anchor is not durable",
+                ));
+            }
+            // Preserve a starting offset for an empty suffix and its first append.
+            if index.last < index.first {
+                index.positions.insert(index.first, index.end);
+            }
+            let active = ActiveSegment::new(segment::reopen(path)?, header);
+            return Ok((
+                active,
+                index,
+                scan.map(|scan| (scan, tail.map(|tail| tail.into_entry(tail_buffer)))),
+            ));
         }
     }
     unreachable!("last segment is active");
+}
+
+struct SegmentScan {
+    raft: Option<RecoveryScan>,
+    end: Position,
+    contains_anchor: bool,
+}
+
+impl SegmentScan {
+    fn record(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        record: &Record,
+        snapshot: Option<LogPosition>,
+        index: &mut Index,
+    ) -> Result<(), Error> {
+        self.contains_anchor |= snapshot
+            .is_some_and(|position| record.index == position.index && record.term == position.term);
+        // Hidden physical records are checked by the prefix scan, not indexed.
+        if record.index < index.first {
+            return Ok(());
+        }
+        if record.index == index.first || record.index.is_multiple_of(INDEX_STRIDE) {
+            index
+                .positions
+                .insert(record.index, Position { offset, ..self.end });
+        }
+        self.end.bytes_before = self
+            .end
+            .bytes_before
+            .checked_add(Entry::replication_bytes_for(record.command_len))
+            .ok_or_else(|| Error::corruption(path, offset, "replication byte position overflow"))?;
+        if let Some(scan) = &mut self.raft {
+            scan.record(
+                record.index,
+                record.term,
+                record.command_len,
+                self.end.bytes_before,
+            );
+        }
+        Ok(())
+    }
 }
 
 fn validate_segment(
@@ -505,30 +797,18 @@ fn validate_segment(
     header: SegmentHeader,
     id: u64,
     capacity: u64,
-    first: LogIndex,
+    expected_first: Option<LogIndex>,
 ) -> Result<(), Error> {
-    if header.id != id {
-        return Err(Error::corruption(
-            path,
-            0,
-            "segment ID does not match filename",
-        ));
-    }
-    if header.capacity != capacity {
-        return Err(Error::corruption(
-            path,
-            0,
-            "segment capacity does not match configuration",
-        ));
-    }
-    if header.first_index != first {
-        return Err(Error::corruption(
-            path,
-            0,
-            "segment first index is not contiguous",
-        ));
-    }
-    Ok(())
+    let detail = if header.id != id {
+        "segment ID does not match filename"
+    } else if header.capacity != capacity {
+        "segment capacity does not match configuration"
+    } else if expected_first.is_some_and(|first| header.first_index != first) {
+        "segment first index is not contiguous"
+    } else {
+        return Ok(());
+    };
+    Err(Error::corruption(path, 0, detail))
 }
 
 impl Drop for SegmentedWal {
@@ -541,10 +821,14 @@ impl Drop for SegmentedWal {
 
 #[cfg(test)]
 mod tests {
-    use skiff_core::{HardState, Node};
+    use std::io::{Seek, SeekFrom, Write};
+
+    use skiff_core::{LogHistory, Node};
     use tempfile::tempdir;
 
     use super::*;
+    use crate::{FileStorage, SnapshotStager, Storage};
+    use format::HEADER_SLOT_BYTES;
 
     fn config() -> Config {
         Config {
@@ -561,15 +845,315 @@ mod tests {
         }
     }
 
+    fn publish_retained_fixture(
+        directory: &Path,
+        last: LogIndex,
+        floor_index: LogIndex,
+        first_segment: u64,
+    ) -> Vec<Entry> {
+        let entries: Vec<_> = (1..=last)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                command: vec![42; 3000].into(),
+            })
+            .collect();
+        let floor = LogPosition {
+            index: floor_index,
+            term: 1,
+        };
+        let mut storage = FileStorage::open(directory, config()).unwrap();
+        storage
+            .persist_hard_state(HardState {
+                current_term: 2,
+                voted_for: None,
+            })
+            .unwrap();
+        storage.append_log(&entries).unwrap();
+        storage.sync_log().unwrap();
+        let stager = storage.snapshot_stager().unwrap();
+        storage
+            .select_snapshot(stager.stage(floor, |_| Ok(())).unwrap(), SnapshotLog::Full)
+            .unwrap();
+        assert_eq!(storage.durable_index(), last);
+        assert_eq!(storage.entries(1..last + 1).unwrap(), entries);
+        drop(stager);
+        drop(storage);
+
+        let (storage, node) = FileStorage::open_node(directory, config(), 1, [2]).unwrap();
+        assert_eq!(node.commit_index(), floor.index);
+        assert_eq!(storage.durable_index(), last);
+        assert_eq!(storage.entries(1..last + 1).unwrap(), entries);
+        drop(storage);
+
+        // Simulate the writer selecting the segment containing the anchor.
+        let root = Root::read(directory, true).unwrap().unwrap();
+        Root {
+            first: first_segment,
+            retained: true,
+            ..root
+        }
+        .publish(directory)
+        .unwrap();
+        entries
+    }
+
+    #[test]
+    fn recovers_anchor_only_and_appends_at_the_retained_floor() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let entries = publish_retained_fixture(path, 2, 2, 0);
+
+        let (mut storage, node) = FileStorage::open_node(path, config(), 1, [2]).unwrap();
+        assert_eq!(node.durable_index(), 2);
+        assert_eq!(node.commit_index(), 2);
+        assert_eq!(node.log(), []);
+        let (restored, ()) = storage.restore_snapshot(|_| Ok(())).unwrap().unwrap();
+        assert_eq!(restored, entries[1].position());
+        assert_eq!(storage.term(2).unwrap(), Some(1));
+        assert!(storage.entry(2).unwrap().is_none());
+        assert_eq!(storage.entries(3..3).unwrap(), [] as [Entry; 0]);
+        assert!(matches!(
+            storage.entries(2..3),
+            Err(Error::InvalidRange { .. })
+        ));
+        let appended = [entry(3, 2), entry(4, 2)];
+        storage.append_log(&appended).unwrap();
+        assert_eq!(storage.sync_log().unwrap(), 4);
+        assert_eq!(storage.entries(3..5).unwrap(), appended);
+        drop(storage);
+
+        let (storage, node) = FileStorage::open_node(path, config(), 1, [2]).unwrap();
+        assert_eq!(node.log(), &appended[1..]);
+        assert_eq!(storage.entries(3..5).unwrap(), appended);
+    }
+
+    #[test]
+    fn activation_keeps_the_straddling_segment_and_live_byte_coordinates() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut storage = FileStorage::open(path, config()).unwrap();
+        storage
+            .persist_hard_state(HardState {
+                current_term: 2,
+                voted_for: Some(1),
+            })
+            .unwrap();
+        let entries: Vec<_> = (1..=12)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                command: vec![42; 3000].into(),
+            })
+            .collect();
+        storage.append_log(&entries).unwrap();
+        storage.sync_log().unwrap();
+        drop(storage);
+
+        let mut wal = SegmentedWal::open(path, config()).unwrap();
+        let stager = SnapshotStager::new(path.to_path_buf(), Arc::new(File::open(path).unwrap()));
+        let reader = wal.reader();
+        let tail_before = reader.metadata(12, 12).unwrap();
+        let position = entries[5].position();
+        assert_eq!(
+            wal.select_snapshot(
+                stager.stage(position, |_| Ok(())).unwrap(),
+                SnapshotLog::Suffix
+            )
+            .unwrap(),
+            position
+        );
+        assert!(!segment::path(path, 0).exists());
+        assert!(segment::path(path, 1).exists());
+        assert!(reader.read(6, 12).is_err());
+        assert_eq!(reader.metadata(12, 12).unwrap(), tail_before);
+        assert_eq!(wal.entries(7..13).unwrap(), entries[6..]);
+        assert_eq!(wal.durable_index(), 12);
+        drop(wal);
+
+        let (storage, node) = FileStorage::open_node(path, config(), 1, [2]).unwrap();
+        assert_eq!(node.commit_index(), 6);
+        assert_eq!(node.durable_index(), 12);
+        assert_eq!(storage.entries(7..13).unwrap(), entries[6..]);
+    }
+
+    #[test]
+    fn drop_activation_does_not_reclaim_or_select_new_files_before_root_publication() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let mut storage = FileStorage::open(path, config()).unwrap();
+        let hard_state = HardState {
+            current_term: 2,
+            voted_for: Some(1),
+        };
+        storage.persist_hard_state(hard_state).unwrap();
+        let old = [entry(1, 1), entry(2, 1)];
+        storage.append_log(&old).unwrap();
+        storage.sync_log().unwrap();
+        let position = LogPosition { index: 8, term: 2 };
+        let stager = storage.snapshot_stager().unwrap();
+        let blocked = path.join("wal.root.prep");
+        fs::create_dir(&blocked).unwrap();
+        let prepared = stager.stage(position, |_| Ok(())).unwrap();
+        assert!(
+            storage
+                .select_snapshot(prepared, SnapshotLog::Empty)
+                .is_err()
+        );
+        assert!(matches!(storage.sync_log(), Err(Error::Poisoned)));
+        assert!(segment::path(path, 0).exists());
+        assert!(segment::path(path, 1).exists());
+        assert_eq!(Root::read(path, true).unwrap(), Some(Root::default()));
+        drop(stager);
+        drop(storage);
+        fs::remove_dir(blocked).unwrap();
+
+        let mut storage = FileStorage::open(path, config()).unwrap();
+        assert_eq!(storage.durable_index(), old.len() as u64);
+        assert_eq!(
+            storage.entries(1..storage.durable_index() + 1).unwrap(),
+            old
+        );
+        assert!(storage.restore_snapshot(|_| Ok(())).unwrap().is_none());
+        // Discard both the durable old log and a conflicting unsynced append.
+        storage.append_log(&[entry(3, 1)]).unwrap();
+        let stager = storage.snapshot_stager().unwrap();
+        let prepared = stager.stage(position, |_| Ok(())).unwrap();
+        assert!(matches!(
+            storage.select_snapshot(prepared, SnapshotLog::Suffix),
+            Err(Error::InvalidSnapshotPosition(invalid)) if invalid == position
+        ));
+        let prepared = stager.stage(position, |_| Ok(())).unwrap();
+        assert_eq!(
+            storage
+                .select_snapshot(prepared, SnapshotLog::Empty)
+                .unwrap(),
+            position
+        );
+        assert!(!segment::path(path, 0).exists());
+        assert!(!segment::path(path, 1).exists());
+        assert!(segment::path(path, 2).exists());
+        assert_eq!(storage.term(8).unwrap(), Some(2));
+        assert!(storage.entry(2).unwrap().is_none());
+        assert_eq!(storage.sync_log().unwrap(), 8);
+        let suffix = [entry(9, 2), entry(10, 2)];
+        storage.append_log(&suffix).unwrap();
+        storage.sync_log().unwrap();
+        drop(stager);
+        drop(storage);
+
+        // Simulate an old segment left on disk by a crash before reclamation.
+        let old_segment = segment::path(path, 0);
+        let old_image = snapshot::image_path(path, 1);
+        fs::write(&old_segment, b"obsolete segment").unwrap();
+        fs::write(&old_image, b"obsolete image").unwrap();
+        let selected_image = snapshot::image_path(path, position.index);
+        let valid = fs::read(&selected_image).unwrap();
+        let mut corrupt = valid.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        fs::write(&selected_image, corrupt).unwrap();
+        assert!(FileStorage::open_node(path, config(), 1, [2]).is_err());
+        assert!(old_segment.exists());
+        assert!(old_image.exists());
+        fs::write(selected_image, valid).unwrap();
+        let (mut storage, node) = FileStorage::open_node(path, config(), 1, [2]).unwrap();
+        assert!(!old_segment.exists());
+        assert!(!old_image.exists());
+        assert_eq!(node.commit_index(), 8);
+        assert_eq!(node.durable_index(), 10);
+        assert_eq!(storage.entries(9..11).unwrap(), suffix);
+        let same_vote = HardState {
+            voted_for: Some(2),
+            ..hard_state
+        };
+        assert!(storage.persist_hard_state(same_vote).is_err());
+    }
+
+    #[test]
+    fn recovers_straddling_suffix_and_can_cut_its_first_entry() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let entries = publish_retained_fixture(path, 10, 6, 1);
+        // Old files may still be present when recovery selects the new root.
+        let old_segment = segment::path(path, 0);
+        fs::write(&old_segment, b"outside selected range").unwrap();
+
+        let mut wal = SegmentedWal::open(path, config()).unwrap();
+        assert_eq!(wal.entries(7..11).unwrap(), entries[6..]);
+        let reader = wal.reader();
+        assert!(reader.read(6, 10).is_err());
+        assert!(reader.window_bounds(5, 10, 0).is_err());
+        assert_eq!(
+            reader.metadata(7, 10).unwrap(),
+            (entries[6].term, entries[6].replication_bytes())
+        );
+        assert_eq!(reader.read(9, 10).unwrap().entry, entries[8]);
+        assert_eq!(reader.take_read_stats().pages_loaded, 1);
+        assert!(matches!(
+            wal.replace_suffix(&entry(6, 2)),
+            Err(Error::InvalidSuffixReplacement(6))
+        ));
+        let replacement = entry(7, 2);
+        wal.replace_suffix(&replacement).unwrap();
+        assert_eq!(
+            reader.metadata(7, 7).unwrap(),
+            (replacement.term, replacement.replication_bytes())
+        );
+        assert_eq!(reader.read(7, 7).unwrap().entry, replacement);
+        assert_eq!(reader.take_read_stats().pages_loaded, 1);
+        assert_eq!(
+            wal.entries(7..8).unwrap(),
+            std::slice::from_ref(&replacement)
+        );
+        assert!(!segment::path(path, 2).exists());
+        assert!(!old_segment.exists());
+        drop(wal);
+
+        let (mut storage, node) = FileStorage::open_node(path, config(), 1, [2]).unwrap();
+        assert_eq!(node.commit_index(), 6);
+        assert_eq!(node.log(), std::slice::from_ref(&replacement));
+        let stager = storage.snapshot_stager().unwrap();
+        assert!(matches!(
+            storage.select_snapshot(stager.stage(replacement.position(), |_| Ok(())).unwrap(), SnapshotLog::Full),
+            Err(Error::CompactedLog(position)) if position == entries[5].position()
+        ));
+        let (restored, ()) = storage.restore_snapshot(|_| Ok(())).unwrap().unwrap();
+        assert_eq!(restored, entries[5].position());
+    }
+
+    #[test]
+    fn selected_straddling_segment_is_required_and_its_hidden_records_are_checked() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        publish_retained_fixture(path, 10, 6, 1);
+        let first = segment::path(path, 1);
+        let mut file = segment::reopen(&first).unwrap();
+        file.seek(SeekFrom::Start(SEGMENT_HEADER_BYTES + 32))
+            .unwrap();
+        file.write_all(&[0]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert!(matches!(
+            SegmentedWal::open(path, config()),
+            Err(Error::Corruption {
+                detail: "bad record checksum",
+                ..
+            })
+        ));
+        fs::remove_file(first).unwrap();
+        assert!(matches!(
+            SegmentedWal::open(path, config()),
+            Err(Error::Corruption {
+                detail: "WAL root's first segment is missing",
+                ..
+            })
+        ));
+    }
+
     // Materialize a crash image in which the new header reached storage.
     // The test controls which bytes of the batch reached storage with it.
     fn persist_image_header(wal: &mut SegmentedWal, header: SegmentHeader) {
-        let slot = header.generation % 2 * HEADER_SLOT_BYTES as u64;
-        wal.active.file.seek(SeekFrom::Start(slot)).unwrap();
-        wal.active
-            .file
-            .write_all(&encode_header_slot(header))
-            .unwrap();
+        segment::write_header(&mut wal.active.file, header).unwrap();
         wal.active.file.sync_data().unwrap();
     }
 
@@ -582,15 +1166,18 @@ mod tests {
             wal.append_batch(std::slice::from_ref(&tail)).unwrap();
             wal.rotate(2).unwrap();
         }
-        let scan = RecoveryScan::new(HardState {
+        let hard_state = HardState {
             current_term: 1,
             voted_for: None,
-        });
-        let (wal, scanned) =
-            SegmentedWal::open_scanned(dir.path(), config(), Some(scan), false, |_, scanned| {
-                Ok(scanned)
-            })
-            .unwrap();
+        };
+        let (wal, scanned) = SegmentedWal::open_scanned(
+            dir.path(),
+            config(),
+            Some(hard_state),
+            false,
+            |_, scanned| Ok(scanned),
+        )
+        .unwrap();
         let (scan, recovered_tail) = scanned.unwrap();
         let node = Node::recover_from_scan(
             1,
@@ -607,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_finishes_head_publication_for_an_empty_rotated_segment() {
+    fn recovery_ignores_an_unselected_rotated_segment() {
         let dir = tempdir().unwrap();
         let config = config();
         let mut wal = SegmentedWal::open(dir.path(), config).unwrap();
@@ -617,11 +1204,14 @@ mod tests {
 
         let prepared = segment::prepare(dir.path(), config.segment_bytes, 1).unwrap();
         drop(segment::activate(prepared, dir.path(), 2, config.segment_bytes).unwrap());
-        assert_eq!(head::read(dir.path(), true).unwrap(), Some(0));
+        assert_eq!(Root::read(dir.path(), true).unwrap(), Some(Root::default()));
 
-        let wal = SegmentedWal::open(dir.path(), config).unwrap();
+        let mut wal = SegmentedWal::open(dir.path(), config).unwrap();
         assert_eq!(wal.durable_index(), 1);
-        assert_eq!(head::read(dir.path(), true).unwrap(), Some(1));
+        assert_eq!(wal.active.id, 0);
+        assert_eq!(Root::read(dir.path(), true).unwrap(), Some(Root::default()));
+        wal.rotate(2).unwrap();
+        assert_eq!(Root::read(dir.path(), true).unwrap().unwrap().active, 1);
     }
 
     #[test]
@@ -687,7 +1277,8 @@ mod tests {
 
         let offset = format::SEGMENT_HEADER_BYTES + u64::from(record_len(&old[0]).unwrap());
         let cut = truncate::plan(dir.path(), 0, offset, 1).unwrap();
-        truncate::publish(dir.path(), cut).unwrap();
+        let mut root = Root::read(dir.path(), true).unwrap().unwrap();
+        truncate::publish(dir.path(), cut, &mut root).unwrap();
         let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
         assert_eq!(wal.entries(1..2).unwrap(), old[..1]);
         assert_eq!(wal.durable_index(), 1);

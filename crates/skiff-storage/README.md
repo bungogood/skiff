@@ -20,7 +20,10 @@ incomplete new batch can fall back to the previous verified checkpoint. This
 assumes bytes from successful syncs survive.
 
 The storage manifest binds a voter directory to its voter, peer, and
-application IDs. `wal.head` records the active segment before it accepts
-entries. Reopen rejects missing published segments without adding another
-sync to ordinary WAL groups. A rollback of all storage files together is
-outside this check.
+application IDs. `wal.root` selects the WAL segment range and an optional
+snapshot image. Staging an image does not change recovery. The WAL writer
+can select it with full retention, compact through a matching anchor, or
+replace a divergent suffix with a new empty segment. It reclaims old files
+only after the new root is durable. Recovery checks the selected image and
+segments and exposes only the retained suffix. This adds no sync to ordinary
+WAL groups. A rollback of all storage files together is outside this check.

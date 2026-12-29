@@ -44,7 +44,7 @@ records independent of exports in each run.
 | --- | --- |
 | [Recent runs](skiff-recent-runs.json) | When did a run happen, did it shut down cleanly, and how far did its slowest voter get? Click a run to open its Raft charts. |
 | [Raft progress](skiff-raft-progress.json) | Is a voter behind in replication, local durability, commit propagation, or apply? |
-| [WAL and transport](skiff-wal-transport.json) | Are WAL groups filling? Is sync, pacing, or the outbound queue adding pressure? |
+| [WAL and transport](skiff-wal-transport.json) | Are WAL groups filling? Is sync or the outbound queue adding pressure? |
 
 Start the local LGTM container from the repository root:
 

@@ -116,13 +116,13 @@
     },
     {
       "id": 9, "title": "Sender drops and rejected input", "type": "timeseries",
-      "description": "Paced-queue drops and rejected input by reason. Input counts datagrams or entries depending on the reason. Neither counter measures interface drops.",
+      "description": "Outbound queue drops and rejected input by reason. Neither counter measures interface drops.",
       "gridPos": {"x": 8, "y": 24, "w": 8, "h": 8}, "interval": "100ms",
       "datasource": {"type": "prometheus", "uid": "$prometheus"},
       "fieldConfig": {"defaults": {"unit": "short", "min": 0}},
       "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi", "sort": "desc"}},
       "targets": [
-        {"refId": "A", "legendFormat": "{{instance}} sender drops", "expr": "increase(skiff_network_paced_queue_drops_total{job=\"$job\"}[$window])"},
+        {"refId": "A", "legendFormat": "{{instance}} sender drops", "expr": "increase(skiff_network_outbound_drops_total{job=\"$job\"}[$window])"},
         {"refId": "B", "legendFormat": "{{instance}} {{reason}}", "expr": "increase(skiff_replication_input_rejected_total{job=\"$job\"}[$window])"}
       ]
     },

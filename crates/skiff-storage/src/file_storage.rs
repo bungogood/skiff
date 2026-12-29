@@ -1,15 +1,20 @@
 use std::fs;
+use std::io::{self, Read};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
-use skiff_core::{Entry, HardState, LogIndex, Node, NodeId, RecoveredState, RecoveryScan};
+use skiff_core::{Entry, HardState, LogIndex, LogPosition, Node, NodeId, Term};
 
 use crate::fs::{publish_file, sync_directory};
 use crate::wal::ScannedLog;
-use crate::{Config, Error, HardStateStore, SegmentedWal, Storage};
+use crate::{
+    Config, Error, HardStateStore, PreparedSnapshot, SegmentedWal, SnapshotLog, SnapshotStager,
+    Storage,
+};
 
-const MANIFEST_FILE_NAME: &str = "storage.manifest";
-const MANIFEST: &[u8] = b"SKIFFSTORAGE\x03";
+pub(crate) const MANIFEST_FILE_NAME: &str = "storage.manifest";
+const MANIFEST: &[u8] = b"SKIFFSTORAGE\x04";
 
 /// How to open a voter directory bound to a configured Raft identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +32,99 @@ pub struct FileStorage {
 }
 
 impl FileStorage {
+    #[must_use]
+    pub fn hard_state(&self) -> HardState {
+        self.hard_state.state()
+    }
+
+    #[must_use]
+    pub fn durable_index(&self) -> LogIndex {
+        self.wal.durable_index()
+    }
+
+    /// Read one retained entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry cannot be read.
+    pub fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Error> {
+        self.wal.entry(index)
+    }
+
+    /// Read the term of a retained entry or snapshot anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the log cannot be read.
+    pub fn term(&self, index: LogIndex) -> Result<Option<Term>, Error> {
+        self.wal.term(index)
+    }
+
+    /// Read an explicit half-open range of retained entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range is not retained or cannot be read.
+    pub fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
+        self.wal.entries(range)
+    }
+
+    /// Hold the voter lock while a background worker stages snapshot images.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the storage directory cannot be resolved.
+    pub fn snapshot_stager(&self) -> io::Result<SnapshotStager> {
+        Ok(SnapshotStager::new(
+            self.wal.directory().canonicalize()?,
+            Arc::clone(self.hard_state.lock_handle()),
+        ))
+    }
+
+    /// Select a staged image of a committed prefix and its WAL range.
+    ///
+    /// Keeping any entries requires a matching durable anchor.
+    /// The caller must ensure that no committed entry is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a foreign image, an invalid snapshot position, or a
+    /// publication or reclamation failure. Reopen after a publication I/O failure.
+    pub fn select_snapshot(
+        &mut self,
+        prepared: PreparedSnapshot,
+        log: SnapshotLog,
+    ) -> Result<LogPosition, Error> {
+        if !prepared.belongs_to(self.hard_state.lock_handle()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot was staged by a different storage writer",
+            )
+            .into());
+        }
+        self.wal.select_snapshot(prepared, log)
+    }
+
+    /// Decode the selected image. The decoded value is returned only after
+    /// the entire image and its envelope have been verified.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected file is missing, unreadable or malformed,
+    /// or if the decoder fails or does not consume the whole payload.
+    pub fn restore_snapshot<T>(
+        &self,
+        restore: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<Option<(LogPosition, T)>> {
+        self.wal
+            .snapshot_position()?
+            .map(|position| {
+                crate::snapshot::restore(self.wal.directory(), position, restore)
+                    .map(|decoded| (position, decoded))
+            })
+            .transpose()
+    }
+
     /// Opens both durable stores and captures one coherent recovery snapshot.
     ///
     /// # Errors
@@ -40,6 +138,8 @@ impl FileStorage {
 
     /// Opens unbound storage and validates Raft's durable prefix in one scan.
     /// Use [`Self::open_voter`] when the directory must be bound to an identity.
+    /// Restore the selected image with [`Self::restore_snapshot`] before
+    /// processing events on the recovered node.
     ///
     /// # Errors
     ///
@@ -50,16 +150,12 @@ impl FileStorage {
         id: NodeId,
         peers: impl IntoIterator<Item = NodeId>,
     ) -> Result<(Self, Node), Error> {
-        Self::open_raft(
-            directory.as_ref(),
-            config,
-            id,
-            peers.into_iter().collect(),
-            None,
-        )
+        Self::open_raft(directory.as_ref(), config, id, peers, None)
     }
 
     /// Opens and validates a disk voter by its node ID, peer IDs and application ID.
+    /// Restore the selected image with [`Self::restore_snapshot`] before
+    /// processing events on the recovered node.
     ///
     /// # Errors
     ///
@@ -94,7 +190,7 @@ impl FileStorage {
         directory: &Path,
         config: Config,
         id: NodeId,
-        peers: Vec<NodeId>,
+        peers: impl IntoIterator<Item = NodeId>,
         binding: Option<(VoterStorage, &[u8])>,
     ) -> Result<(Self, Node), Error> {
         Self::open_storage(directory, config, binding, true, |wal, scanned| {
@@ -135,12 +231,6 @@ impl FileStorage {
         }
         let lock = HardStateStore::lock(directory)?;
         let initialized = check_manifest(directory, manifest, mode)?;
-        if initialized && !crate::wal::has_committed_segments(directory)? {
-            return Err(Error::MissingWalSegments {
-                directory: directory.to_path_buf(),
-            });
-        }
-
         let hard_state = HardStateStore::open_locked(directory, lock, !initialized)?;
         if bootstrap && hard_state.state() != HardState::default() {
             return Err(Error::corruption(
@@ -149,9 +239,20 @@ impl FileStorage {
                 "bootstrap found existing Raft hard state",
             ));
         }
-        let scan = recover_node.then(|| RecoveryScan::new(hard_state.state()));
-        let (wal, validated) =
-            SegmentedWal::open_scanned(directory, config, scan, initialized, |wal, scanned| {
+        let scan_state = recover_node.then(|| hard_state.state());
+        let (wal, validated) = SegmentedWal::open_scanned(
+            directory,
+            config,
+            scan_state,
+            initialized,
+            |wal, scanned| {
+                if bootstrap && wal.snapshot_position()?.is_some() {
+                    return Err(Error::corruption(
+                        directory,
+                        0,
+                        "bootstrap found an existing snapshot",
+                    ));
+                }
                 if bootstrap && wal.durable_index() != 0 {
                     return Err(Error::corruption(
                         directory,
@@ -160,9 +261,15 @@ impl FileStorage {
                     ));
                 }
                 validate(wal, scanned)
-            })?;
+            },
+        )?;
         if !initialized {
-            publish_file(directory, MANIFEST_FILE_NAME, manifest)?;
+            publish_file(
+                directory,
+                MANIFEST_FILE_NAME,
+                "storage.manifest.prep",
+                manifest,
+            )?;
         }
         Ok((Self { wal, hard_state }, validated))
     }
@@ -192,15 +299,6 @@ fn check_manifest(
 impl Storage for FileStorage {
     type Error = Error;
 
-    fn recovered_state(&self) -> Result<RecoveredState, Self::Error> {
-        Ok(RecoveredState {
-            hard_state: self.hard_state.state(),
-            log: self
-                .wal
-                .entries(1..self.wal.durable_index().saturating_add(1))?,
-        })
-    }
-
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
         self.hard_state.persist(state)
     }
@@ -219,16 +317,5 @@ impl Storage for FileStorage {
 
     fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error> {
         self.wal.replace_suffix(entry)
-    }
-
-    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
-        if index == 0 || index > self.wal.last_index() {
-            return Ok(None);
-        }
-        Ok(self.wal.entries(index..index.saturating_add(1))?.pop())
-    }
-
-    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error> {
-        self.wal.entries(range)
     }
 }

@@ -22,6 +22,14 @@ older development directories are unsupported.
   and application callbacks. Verify that a stalled WAL or outbound queue does
   not starve safe control work. Define when an idle restarted voter is ready
   and how a current-term barrier establishes replay without client traffic.
+- [x] Restore exact local snapshots and replay the committed suffix. Keep
+  capture cheap and stream publication on a worker separate from WAL writes.
+- [x] Recover and probe a retained-log boundary distinct from the hot cache.
+- [x] Install snapshots below the retained boundary and reclaim whole WAL
+  segments on configured plain UDP unicast and TCP voters.
+- [ ] Test online snapshot installation under machine crashes and add
+  authenticated bulk transfer and directed multicast-profile ingress.
+  See the [snapshot design](docs/SNAPSHOTS.md).
 - [ ] Keep each change small enough for one maintainer to review. A reader
   should be able to follow admission → WAL → commit → apply, or one recovery
   path, without reconstructing side effects across unrelated modules. Prefer
@@ -66,6 +74,9 @@ older VM, loopback, and lab measurements remain historical.
   and CPU including polling cores. Report user, encoded, WAL, and interface
   bytes separately. Save the SHA, commands, configs, payload seed, hardware,
   kernel, network/storage settings, telemetry settings, and raw results.
+- [ ] With matched writes, compare snapshot-off and snapshot-on client tails,
+  WAL sync tails, capture pause, and memory on the Vultr cluster. Check the
+  cost of the application's snapshot-friendly data structure separately.
 
 ### 4. Make the public repo easy to assess
 
@@ -87,7 +98,6 @@ older VM, loopback, and lab measurements remain historical.
   Vultr baseline identifies a bottleneck. Qualify AF_XDP copy, strict
   zero-copy, and DPDK separately on supported hardware before comparing
   them with kernel UDP at equal load and correctness.
-- Add snapshots and safe WAL reclamation only when needed for bounded
-  durable history. Membership changes are separate work.
+- Membership changes are separate work.
 
 [Historical roadmap and experiments](https://github.com/bungogood/skiff/blob/ed55d64/TODO.md)

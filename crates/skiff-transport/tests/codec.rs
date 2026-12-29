@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use crc32c::crc32c;
-use skiff_core::{Entry, Message};
+use skiff_core::{Entry, LogPosition, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
     APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode,
@@ -49,6 +49,28 @@ fn vote_responses_round_trip() {
 }
 
 #[test]
+fn snapshot_offer_is_fixed_size_and_carries_both_terms() {
+    let message = Message::SnapshotOffer {
+        term: 12,
+        position: LogPosition { index: 91, term: 7 },
+    };
+    round_trip(&message);
+    let frame = encode(&message).unwrap();
+    assert_eq!(frame.len(), 32);
+    for insertion in [false, true] {
+        let malformed = edit(frame.clone(), |bytes| {
+            if insertion {
+                bytes.insert(8, 0);
+            } else {
+                bytes.remove(8);
+            }
+            rewrite_checksum(bytes);
+        });
+        assert_eq!(decode(malformed), Err(Error::InvalidLength));
+    }
+}
+
+#[test]
 fn wire_magic_must_match() {
     let ack = Message::AppendResponse {
         term: 1,
@@ -57,7 +79,7 @@ fn wire_magic_must_match() {
         retry_index: 3,
     };
     let frame = encode(&ack).unwrap();
-    assert_eq!(&frame[..3], b"SK\x09");
+    assert_eq!(&frame[..3], b"SK\x0a");
     for magic in [b"XK", b"SX"] {
         let packet = edit(frame.clone(), |bytes| {
             bytes[..2].copy_from_slice(magic);
@@ -460,7 +482,7 @@ fn unsupported_version_is_rejected() {
     })
     .unwrap();
     let old_version = edit(encoded.clone(), |bytes| {
-        bytes[2] = 8;
+        bytes[2] = 9;
         rewrite_checksum(bytes);
     });
     let old_header = edit(old_version.clone(), |bytes| {

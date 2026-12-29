@@ -29,13 +29,10 @@ fn facade_persists_and_recovers_both_stores() {
     };
     {
         let mut storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
-        assert_eq!(
-            storage.recovered_state().unwrap(),
-            RecoveredState::default()
-        );
+        assert_eq!(storage.hard_state(), HardState::default());
         storage.persist_hard_state(state).unwrap();
         storage.append_log(&[entry(1), entry(2)]).unwrap();
-        assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
+        assert_eq!(storage.durable_index(), 0);
         assert!(storage.last_checkpoint_sync_ns().is_none());
         assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
         assert_eq!(storage.sync_log().unwrap(), 2);
@@ -43,17 +40,13 @@ fn facade_persists_and_recovers_both_stores() {
     }
     assert_eq!(
         fs::read(directory.path().join("storage.manifest")).unwrap(),
-        b"SKIFFSTORAGE\x03"
+        b"SKIFFSTORAGE\x04"
     );
 
     let storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
-    assert_eq!(
-        storage.recovered_state().unwrap(),
-        RecoveredState {
-            hard_state: state,
-            log: vec![entry(1), entry(2)],
-        }
-    );
+    assert_eq!(storage.hard_state(), state);
+    assert_eq!(storage.durable_index(), 2);
+    assert_eq!(storage.entries(1..3).unwrap(), [entry(1), entry(2)]);
     assert_eq!(storage.entry(2).unwrap(), Some(entry(2)));
     assert_eq!(storage.term(0).unwrap(), Some(0));
     assert_eq!(storage.term(2).unwrap(), Some(2));
@@ -117,9 +110,20 @@ fn voter_reopen_requires_bootstrap_and_matching_identity() {
     assert!(open(1, [2, 3], "other", Reopen).is_err());
     drop(open(1, [3, 2], "kv", Reopen).unwrap());
 
-    fs::remove_file(path.join("wal.head")).unwrap();
+    let root = path.join("wal.root");
+    let mut corrupted = fs::read(&root).unwrap();
+    *corrupted.last_mut().unwrap() ^= 1;
+    fs::write(&root, corrupted).unwrap();
+    assert!(matches!(
+        open(1, [2, 3], "kv", Reopen),
+        Err(Error::Corruption {
+            detail: "invalid WAL root",
+            ..
+        })
+    ));
+    fs::remove_file(&root).unwrap();
     assert!(open(1, [2, 3], "kv", Reopen).is_err());
-    assert!(!path.join("wal.head").exists());
+    assert!(!root.exists());
 }
 
 #[test]
@@ -149,13 +153,17 @@ fn voter_rejects_a_missing_newest_wal_segment() {
     assert!(matches!(
         open(VoterStorage::Reopen),
         Err(Error::Corruption {
-            detail: "WAL head segment is missing or unexpected",
+            detail: "WAL root's active segment is missing",
             ..
         })
     ));
     fs::rename(&saved, &missing).unwrap();
     let (storage, _) = open(VoterStorage::Reopen).unwrap();
-    assert_eq!(storage.recovered_state().unwrap().log, entries);
+    assert_eq!(storage.durable_index(), entries.len() as u64);
+    assert_eq!(
+        storage.entries(1..storage.durable_index() + 1).unwrap(),
+        entries
+    );
 }
 
 #[test]
@@ -171,18 +179,20 @@ fn log_batches_recover_with_one_checkpoint_and_across_rotation() {
         let mut storage = FileStorage::open(directory.path(), config).unwrap();
         storage.append_log(&entries[..1]).unwrap();
         storage.append_log(&entries[1..3]).unwrap();
-        assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
+        assert_eq!(storage.durable_index(), 0);
         assert_eq!(storage.sync_log().unwrap(), 3);
     }
     {
         let mut storage = FileStorage::open(directory.path(), config).unwrap();
-        assert_eq!(storage.recovered_state().unwrap().log, entries[..3]);
+        assert_eq!(storage.durable_index(), 3);
+        assert_eq!(storage.entries(1..4).unwrap(), entries[..3]);
         storage.append_log(&entries[3..6]).unwrap();
         assert_eq!(storage.sync_log().unwrap(), 6);
         storage.append_log(&entries[6..]).unwrap();
     }
     let storage = FileStorage::open(directory.path(), config).unwrap();
-    assert_eq!(storage.recovered_state().unwrap().log, entries[..6]);
+    assert_eq!(storage.durable_index(), 6);
+    assert_eq!(storage.entries(1..7).unwrap(), entries[..6]);
 }
 
 #[test]
@@ -219,7 +229,8 @@ fn raft_validation_uses_only_the_physically_selected_checkpoint() {
                 FileStorage::open_node(directory.path(), SMALL_WAL, 1, [2, 3]).unwrap();
             assert_eq!(node.log(), &[entry(1)]);
             assert_eq!(node.durable_index(), 1);
-            assert_eq!(storage.recovered_state().unwrap().log, [entry(1)]);
+            assert_eq!(storage.durable_index(), 1);
+            assert_eq!(storage.entries(1..2).unwrap(), [entry(1)]);
             assert_eq!(node.take_history_read_stats().pages_loaded, 0);
         } else {
             // Valid checksum bytes must not make the future term acceptable,
@@ -305,12 +316,14 @@ fn replacing_a_suffix_across_segments_preserves_the_prefix_on_reopen() {
         storage.append_log(&old).unwrap();
         storage.sync_log().unwrap();
         storage.replace_log_suffix(&replacement).unwrap();
-        assert_eq!(storage.recovered_state().unwrap().log, expected[..3]);
+        assert_eq!(storage.durable_index(), 3);
+        assert_eq!(storage.entries(1..4).unwrap(), expected[..3]);
         storage.append_log(&[entry(4)]).unwrap();
         storage.sync_log().unwrap();
     }
     let storage = FileStorage::open(directory.path(), config).unwrap();
-    assert_eq!(storage.recovered_state().unwrap().log, expected);
+    assert_eq!(storage.durable_index(), 4);
+    assert_eq!(storage.entries(1..5).unwrap(), expected);
 }
 
 #[test]
@@ -339,7 +352,8 @@ fn sparse_reads_follow_rewritten_offsets_and_segment_boundaries() {
     };
     storage.replace_log_suffix(&replacement).unwrap();
     expected[512] = replacement;
-    assert_eq!(storage.recovered_state().unwrap().log, expected[..513]);
+    assert_eq!(storage.durable_index(), 513);
+    assert_eq!(storage.entries(1..514).unwrap(), expected[..513]);
     storage.append_log(&expected[513..]).unwrap();
     assert_eq!(storage.entries(507..1_101).unwrap(), expected[506..]);
     storage.sync_log().unwrap();
@@ -457,25 +471,24 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
             entry: None,
         },
     };
-    let apply = |effects: Vec<Effect>| {
-        effects
-            .into_iter()
-            .find_map(|effect| {
-                if let Effect::Apply(entries) = effect {
-                    Some(entries)
-                } else {
-                    None
-                }
-            })
-            .expect("commit produces application work")
-    };
     let mut effects = node.step(announce(3_000, 1, 2_500));
+    let mut scratch = Vec::new();
     for batch in [0..1_024, 1_024..2_048, 2_048..2_500] {
         let start = batch.start;
         let end = batch.end;
-        assert_eq!(apply(effects), entries[batch]);
+        let (after, through) = apply_range(effects);
+        assert_eq!((after, through), (start as u64, end as u64));
+        assert_eq!(
+            node.application_entries(after, through, &mut scratch)
+                .unwrap(),
+            &entries[batch]
+        );
         assert_eq!(node.applied_index(), start as u64);
-        effects = node.step(Event::ApplicationCompleted(end as u64));
+        assert_eq!(
+            node.step(Event::ApplicationCompleted(end as u64)),
+            [] as [Effect; 0]
+        );
+        effects = node.step(Event::ResumeApplication);
     }
     assert_eq!(effects, [] as [Effect; 0]);
     assert!(node.take_history_read_stats().pages_loaded > 0);
@@ -509,14 +522,26 @@ fn recovery_replays_cold_entries_in_batches_and_can_replace_a_cold_suffix() {
     storage.replace_log_suffix(&replacement).unwrap();
     node.step(Event::LogSuffixReplaced(revision));
     assert_eq!(node.log(), std::slice::from_ref(&replacement));
-    let effects = node.step(announce(2_600, 2, 2_600));
-    assert_eq!(
-        apply(effects),
-        [&entries[2_500..2_599], &[replacement]].concat()
-    );
+    let (after, through) = apply_range(node.step(announce(2_600, 2, 2_600)));
+    assert_eq!((after, through), (2_500, 2_600));
+    let applied = node
+        .application_entries(after, through, &mut scratch)
+        .unwrap();
+    assert_eq!(&applied[..99], &entries[2_500..2_599]);
+    assert_eq!(&applied[99..], std::slice::from_ref(&replacement));
     fs::remove_file(directory.path().join("segment-00000000000000000000.wal")).unwrap();
     let effects = node.step(announce(1, 1, 0));
     let [Effect::HistoryReadFailed(_)] = effects.as_slice() else {
         panic!("an unreadable cold entry must not produce a reply or a write");
     };
+}
+
+fn apply_range(effects: Vec<Effect>) -> (u64, u64) {
+    effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Apply { after, through } => Some((after, through)),
+            _ => None,
+        })
+        .expect("commit produces application work")
 }

@@ -1,6 +1,6 @@
-use alloc::{vec, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 
-use crate::{Effect, LogIndex, LogRevision};
+use crate::{Effect, Entry, LogIndex, LogRevision};
 
 use super::{
     Node, RoleState,
@@ -9,29 +9,33 @@ use super::{
 };
 
 impl Node {
-    pub(super) fn log_durable(&mut self, revision: LogRevision, index: LogIndex) -> Vec<Effect> {
+    pub(super) fn log_durable(
+        &mut self,
+        revision: LogRevision,
+        index: LogIndex,
+        effects: &mut VecDeque<Effect>,
+    ) {
+        let previous = self.log.durable_index;
         if !self.record_durable(revision, index) {
-            return Vec::new();
+            return;
         }
-        let mut effects = Vec::new();
         let context = self.ack_context();
-        match &mut self.role {
+        match &self.role {
             RoleState::Follower(Some(progress)) => {
-                if let Some(matched) = progress.take_durable_match(index)
+                if let Some(matched) = progress.newly_durable_match(previous, index)
                     && let AppendAck::Send(effect) = append_ack(matched, context)
                 {
-                    effects.push(effect);
+                    effects.push_back(effect);
                 }
-                effects.extend(self.advance_follower_commit());
+                self.advance_follower_commit(effects);
             }
             RoleState::Leader(_) => {
                 let previous_commit = self.log.commit_index;
-                effects.extend(self.advance_leader_commit());
-                self.replicate_pending(self.log.commit_index > previous_commit, &mut effects);
+                self.advance_leader_commit(effects);
+                self.replicate_pending(self.log.commit_index > previous_commit, effects);
             }
             RoleState::Follower(None) | RoleState::Candidate(_) => {}
         }
-        effects
     }
 
     pub(super) fn record_durable(&mut self, revision: LogRevision, index: LogIndex) -> bool {
@@ -49,7 +53,7 @@ impl Node {
         true
     }
 
-    pub(super) fn application_completed(&mut self, index: LogIndex) -> Vec<Effect> {
+    pub(super) fn application_completed(&mut self, index: LogIndex) {
         assert!(
             index >= self.log.applied_index,
             "applied index cannot move backwards"
@@ -60,15 +64,11 @@ impl Node {
         );
         self.log.applied_index = index;
         self.log.evict_applied();
-        if self.log.history.is_some() {
-            return self.request_apply();
-        }
-        Vec::new()
     }
 
-    pub(super) fn advance_follower_commit(&mut self) -> Vec<Effect> {
+    pub(super) fn advance_follower_commit(&mut self, effects: &mut VecDeque<Effect>) {
         let RoleState::Follower(Some(progress)) = &self.role else {
-            return Vec::new();
+            return;
         };
         self.log.commit_index = follower_commit_index(
             self.log.commit_index,
@@ -76,13 +76,13 @@ impl Node {
             self.log.durable_index,
             progress.matched.through,
         );
-        self.request_apply()
+        self.request_apply(effects);
     }
 
-    pub(super) fn advance_leader_commit(&mut self) -> Vec<Effect> {
+    pub(super) fn advance_leader_commit(&mut self, effects: &mut VecDeque<Effect>) {
         let quorum = self.quorum();
         let RoleState::Leader(peers) = &self.role else {
-            return Vec::new();
+            return;
         };
         let matches = &mut self.quorum_matches;
         matches.clear();
@@ -103,38 +103,75 @@ impl Node {
             candidate_term,
             self.hard_state.current_term,
         );
-        self.request_apply()
+        self.request_apply(effects);
     }
 
-    fn request_apply(&mut self) -> Vec<Effect> {
+    pub(super) fn request_apply(&mut self, effects: &mut VecDeque<Effect>) {
         if self.log.commit_index <= self.log.apply_requested_index {
-            return Vec::new();
+            return;
         }
         if self.log.history.is_some() && self.log.apply_requested_index > self.log.applied_index {
-            return Vec::new();
+            return;
         }
         let after = self.log.apply_requested_index;
-        let end = if after < self.log.base {
+        let end = if after < self.log.hot_base {
             // Replay old committed history in bounded batches after restart.
             self.log.commit_index.min(after.saturating_add(1024))
         } else {
             self.log.commit_index
         };
-        let entries = if after < self.log.base {
-            let Some(entries) = (after + 1..=end)
-                .map(|index| self.log.entry_at(index))
-                .collect::<Option<Vec<_>>>()
-            else {
-                return Vec::new();
-            };
-            entries
-        } else {
-            let start = usize::try_from(after - self.log.base).expect("hot log index fits usize");
-            let limit = usize::try_from(end - self.log.base).expect("hot log index fits usize");
-            self.log.entries[start..limit].to_vec()
-        };
         self.log.apply_requested_index = end;
-        vec![Effect::Apply(entries)]
+        effects.push_back(Effect::Apply {
+            after,
+            through: end,
+        });
+    }
+
+    /// Borrow a requested application batch. Archived batches use the caller's
+    /// scratch space; a batch contained in the hot tail is borrowed directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range was not requested or history is unreadable.
+    pub fn application_entries<'a>(
+        &'a self,
+        after: LogIndex,
+        through: LogIndex,
+        scratch: &'a mut Vec<Entry>,
+    ) -> Result<&'a [Entry], String> {
+        if after != self.log.applied_index
+            || through <= after
+            || through > self.log.apply_requested_index
+        {
+            return Err("invalid committed application range".into());
+        }
+        let base = self.log.hot_base;
+        if after >= base {
+            let bounds = usize::try_from(after - base)
+                .ok()
+                .zip(usize::try_from(through - base).ok());
+            return bounds
+                .and_then(|(start, end)| self.log.entries.get(start..end))
+                .ok_or_else(|| "missing committed hot entries".into());
+        }
+        scratch.clear();
+        for index in after + 1..=through {
+            let Some(entry) = self.log.entry_at(index) else {
+                scratch.clear();
+                return Err(self
+                    .log
+                    .history_error
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| "missing committed entry".into()));
+            };
+            if entry.index != index {
+                scratch.clear();
+                return Err("committed history returned the wrong index".into());
+            }
+            scratch.push(entry.into_owned());
+        }
+        Ok(scratch)
     }
 }
 

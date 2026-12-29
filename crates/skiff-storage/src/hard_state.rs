@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -29,7 +30,7 @@ struct Generation {
 }
 
 pub struct HardStateStore {
-    _lock_file: File,
+    lock_file: Arc<File>,
     file: File,
     path: PathBuf,
     generation: Generation,
@@ -93,7 +94,7 @@ impl HardStateStore {
             file.sync_data()?;
         }
         Ok(Self {
-            _lock_file: lock_file,
+            lock_file: Arc::new(lock_file),
             file,
             path,
             generation,
@@ -109,6 +110,10 @@ impl HardStateStore {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation.number
+    }
+
+    pub(crate) fn lock_handle(&self) -> &Arc<File> {
+        &self.lock_file
     }
 
     /// Durably publishes a term and vote before callers expose that state to
@@ -181,48 +186,24 @@ fn initialize(directory: &Path, path: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn validate_transition(previous: HardState, next: HardState) -> Result<(), Error> {
-    match transition_violation(previous, next) {
-        None => Ok(()),
-        Some(violation) => Err(Error::InvalidHardState(match violation {
-            TransitionViolation::ZeroVoter => "voted-for node ID cannot be zero",
-            TransitionViolation::VoteInTermZero => "term zero cannot contain a vote",
-            TransitionViolation::TermRegressed => "term cannot move backwards",
-            TransitionViolation::VoteChanged => "vote cannot change within the same term",
-            TransitionViolation::VoteCleared => "vote cannot be cleared within the same term",
-        })),
-    }
-}
-
-enum TransitionViolation {
-    ZeroVoter,
-    VoteInTermZero,
-    TermRegressed,
-    VoteChanged,
-    VoteCleared,
-}
-
-fn transition_violation(previous: HardState, next: HardState) -> Option<TransitionViolation> {
-    if matches!(next.voted_for, Some(0)) {
-        return Some(TransitionViolation::ZeroVoter);
-    }
-    if next.current_term == 0 && next.voted_for.is_some() {
-        return Some(TransitionViolation::VoteInTermZero);
-    }
-    if next.current_term < previous.current_term {
-        return Some(TransitionViolation::TermRegressed);
-    }
-    if next.current_term == previous.current_term {
+    let detail = if next.voted_for == Some(0) {
+        "voted-for node ID cannot be zero"
+    } else if next.current_term == 0 && next.voted_for.is_some() {
+        "term zero cannot contain a vote"
+    } else if next.current_term < previous.current_term {
+        "term cannot move backwards"
+    } else if next.current_term == previous.current_term {
         match (previous.voted_for, next.voted_for) {
             (Some(previous), Some(next)) if previous != next => {
-                return Some(TransitionViolation::VoteChanged);
+                "vote cannot change within the same term"
             }
-            (Some(_), None) => {
-                return Some(TransitionViolation::VoteCleared);
-            }
-            _ => {}
+            (Some(_), None) => "vote cannot be cleared within the same term",
+            _ => return Ok(()),
         }
-    }
-    None
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidHardState(detail))
 }
 
 fn encode_slot(number: u64, state: HardState) -> [u8; SLOT_BYTES] {

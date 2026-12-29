@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::rc::Rc;
 
-use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
+use crate::{
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, directed_control_prefix,
+    validate_receive_limits,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// A datagram waiting for an explicit delivery decision.
@@ -177,6 +180,7 @@ impl Drop for SimulatedTransport {
 
 impl DatagramTransport for SimulatedTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+        let datagrams = directed_control_prefix(datagrams)?;
         let mut state = self.network.state.borrow_mut();
         for datagram in datagrams {
             state.next_id += 1;

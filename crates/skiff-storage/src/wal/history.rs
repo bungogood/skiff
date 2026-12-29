@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use skiff_core::{Entry, HistoryEntry, HistoryReadStats, LogHistory, LogIndex};
+use skiff_core::{Entry, HistoryEntry, HistoryReadStats, LogHistory, LogIndex, Term};
 
-use super::{SEGMENT_HEADER_BYTES, segment};
+use super::{SEGMENT_HEADER_BYTES, format::Record, segment};
 use crate::Error;
 
 pub(super) const INDEX_STRIDE: LogIndex = 256;
@@ -22,22 +22,54 @@ pub(super) struct Position {
     pub bytes_before: u64,
 }
 
+impl Position {
+    pub fn segment_start(segment: u64, bytes_before: u64) -> Self {
+        Self {
+            segment,
+            offset: SEGMENT_HEADER_BYTES,
+            bytes_before,
+        }
+    }
+
+    pub fn advance(&mut self, record_bytes: u64, replication_bytes: u64) {
+        self.offset += record_bytes;
+        self.bytes_before += replication_bytes;
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Index {
     pub positions: BTreeMap<LogIndex, Position>,
+    pub first: LogIndex,
     pub last: LogIndex,
     pub end: Position,
     pub revision: u64,
 }
 
 impl Index {
-    pub fn visit(
+    pub fn lookup<T>(
+        &self,
+        directory: &Path,
+        index: LogIndex,
+        mut select: impl FnMut(Position, Record, &mut Vec<u8>) -> T,
+    ) -> Result<Option<T>, Error> {
+        if !(self.first..=self.last).contains(&index) {
+            return Ok(None);
+        }
+        let mut result = None;
+        self.visit_records(directory, index..index + 1, |position, record, buffer| {
+            result = Some(select(position, record, buffer));
+        })?;
+        Ok(result)
+    }
+
+    pub fn visit_records(
         &self,
         directory: &Path,
         range: Range<LogIndex>,
-        mut visit: impl FnMut(Position, Entry),
+        mut visit: impl FnMut(Position, Record, &mut Vec<u8>),
     ) -> Result<(), Error> {
-        if range.start == 0 || range.start > range.end || range.end - 1 > self.last {
+        if range.start < self.first || range.start > range.end || range.end - 1 > self.last {
             return Err(Error::InvalidRange {
                 start: range.start,
                 end: range.end,
@@ -75,14 +107,16 @@ impl Index {
                         "record index is not contiguous",
                     ));
                 }
-                let bytes = Entry::replication_bytes_for(record.command_len);
-                let next = position.offset + buffer.len() as u64;
+                let mut next = position;
+                next.advance(
+                    buffer.len() as u64,
+                    Entry::replication_bytes_for(record.command_len),
+                );
                 if index >= range.start {
-                    visit(position, record.into_entry(std::mem::take(&mut buffer)));
+                    visit(position, record, &mut buffer);
                 }
                 index += 1;
-                position.offset = next;
-                position.bytes_before += bytes;
+                position = next;
             }
             if index == range.end {
                 return Ok(());
@@ -112,6 +146,64 @@ impl Reader {
             read_stats: Cell::default(),
         }
     }
+
+    fn with_entry<T>(
+        &self,
+        index: LogIndex,
+        through: LogIndex,
+        select: impl FnOnce(&HistoryEntry) -> T,
+    ) -> Result<T, String> {
+        let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
+        if index < indexed.first || index > through.min(indexed.last) {
+            return Err(format!("missing WAL entry {index}"));
+        }
+        let mut cache = self.page.borrow_mut();
+        let (revision, page) = &mut *cache;
+        if *revision != indexed.revision {
+            page.clear();
+            *revision = indexed.revision;
+        }
+        if let Some(entry) = page
+            .first()
+            .and_then(|first| index.checked_sub(first.entry.index))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| page.get(offset))
+        {
+            return Ok(select(entry));
+        }
+        let boundary = index / INDEX_STRIDE * INDEX_STRIDE;
+        let start = boundary.max(indexed.first);
+        let end = boundary
+            .max(1)
+            .saturating_add(INDEX_STRIDE)
+            .min(through.min(indexed.last).saturating_add(1));
+        page.clear();
+        let started = Instant::now();
+        let loaded =
+            indexed.visit_records(&self.directory, start..end, |position, record, buffer| {
+                let byte_end =
+                    position.bytes_before + Entry::replication_bytes_for(record.command_len);
+                page.push(HistoryEntry {
+                    entry: record.take_entry(buffer),
+                    byte_end,
+                });
+            });
+        let mut stats = self.read_stats.get();
+        stats.pages_loaded = stats.pages_loaded.saturating_add(1);
+        stats.load_nanoseconds = stats
+            .load_nanoseconds
+            .saturating_add(crate::fs::duration_ns(started));
+        self.read_stats.set(stats);
+        if let Err(error) = loaded {
+            page.clear();
+            return Err(error.to_string());
+        }
+        usize::try_from(index - start)
+            .ok()
+            .and_then(|offset| page.get(offset))
+            .map(select)
+            .ok_or_else(|| format!("missing WAL entry {index}"))
+    }
 }
 
 impl LogHistory for Reader {
@@ -121,10 +213,15 @@ impl LogHistory for Reader {
         through: LogIndex,
         byte_end: u64,
     ) -> Result<(LogIndex, LogIndex), String> {
+        let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
+        if after < indexed.first - 1 {
+            return Err(format!(
+                "WAL window starts before retained history at {after}"
+            ));
+        }
         if after >= through {
             return Ok((after, through));
         }
-        let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
         let mut lower = after;
         // A sparse position describes bytes *before* that entry.
         for (&next, position) in indexed
@@ -141,46 +238,11 @@ impl LogHistory for Reader {
     }
 
     fn read(&self, index: LogIndex, through: LogIndex) -> Result<HistoryEntry, String> {
-        let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
-        let mut cache = self.page.borrow_mut();
-        let (revision, page) = &mut *cache;
-        if *revision != indexed.revision {
-            page.clear();
-            *revision = indexed.revision;
-        }
-        if let Some(entry) = page
-            .first()
-            .and_then(|first| index.checked_sub(first.entry.index))
-            .and_then(|offset| usize::try_from(offset).ok())
-            .and_then(|offset| page.get(offset))
-        {
-            return Ok(entry.clone());
-        }
-        let start = (index / INDEX_STRIDE * INDEX_STRIDE).max(1);
-        let end = start
-            .saturating_add(INDEX_STRIDE)
-            .min(through.min(indexed.last).saturating_add(1));
-        page.clear();
-        let started = Instant::now();
-        let loaded = indexed.visit(&self.directory, start..end, |position, entry| {
-            let byte_end = position.bytes_before + entry.replication_bytes();
-            page.push(HistoryEntry { entry, byte_end });
-        });
-        let mut stats = self.read_stats.get();
-        stats.pages_loaded = stats.pages_loaded.saturating_add(1);
-        stats.load_nanoseconds = stats
-            .load_nanoseconds
-            .saturating_add(crate::fs::duration_ns(started));
-        self.read_stats.set(stats);
-        if let Err(error) = loaded {
-            page.clear();
-            return Err(error.to_string());
-        }
-        usize::try_from(index - start)
-            .ok()
-            .and_then(|offset| page.get(offset))
-            .cloned()
-            .ok_or_else(|| format!("missing WAL entry {index}"))
+        self.with_entry(index, through, HistoryEntry::clone)
+    }
+
+    fn metadata(&self, index: LogIndex, through: LogIndex) -> Result<(Term, u64), String> {
+        self.with_entry(index, through, |entry| (entry.entry.term, entry.byte_end))
     }
 
     fn take_read_stats(&self) -> HistoryReadStats {

@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use skiff_core::{Entry, HardState, LogIndex, RecoveredState};
+use skiff_core::{Entry, HardState, LogIndex, RecoveredState, Term};
 
 use crate::{Error, Storage, hard_state::validate_transition};
 
@@ -32,17 +32,52 @@ impl MemoryStorage {
         self.entries.truncate(self.durable);
         self
     }
-}
-
-impl Storage for MemoryStorage {
-    type Error = Error;
-
-    fn recovered_state(&self) -> Result<RecoveredState, Self::Error> {
+    /// Inspect the durable state of the in-memory test store.
+    ///
+    /// # Errors
+    ///
+    /// This operation does not perform I/O.
+    pub fn recovered_state(&self) -> Result<RecoveredState, Error> {
         Ok(RecoveredState {
             hard_state: self.hard_state,
             log: self.entries[..self.durable].to_vec(),
         })
     }
+
+    /// Inspect one entry in the in-memory store.
+    #[must_use]
+    pub fn entry(&self, index: LogIndex) -> Option<&Entry> {
+        entry_offset(index).and_then(|offset| self.entries.get(offset))
+    }
+
+    #[must_use]
+    pub fn term(&self, index: LogIndex) -> Option<Term> {
+        if index == 0 {
+            Some(0)
+        } else {
+            self.entry(index).map(|entry| entry.term)
+        }
+    }
+
+    /// Borrow a half-open range of entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the range is outside the log.
+    pub fn entries(&self, range: Range<LogIndex>) -> Result<&[Entry], Error> {
+        entry_offset(range.start)
+            .zip(entry_offset(range.end))
+            .and_then(|(start, end)| self.entries.get(start..end))
+            .ok_or_else(|| Error::InvalidRange {
+                start: range.start,
+                end: range.end,
+                last_index: self.entries.last().map_or(0, |entry| entry.index),
+            })
+    }
+}
+
+impl Storage for MemoryStorage {
+    type Error = Error;
 
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
         validate_transition(self.hard_state, state)?;
@@ -70,24 +105,6 @@ impl Storage for MemoryStorage {
         self.entries.push(entry.clone());
         self.durable = self.entries.len();
         Ok(())
-    }
-
-    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
-        Ok(entry_offset(index)
-            .and_then(|offset| self.entries.get(offset))
-            .cloned())
-    }
-
-    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error> {
-        entry_offset(range.start)
-            .zip(entry_offset(range.end))
-            .and_then(|(start, end)| self.entries.get(start..end))
-            .map(<[Entry]>::to_vec)
-            .ok_or_else(|| Error::InvalidRange {
-                start: range.start,
-                end: range.end,
-                last_index: self.entries.last().map_or(0, |entry| entry.index),
-            })
     }
 }
 

@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use skiff_node::{Client, ClientError, NodeConfig, Voter};
+use skiff_node::{Client, ClientError, NodeConfig, StateMachine, Voter};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const INDEX_BYTES: usize = size_of::<u64>();
@@ -55,11 +55,32 @@ struct LedgerVoter {
 
 fn start(path: &Path, operations: usize, width: usize) -> Result<LedgerVoter, Error> {
     let applied = Arc::new(AtomicUsize::new(0));
-    let progress = Arc::clone(&applied);
-    let mut seen = vec![false; operations];
+    let ledger = Ledger {
+        applied: Arc::clone(&applied),
+        operations,
+        width,
+    };
     let config = NodeConfig::from_toml_file(path)?;
     Voter::bootstrap(&config, "bench-ledger-v1")?;
-    let (node, client) = Voter::start(config, "bench-ledger-v1", move |command| {
+    let (node, client) = Voter::start(config, "bench-ledger-v1", ledger, 0)?;
+    Ok(LedgerVoter {
+        node,
+        client,
+        applied,
+    })
+}
+
+struct Ledger {
+    applied: Arc<AtomicUsize>,
+    operations: usize,
+    width: usize,
+}
+
+impl StateMachine for Ledger {
+    type State = usize;
+    type Reply = ();
+
+    fn apply(&mut self, next: &mut usize, command: &[u8]) -> io::Result<()> {
         // Commit a warm-up marker before timing.
         if command.is_empty() {
             return Ok(());
@@ -67,21 +88,17 @@ fn start(path: &Path, operations: usize, width: usize) -> Result<LedgerVoter, Er
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ledger workload");
         let (prefix, data) = command.split_at_checked(INDEX_BYTES).ok_or_else(invalid)?;
         let index = u64::from_be_bytes(prefix.try_into().expect("fixed index"));
-        let slot = seen
-            .get_mut(usize::try_from(index).map_err(|_| invalid())?)
-            .ok_or_else(invalid)?;
-        if *slot || command.len() != width || !data.iter().all(|&byte| byte == pattern(index)) {
+        if *next == self.operations
+            || index != *next as u64
+            || command.len() != self.width
+            || !data.iter().all(|&byte| byte == pattern(index))
+        {
             return Err(invalid());
         }
-        *slot = true;
-        progress.fetch_add(1, Ordering::Release);
+        *next += 1;
+        self.applied.store(*next, Ordering::Release);
         Ok(())
-    })?;
-    Ok(LedgerVoter {
-        node,
-        client,
-        applied,
-    })
+    }
 }
 
 fn pattern(index: u64) -> u8 {

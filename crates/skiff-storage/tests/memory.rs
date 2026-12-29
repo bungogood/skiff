@@ -16,7 +16,7 @@ fn append_and_sync_have_distinct_durability() {
 
     assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
     assert_eq!(storage.entries(1..3).unwrap(), vec![entry(1), entry(2)]);
-    assert_eq!(storage.term(2).unwrap(), Some(1));
+    assert_eq!(storage.term(2), Some(1));
     assert_eq!(storage.sync_log().unwrap(), 2);
     assert_eq!(
         storage.recovered_state().unwrap().log,
@@ -51,7 +51,7 @@ fn invalid_batch_is_rejected_without_appending_its_prefix() {
         panic!("expected a gap at index 2");
     };
     assert_eq!(storage.recovered_state().unwrap().log, [] as [Entry; 0]);
-    assert_eq!(storage.entry(1).unwrap(), None);
+    assert_eq!(storage.entry(1), None);
 }
 
 #[test]

@@ -15,6 +15,7 @@ dpdk = ["skiff-node/dpdk"]
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
 clap.workspace = true
+im = "15.1.0"
 opentelemetry.workspace = true
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "metrics", "reqwest-blocking-client"] }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["metrics"] }

@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError,
-    RecoveredState, Role, Timer, Write,
+    RecoveredState, Role, Write,
 };
 
 const NO_EFFECTS: [Effect; 0] = [];
@@ -172,7 +172,10 @@ fn leader_commits_after_one_follower_acknowledges_durability() {
     assert_eq!(node.peer_match_index(2), Some(1));
     assert_eq!(node.commit_index(), 1);
     assert_eq!(node.applied_index(), 0);
-    assert!(effects.contains(&Effect::Apply(node.log().to_vec())));
+    assert!(effects.contains(&Effect::Apply {
+        after: 0,
+        through: 1
+    }));
     assert!(appends(&effects).any(|(_, commit, entry)| commit == 1 && entry.is_none()));
 }
 
@@ -188,7 +191,11 @@ fn duplicate_acks_and_receipts_cannot_replace_a_distinct_durable_voter() {
     });
     for _ in 0..3 {
         let effects = node.step(ack(2, entry.term, entry.index));
-        assert!(!effects.contains(&Effect::Apply(vec![entry.clone()])));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Apply { .. }))
+        );
         assert_eq!(node.commit_index(), 0);
     }
     node.step(receipt(3, entry.term, entry.index));
@@ -196,7 +203,10 @@ fn duplicate_acks_and_receipts_cannot_replace_a_distinct_durable_voter() {
 
     let effects = node.step(ack(3, entry.term, entry.index));
     assert_eq!(node.commit_index(), entry.index);
-    assert!(effects.contains(&Effect::Apply(vec![entry])));
+    assert!(effects.contains(&Effect::Apply {
+        after: 0,
+        through: entry.index
+    }));
 }
 
 #[test]
@@ -303,10 +313,13 @@ fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
         assert_eq!(node.apply_requested_index(), 0);
     }
 
-    for (offset, through) in [1, 2].into_iter().enumerate() {
+    for through in [1, 2] {
         let effects = node.step(initial_durable(through));
         assert_eq!(node.commit_index(), through);
-        assert!(effects.contains(&Effect::Apply(vec![node.log()[offset].clone()])));
+        assert!(effects.contains(&Effect::Apply {
+            after: through - 1,
+            through
+        }));
         assert!(
             appends(&effects)
                 .map(|(_, commit, entry)| (commit, entry))
@@ -709,17 +722,14 @@ fn multicast_recovery_holds_live_and_resumes_after_progress_or_silence() {
         if recovered {
             node.step(ack(3, 1, 24));
             assert_eq!(
-                live_indexes(&node.step(Event::HeartbeatKeepalive)).count(),
+                live_indexes(&node.step(Event::HeartbeatTimeout)).count(),
                 0,
                 "the follower is closer but has not reached the live handoff fence"
             );
             node.step(ack(3, 1, 32));
         } else {
             for _ in 0..3 {
-                assert_eq!(
-                    live_indexes(&node.step(Event::HeartbeatKeepalive)).count(),
-                    0
-                );
+                assert_eq!(live_indexes(&node.step(Event::HeartbeatTimeout)).count(), 0);
                 node.step(gap(3, 1, 1, 32));
             }
         }
@@ -736,7 +746,20 @@ fn recovery_probe_advertises_only_resolved_live_sends() {
     }
     node.step(initial_durable(8));
     let watermarks = |node: &mut Node| {
-        node.step(Event::HeartbeatTimeout)
+        let effects = node.step(Event::HeartbeatTimeout);
+        for recipient in [2, 3] {
+            assert!(effects.contains(&Effect::Send {
+                recipient,
+                message: Message::AppendEntries {
+                    term: 1,
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    leader_commit: 0,
+                    entry: None,
+                },
+            }));
+        }
+        effects
             .into_iter()
             .filter_map(|effect| {
                 let Effect::Send {
@@ -978,27 +1001,6 @@ fn a_receipt_only_skips_a_prefix_for_one_retry() {
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 
-    let keepalive = Message::AppendEntries {
-        term: 1,
-        prev_log_index: 0,
-        prev_log_term: 0,
-        leader_commit: 0,
-        entry: None,
-    };
-    assert_eq!(
-        node.step(Event::HeartbeatKeepalive),
-        [
-            Effect::SendKeepalive {
-                recipient: 2,
-                message: keepalive.clone(),
-            },
-            Effect::SendKeepalive {
-                recipient: 3,
-                message: keepalive,
-            },
-            Effect::ResetTimer(Timer::Heartbeat),
-        ]
-    );
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(
         appends(&retry)

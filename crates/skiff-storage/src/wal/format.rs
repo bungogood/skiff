@@ -149,6 +149,10 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn take_entry(self, buffer: &mut Vec<u8>) -> Entry {
+        self.into_entry(std::mem::take(buffer))
+    }
+
     pub(super) fn into_entry(self, bytes: Vec<u8>) -> Entry {
         Entry {
             index: self.index,

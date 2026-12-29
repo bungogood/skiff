@@ -179,10 +179,6 @@ impl DtlsUdp {
 }
 
 impl DatagramTransport for DtlsUdp {
-    fn datagram_overhead(&self) -> usize {
-        UDP_ENCRYPTION_OVERHEAD
-    }
-
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
         let now = Instant::now();
         let second = security::clock()?;

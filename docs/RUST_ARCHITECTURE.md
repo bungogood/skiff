@@ -18,28 +18,30 @@ ordinary persistence effect queue.
   guide repair; only ACKs for the matched, durable term and log revision advance
   quorum progress. Suffix replacement is a durable barrier. A revision or
   process change invalidates earlier completions or saved matches.
-- A leader can send queued entries before its own sync with
-  `replicate_before_sync = true`. Commit still requires a current-term entry,
+- A leader sends queued entries while its own WAL sync runs.
+  Commit still requires a current-term entry,
   a durable quorum, and the leader's own synced prefix.
 - The WAL syncs records and an alternate checkpoint together. Recovery validates
   the physically selected prefix, including terms and record checksums, before
   making that checkpoint stable. An incomplete newest batch can expose the
-  older valid prefix. The durable WAL head detects a missing published tail
-  segment. A truncation intent updates the head before reusing the suffix.
+  older valid prefix. The durable WAL root selects the active segment and any
+  snapshot. A truncation intent updates the root before reusing the suffix.
   This does not detect a rollback of the whole directory to an older copy.
 - The log keeps a hot tail and sparse disk positions rather than materializing
-  the full WAL at startup. Apply is in order and has an independent completion
-  watermark. A restarted application begins with empty state; a new committed
-  request can trigger replay of the preceding prefix. External side effects
-  need their own replay and retry policy.
+  the full WAL at startup. The reactor reuses its effect queue and applies
+  committed ranges in order, borrowing the hot tail or using a bounded replay
+  buffer for archived entries. A restarted application begins with empty state or a restored
+  local snapshot. A new committed request can trigger replay of the remaining
+  prefix. External side effects need their own replay and retry policy.
 
 ## Transport
 
-V9 frames use CRC32C and bounded append batches. UDP delivers a frame per
+V10 frames use CRC32C and bounded append batches. UDP delivers a frame per
 datagram; TCP adds a two-byte length. Each new command is one `SP1` entry:
 LZ4 when smaller, otherwise raw. Replication and the WAL use the same payload
 bytes. Encoding a wire frame and writing a WAL record are separate copies;
-decoding plain receive buffers can borrow or share the command.
+decoding receive buffers can share frame storage. Apply borrows raw commands
+and expands compressed commands into reusable scratch.
 
 Multicast sends the live stream once. Control and single-requester repair
 stay directed. Overlapping repair requests can share a multicast send.
@@ -59,7 +61,7 @@ Use `NodeConfig::new(id, bind, data_dir, peers)` for default UDP unicast, or
 `NodeConfig::from_toml_file(path)` for deployment settings. Relative paths
 from TOML are resolved from its directory. Unknown keys fail startup.
 Run `Voter::bootstrap(&config, application_id)` once for a new voter.
-`Voter::start(config, application_id, apply)` reopens
+`Voter::start(config, application_id, state_machine, state)` reopens
 `data_dir/applications/<application_id>` and checks its voter, membership,
 and application IDs. All peers need the same application format and frame
 limit. Never bootstrap to replace lost voter storage. Older development
@@ -76,14 +78,34 @@ the application source and three-voter configs.
 The retired standalone CLI used `data_dir/payload-v1`. Those logs stay in
 their original namespace; the embedding API does not migrate their commands.
 
+### Local snapshots
+
+`Voter::start_with_snapshots` takes a `SnapshotStateMachine` and returns a
+separate `SnapshotClient`. Its `request` queues one local capture between applies.
+Capture runs on the voter thread and must be cheap. A separate worker streams
+and syncs the image. The WAL writer publishes the selection in order with log
+writes. Image I/O can still compete for the same disk.
+
+At startup Skiff opens the image selected by the WAL root and validates its
+voter binding and log boundary. The application decodes a detached state.
+A missing or invalid selected image fails startup; a root with no image
+allows full replay. Only later entries whose commit is established by Raft
+are applied. The proof contract is that the image represents an exact,
+previously committed and applied prefix.
+
+With `[snapshot_transfer]`, the voter reclaims whole WAL segments and a
+follower can install an image when an append predecessor is no longer
+retained. Otherwise checkpoints keep the full WAL. See the
+[snapshot design](SNAPSHOTS.md) for the supported profiles and configuration.
+
 | Setting | Default or meaning |
 | --- | --- |
 | `[timing] heartbeat_ms`, `election_min_ms`, `election_max_ms` | 100, 300, 600 |
-| `[performance] busy_poll`, `replicate_before_sync` | `true`, `false` |
+| `[performance] busy_poll` | `true` |
 | `append_frame_bytes` | 1,452 before transport overhead; 1,399 with DTLS. Set a lower common limit for smaller MTUs and check existing WAL entries before lowering it. |
 | `replication_window`, `replication_window_bytes`, `uncommitted_bytes` | 32,768 entries, 16 KiB, 256 KiB |
 | `wal_queue_bytes`, `wal_group_bytes`, `wal_group_delay_us` | 256 KiB, 64 KiB, zero. Actual encoded WAL record bytes count toward the budgets. |
-| `udp_socket_buffer_bytes`, `udp_pace_mbps` | Optional UDP socket and send budgets. Pacing counts encoded traffic, not raw user bytes. |
+| `udp_socket_buffer_bytes` | Optional UDP socket buffer size. |
 
 Call `config.with_meter_provider(&provider)` before starting a voter to
 record Skiff metrics through your application's OpenTelemetry provider.

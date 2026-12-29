@@ -335,13 +335,21 @@ fn durable_commit_requests_apply_without_advancing_applied_index() {
         effects,
         [
             durable_ack(1, 1, 3),
-            Effect::Apply(vec![entry(1), entry(2), entry(3)]),
+            Effect::Apply {
+                after: 0,
+                through: 3
+            },
         ]
     );
     assert_eq!(node.commit_index(), 3);
     assert_eq!(node.apply_requested_index(), 3);
     assert_eq!(node.applied_index(), 0);
     assert_eq!(node.step(initial_durable(3)), [] as [Effect; 0]);
+    let mut scratch = Vec::new();
+    let batch = node.application_entries(0, 3, &mut scratch).unwrap();
+    assert_eq!(batch, [entry(1), entry(2), entry(3)]);
+    assert!(std::ptr::eq(batch, node.log()));
+    assert_eq!(scratch.capacity(), 0);
 
     assert_eq!(node.step(Event::ApplicationCompleted(2)), [] as [Effect; 0]);
     assert_eq!(node.applied_index(), 2);
@@ -444,7 +452,10 @@ fn retransmission_of_durable_entry_is_idempotent() {
         [
             Effect::ResetTimer(Timer::Election),
             durable_ack(1, 1, 1),
-            Effect::Apply(vec![entry(1)]),
+            Effect::Apply {
+                after: 0,
+                through: 1
+            },
         ]
     );
 }

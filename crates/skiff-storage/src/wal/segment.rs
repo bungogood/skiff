@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crc32c::crc32c_append;
@@ -23,6 +23,16 @@ pub(super) struct ActiveSegment {
 }
 
 impl ActiveSegment {
+    pub(super) fn new(file: File, header: SegmentHeader) -> Self {
+        Self {
+            file,
+            id: header.id,
+            first_index: header.first_index,
+            write_offset: header.write_offset,
+            generation: header.generation,
+        }
+    }
+
     pub(super) fn write_records(&mut self, records: &[u8]) -> std::io::Result<()> {
         self.file.seek(SeekFrom::Start(self.write_offset))?;
         self.file.write_all(records)
@@ -61,7 +71,7 @@ pub(super) fn activate(
     first_index: LogIndex,
     capacity: u64,
 ) -> Result<ActiveSegment, Error> {
-    let header = encode_header_slot(SegmentHeader {
+    let header = SegmentHeader {
         id: prepared.id,
         first_index,
         capacity,
@@ -70,40 +80,32 @@ pub(super) fn activate(
         generation: 0,
         batch_start: SEGMENT_HEADER_BYTES,
         batch_crc: 0,
-    });
-    prepared.file.seek(SeekFrom::Start(0))?;
-    prepared.file.write_all(&header)?;
+    };
+    write_header(&mut prepared.file, header)?;
     prepared.file.sync_data()?;
     let path = path(directory, prepared.id);
     fs::rename(&prepared.path, &path)?;
     sync_directory(directory)?;
-    Ok(ActiveSegment {
-        id: prepared.id,
-        first_index,
-        file: prepared.file,
-        write_offset: SEGMENT_HEADER_BYTES,
-        generation: 0,
-    })
+    Ok(ActiveSegment::new(prepared.file, header))
+}
+
+pub(super) fn write_header(file: &mut File, header: SegmentHeader) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(
+        header.generation % 2 * HEADER_SLOT_BYTES as u64,
+    ))?;
+    file.write_all(&encode_header_slot(header))
 }
 
 pub(super) fn recover<T>(
     path: &Path,
     active: bool,
-    initialize: impl Fn() -> T,
-    visit: impl Fn(&mut T, u64, Record, Option<&mut Vec<u8>>) -> Result<(), Error>,
-) -> Result<(SegmentHeader, T), Error> {
-    let mut file = std::io::BufReader::new(File::open(path)?);
+    mut scan: impl FnMut(&mut BufReader<File>, SegmentHeader) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut file = BufReader::new(File::open(path)?);
     let mut bytes = [0; SEGMENT_HEADER_LEN];
     file.read_exact(&mut bytes)?;
     let (latest, previous) = decode_segment_headers(path, &bytes)?;
-    let mut scan = |header| {
-        let mut state = initialize();
-        read_prefix(&mut file, path, header, |offset, record, tail| {
-            visit(&mut state, offset, record, tail)
-        })?;
-        Ok((header, state))
-    };
-    let error = match scan(latest) {
+    let error = match scan(&mut file, latest) {
         Ok(recovered) => return Ok(recovered),
         Err(error) => error,
     };
@@ -119,17 +121,18 @@ pub(super) fn recover<T>(
     {
         // The header and its new bytes were submitted to the same sync.
         // Only a verified previous boundary can replace a torn candidate.
-        return scan(previous);
+        return scan(&mut file, previous);
     }
     Err(error)
 }
 
-fn read_prefix(
-    file: &mut std::io::BufReader<File>,
+pub(super) fn read_prefix(
+    file: &mut BufReader<File>,
     path: &Path,
     header: SegmentHeader,
-    mut visit: impl FnMut(u64, Record, Option<&mut Vec<u8>>) -> Result<(), Error>,
-) -> Result<(), Error> {
+    buffer: &mut Vec<u8>,
+    mut visit: impl FnMut(u64, &Record) -> Result<(), Error>,
+) -> Result<Option<Record>, Error> {
     if header.first_index == 0
         || header.write_offset < SEGMENT_HEADER_BYTES
         || header.write_offset > header.capacity
@@ -151,11 +154,11 @@ fn read_prefix(
     let mut offset = SEGMENT_HEADER_BYTES;
     let mut batch_crc = 0;
     let mut expected = header.first_index;
-    let mut buffer = Vec::new();
+    let mut tail = None;
     file.seek(SeekFrom::Start(offset))?;
 
     while offset < header.write_offset {
-        let record = read_record(file, path, offset, header.write_offset, &mut buffer)?;
+        let record = read_record(file, path, offset, header.write_offset, buffer)?;
         let next = offset + buffer.len() as u64;
         if offset >= header.batch_start {
             batch_crc = crc32c_append(batch_crc, &record.checksum.to_be_bytes());
@@ -173,8 +176,8 @@ fn read_prefix(
                 "record index is not contiguous",
             ));
         }
-        let tail = (record.index == header.durable_index).then_some(&mut buffer);
-        visit(offset, record, tail)?;
+        visit(offset, &record)?;
+        tail = Some(record);
         expected = expected
             .checked_add(1)
             .ok_or_else(|| Error::corruption(path, offset, "record index is exhausted"))?;
@@ -195,7 +198,7 @@ fn read_prefix(
             "checkpoint batch checksum mismatch",
         ));
     }
-    Ok(())
+    Ok(tail)
 }
 
 pub(super) fn read_record(
@@ -263,7 +266,23 @@ pub(super) fn committed(directory: &Path) -> Result<Vec<(u64, PathBuf)>, Error> 
         };
         segments.push((id, path));
     }
+    segments.sort_unstable_by_key(|(id, _)| *id);
     Ok(segments)
+}
+
+pub(super) fn reclaim_prefix(
+    directory: &Path,
+    segments: &[(u64, PathBuf)],
+    first: u64,
+) -> Result<(), Error> {
+    let end = segments.partition_point(|(id, _)| *id < first);
+    if end != 0 {
+        for (_, path) in &segments[..end] {
+            fs::remove_file(path)?;
+        }
+        sync_directory(directory)?;
+    }
+    Ok(())
 }
 
 pub(super) fn reopen(path: &Path) -> Result<File, Error> {

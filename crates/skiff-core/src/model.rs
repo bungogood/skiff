@@ -5,6 +5,12 @@ pub type NodeId = u32;
 pub type Term = u64;
 pub type LogIndex = u64;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LogPosition {
+    pub index: LogIndex,
+    pub term: Term,
+}
+
 /// Identifies a log history within one running node. Recovery starts a new
 /// instance; completions from the previous instance must not be delivered.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -32,6 +38,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    #[must_use]
+    pub const fn position(&self) -> LogPosition {
+        LogPosition {
+            index: self.index,
+            term: self.term,
+        }
+    }
+
     /// Conservatively charge the entry independent of transport packing.
     #[must_use]
     pub fn replication_bytes(&self) -> u64 {
@@ -71,6 +85,20 @@ pub trait LogHistory: core::fmt::Debug {
         index: LogIndex,
         through: LogIndex,
     ) -> Result<HistoryEntry, alloc::string::String>;
+
+    /// Reads the term and exclusive byte end without retaining the command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry is unreadable or missing.
+    fn metadata(
+        &self,
+        index: LogIndex,
+        through: LogIndex,
+    ) -> Result<(Term, u64), alloc::string::String> {
+        let entry = self.read(index, through)?;
+        Ok((entry.entry.term, entry.byte_end))
+    }
 
     /// Narrows a byte-budget search using positions already indexed by storage.
     /// The lower bound must fit, and any upper bound below `through` must not
@@ -153,6 +181,11 @@ pub enum Message {
         first: LogIndex,
         through: LogIndex,
     },
+    /// The current leader can supply its retained boundary on a bulk stream.
+    SnapshotOffer {
+        term: Term,
+        position: LogPosition,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,8 +193,6 @@ pub enum Event {
     Campaign,
     ElectionTimeout,
     HeartbeatTimeout,
-    /// Maintain leadership while the transport still has appends queued.
-    HeartbeatKeepalive,
     /// Flushes advisory receipts and gap requests after a receive batch.
     ReportAppendProgress,
     /// Routes the validated repair requests collected in one receive batch.
@@ -184,6 +215,8 @@ pub enum Event {
     /// Storage has discarded the old suffix and made this replacement durable.
     LogSuffixReplaced(LogRevision),
     ApplicationCompleted(LogIndex),
+    /// Request the next batch if committed entries remain to be applied.
+    ResumeApplication,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,11 +258,16 @@ pub enum Effect {
         recipient: NodeId,
         message: Message,
     },
-    /// An empty append anchored at a known match or an active probe. It
-    /// need not wait behind queued log data.
-    SendKeepalive {
+    /// A peer needs the compacted prefix before append repair can resume.
+    SnapshotRequired {
         recipient: NodeId,
-        message: Message,
+        term: Term,
+        position: LogPosition,
+    },
+    ReceiveSnapshot {
+        leader: NodeId,
+        term: Term,
+        position: LogPosition,
     },
     /// Publish one new append to the multicast group.
     MulticastAppend(Message),
@@ -242,5 +280,9 @@ pub enum Effect {
         message: Message,
     },
     ResetTimer(Timer),
-    Apply(Vec<Entry>),
+    /// Apply the requested committed range `(after, through]`.
+    Apply {
+        after: LogIndex,
+        through: LogIndex,
+    },
 }

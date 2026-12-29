@@ -38,7 +38,9 @@ impl MulticastRx {
     ) -> io::Result<()> {
         if output.len() < limit && self.pending.is_empty() {
             for frame in self.receiver.receive()? {
-                if let Some((source, data)) = multicast_udp(frame, self.group) {
+                if let Some((source, data)) = multicast_udp(frame, self.group)
+                    && !crate::protocol::snapshot_offer_frame(data)
+                {
                     self.pending.push_back(ReceivedDatagram {
                         source: source.into(),
                         bytes: Frame::copy_from_slice(data),

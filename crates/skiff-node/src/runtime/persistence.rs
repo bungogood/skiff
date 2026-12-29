@@ -1,12 +1,16 @@
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::io;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use skiff_core::{Entry, Event, LogRevision, Write};
-use skiff_storage::{Storage, wal_record_bytes};
+use skiff_core::{Entry, Event, LogPosition, LogRevision, Write};
+use skiff_storage::{
+    FileStorage, PreparedSnapshot, SnapshotLog, SnapshotStager, Storage, wal_record_bytes,
+};
 use skiff_transport::protocol::MAX_COMMAND_BYTES;
 
 use super::RuntimeError;
+use crate::snapshot::{Checkpoint, PreparedCheckpoint, SnapshotRequest};
 use crate::telemetry::Telemetry;
 
 #[derive(Clone, Copy)]
@@ -32,103 +36,32 @@ fn write_bytes(write: &Write) -> usize {
     }
 }
 
-struct QueuedWrite {
-    write: Write,
-    bytes: usize,
+enum Request {
+    Appends(AppendBatch),
+    Barrier(Write),
+    Snapshot(Box<SnapshotWrite>),
 }
 
-enum WriteGroup {
-    Appends {
-        revision: LogRevision,
-        bytes: usize,
-        collection: CollectionTiming,
-    },
-    Barrier(Write),
+struct SnapshotWrite {
+    prepared: PreparedSnapshot,
+    log: SnapshotLog,
+    reply: SnapshotReply,
+}
+
+enum SnapshotReply {
+    Ticket(SnapshotRequest),
+    Barrier(SyncSender<Result<(), RuntimeError>>),
+}
+
+struct AppendBatch {
+    revision: LogRevision,
+    entries: Vec<Entry>,
+    bytes: usize,
 }
 
 struct CollectionTiming {
     reason: &'static str,
     elapsed: Duration,
-}
-
-struct GroupCollector {
-    incoming: Receiver<Vec<QueuedWrite>>,
-    chunk: std::vec::IntoIter<QueuedWrite>,
-    next: Option<QueuedWrite>,
-    bytes: usize,
-    delay: Duration,
-}
-
-impl GroupCollector {
-    fn receive<E>(
-        &mut self,
-        recv: impl FnOnce(&Receiver<Vec<QueuedWrite>>) -> Result<Vec<QueuedWrite>, E>,
-    ) -> Result<QueuedWrite, E> {
-        if let Some(write) = self.chunk.next() {
-            return Ok(write);
-        }
-        self.chunk = recv(&self.incoming)?.into_iter();
-        Ok(self.chunk.next().expect("submitted batches are nonempty"))
-    }
-
-    fn next_group(&mut self, batch: &mut Vec<Entry>) -> Option<WriteGroup> {
-        let QueuedWrite { write, mut bytes } = self
-            .next
-            .take()
-            .or_else(|| self.receive(Receiver::recv).ok())?;
-        let Write::Append(revision, entry) = write else {
-            return Some(WriteGroup::Barrier(write));
-        };
-        let started = Instant::now();
-        batch.push(entry);
-        let min_record_bytes = record_bytes(0);
-        let reason = loop {
-            if self.bytes.saturating_sub(bytes) < min_record_bytes {
-                break "byte_cap";
-            }
-            let request = match self.receive(Receiver::try_recv) {
-                Ok(write) => write,
-                Err(TryRecvError::Empty) => {
-                    let remaining = self.delay.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
-                        break "input_timeout";
-                    }
-                    match self.receive(|incoming| incoming.recv_timeout(remaining)) {
-                        Ok(write) => write,
-                        Err(RecvTimeoutError::Timeout) => break "input_timeout",
-                        Err(RecvTimeoutError::Disconnected) => break "disconnected",
-                    }
-                }
-                Err(TryRecvError::Disconnected) => break "disconnected",
-            };
-            match request {
-                QueuedWrite {
-                    write: Write::Append(other, entry),
-                    bytes: entry_bytes,
-                } if other == revision && entry_bytes <= self.bytes - bytes => {
-                    bytes += entry_bytes;
-                    batch.push(entry);
-                }
-                write => {
-                    let reason = match &write.write {
-                        Write::Append(other, _) if *other != revision => "revision",
-                        Write::Append(..) => "byte_cap",
-                        _ => "barrier",
-                    };
-                    self.next = Some(write);
-                    break reason;
-                }
-            }
-        };
-        Some(WriteGroup::Appends {
-            revision,
-            bytes,
-            collection: CollectionTiming {
-                reason,
-                elapsed: started.elapsed(),
-            },
-        })
-    }
 }
 
 type Completed = Result<Completion, RuntimeError>;
@@ -176,6 +109,32 @@ impl Completion {
 pub(crate) trait Persistence {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError>;
 
+    fn submit_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), RuntimeError> {
+        Err(unsupported_checkpoint(checkpoint))
+    }
+
+    fn snapshot_idle(&self) -> bool {
+        false
+    }
+
+    fn take_prepared_checkpoint(&mut self) -> Option<PreparedCheckpoint> {
+        None
+    }
+
+    fn finish_staging(&mut self) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn activate_snapshot(
+        &mut self,
+        _prepared: PreparedSnapshot,
+        _keep_suffix: bool,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::new(
+            "persistence does not support snapshot activation",
+        ))
+    }
+
     fn flush(&mut self) -> Result<(), RuntimeError> {
         Ok(())
     }
@@ -209,11 +168,13 @@ impl<S: Storage> Persistence for S {
 }
 
 pub(crate) struct Writer {
-    requests: Sender<Vec<QueuedWrite>>,
+    requests: Sender<Request>,
     completions: Receiver<Result<Completion, RuntimeError>>,
     worker: thread::JoinHandle<()>,
-    staged: Vec<QueuedWrite>,
-    staged_bytes: usize,
+    snapshots: Option<SnapshotWorker>,
+    prepared: Option<Receiver<PreparedCheckpoint>>,
+    spare: Receiver<Vec<Entry>>,
+    staged: AppendBatch,
     group_bytes: usize,
     pending: usize,
     pending_bytes: usize,
@@ -221,63 +182,182 @@ pub(crate) struct Writer {
     barrier: bool,
 }
 
-impl Writer {
-    pub(crate) fn spawn<S: Storage + Send + 'static>(
-        mut storage: S,
-        limits: WriterLimits,
-        group_delay: Duration,
-    ) -> std::io::Result<Self> {
-        let byte_headroom_limit = limits
-            .queue_bytes
-            .checked_sub(max_wal_record_bytes())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "WAL queue cannot hold one maximum record",
-                )
-            })?;
-        // Credits cover both channels, staged writes, and the in-flight group.
-        // Even an empty command consumes a WAL record; at most one hard-state
-        // barrier can be pending and it blocks further submissions.
-        let (requests, incoming) = mpsc::channel();
-        let (outgoing, completions) = mpsc::channel();
-        let mut groups = GroupCollector {
-            incoming,
-            chunk: Vec::new().into_iter(),
-            next: None,
-            bytes: limits.group_bytes,
-            delay: group_delay,
-        };
+type Select<S> =
+    fn(&mut S, PreparedSnapshot, SnapshotLog) -> Result<LogPosition, skiff_storage::Error>;
+
+struct SnapshotPersistence<S> {
+    stager: SnapshotStager,
+    select: Select<S>,
+    compact_max_bytes: Option<u64>,
+}
+
+enum CheckpointDestination {
+    RestartOnly(Sender<Request>),
+    Compact(SyncSender<PreparedCheckpoint>, u64),
+}
+
+struct SnapshotWorker {
+    running: Option<(SyncSender<Checkpoint>, thread::JoinHandle<()>)>,
+}
+
+impl SnapshotWorker {
+    fn spawn(stager: SnapshotStager, destination: CheckpointDestination) -> io::Result<Self> {
+        let (stage, captured) = mpsc::sync_channel::<Checkpoint>(1);
         let worker = thread::Builder::new()
-            .name("skiff-storage".into())
+            .name("skiff-snapshot".into())
             .spawn(move || {
-                let mut batch = Vec::new();
-                while let Some(group) = groups.next_group(&mut batch) {
-                    let result = match group {
-                        WriteGroup::Appends {
-                            revision,
-                            bytes,
-                            collection,
-                        } => {
-                            let result = persist_appends(&mut storage, revision, &batch, bytes)
-                                .map(|completion| completion.collected(collection));
-                            batch.clear();
-                            result
-                        }
-                        WriteGroup::Barrier(write) => persist_one(&mut storage, write),
+                for checkpoint in captured {
+                    let max_bytes = match &destination {
+                        CheckpointDestination::RestartOnly(_) => None,
+                        CheckpointDestination::Compact(_, max_bytes) => Some(*max_bytes),
                     };
-                    let failed = result.is_err();
-                    if outgoing.send(result).is_err() || failed {
+                    let Some(prepared) = checkpoint.prepare(&stager, max_bytes) else {
+                        continue;
+                    };
+                    let sent = match &destination {
+                        CheckpointDestination::RestartOnly(requests) => requests
+                            .send(Request::Snapshot(Box::new(SnapshotWrite {
+                                prepared: prepared.prepared,
+                                log: SnapshotLog::Full,
+                                reply: SnapshotReply::Ticket(prepared.request),
+                            })))
+                            .is_ok(),
+                        // Compacting changes the live log. Only the reactor may
+                        // choose a plan and send it to the writer.
+                        CheckpointDestination::Compact(ready, _) => ready.send(prepared).is_ok(),
+                    };
+                    if !sent {
                         break;
                     }
                 }
             })?;
         Ok(Self {
+            running: Some((stage, worker)),
+        })
+    }
+
+    fn submit(&self, checkpoint: Checkpoint) {
+        let (stage, _) = self.running.as_ref().expect("snapshot worker is running");
+        if let Err(error) = stage.try_send(checkpoint) {
+            let (checkpoint, kind) = match error {
+                TrySendError::Full(checkpoint) => (checkpoint, io::ErrorKind::WouldBlock),
+                TrySendError::Disconnected(checkpoint) => (checkpoint, io::ErrorKind::BrokenPipe),
+            };
+            checkpoint.request.complete(Err(kind.into()));
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), RuntimeError> {
+        if let Some((stage, worker)) = self.running.take() {
+            drop(stage);
+            worker
+                .join()
+                .map_err(|_| RuntimeError::new("snapshot worker panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SnapshotWorker {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+impl Writer {
+    #[cfg(test)]
+    pub(crate) fn spawn<S: Storage + Send + 'static>(
+        storage: S,
+        limits: WriterLimits,
+        group_delay: Duration,
+    ) -> io::Result<Self> {
+        Self::spawn_with_checkpoint(storage, limits, group_delay, None)
+    }
+
+    pub(crate) fn spawn_file(
+        storage: FileStorage,
+        limits: WriterLimits,
+        group_delay: Duration,
+        snapshots_enabled: bool,
+        snapshot_max_bytes: Option<u64>,
+    ) -> io::Result<Self> {
+        let checkpoint = if snapshots_enabled {
+            Some(SnapshotPersistence {
+                stager: storage.snapshot_stager()?,
+                select: FileStorage::select_snapshot,
+                compact_max_bytes: snapshot_max_bytes,
+            })
+        } else {
+            None
+        };
+        Self::spawn_with_checkpoint(storage, limits, group_delay, checkpoint)
+    }
+
+    fn spawn_with_checkpoint<S: Storage + Send + 'static>(
+        storage: S,
+        limits: WriterLimits,
+        group_delay: Duration,
+        checkpoint: Option<SnapshotPersistence<S>>,
+    ) -> io::Result<Self> {
+        let byte_headroom_limit = limits
+            .queue_bytes
+            .checked_sub(max_wal_record_bytes())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "WAL queue cannot hold one maximum record",
+                )
+            })?;
+        // Credits cover queued and staged writes and the in-flight group.
+        // Even an empty command consumes a WAL record; at most one hard-state
+        // barrier can be pending and it blocks further submissions.
+        // The snapshot permit bounds checkpoints independently of WAL credits.
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, completions) = mpsc::channel();
+        let (return_buffer, spare) = mpsc::sync_channel(1);
+        let (snapshots, prepared, select) = if let Some(checkpoint) = checkpoint {
+            let (destination, prepared) = if let Some(max_bytes) = checkpoint.compact_max_bytes {
+                let (send, receive) = mpsc::sync_channel(1);
+                (
+                    CheckpointDestination::Compact(send, max_bytes),
+                    Some(receive),
+                )
+            } else {
+                (CheckpointDestination::RestartOnly(requests.clone()), None)
+            };
+            (
+                Some(SnapshotWorker::spawn(checkpoint.stager, destination)?),
+                prepared,
+                Some(checkpoint.select),
+            )
+        } else {
+            (None, None, None)
+        };
+        let worker = thread::Builder::new()
+            .name("skiff-storage".into())
+            .spawn(move || {
+                run_writer(
+                    storage,
+                    &incoming,
+                    &outgoing,
+                    &return_buffer,
+                    limits.group_bytes,
+                    group_delay,
+                    select,
+                );
+            })?;
+        Ok(Self {
             requests,
             completions,
             worker,
-            staged: Vec::new(),
-            staged_bytes: 0,
+            snapshots,
+            prepared,
+            spare,
+            staged: AppendBatch {
+                revision: LogRevision::INITIAL,
+                entries: Vec::new(),
+                bytes: 0,
+            },
             group_bytes: limits.group_bytes,
             pending: 0,
             pending_bytes: 0,
@@ -288,25 +368,141 @@ impl Writer {
 
     pub(super) fn finish(mut self) -> Result<(), RuntimeError> {
         let flushed = self.flush();
+        // Let the snapshot worker enqueue any captured image before closing
+        // the WAL queue. The storage worker publishes it before exiting.
+        let staged = self.finish_staging();
         drop(self.requests);
         let stopped = self
             .worker
             .join()
             .map_err(|_| RuntimeError::new("storage writer panicked"));
-        flushed.and(stopped)?;
+        flushed.and(staged).and(stopped)?;
         self.completions
             .try_iter()
             .find_map(Result::err)
             .map_or(Ok(()), Err)
     }
 
-    fn send_batch(&self, batch: Vec<QueuedWrite>) -> Result<(), RuntimeError> {
-        self.requests.send(batch).map_err(|_| {
+    fn send(&self, request: Request) -> Result<(), RuntimeError> {
+        self.requests.send(request).map_err(|_| {
             self.completions
                 .try_iter()
                 .find_map(Result::err)
                 .unwrap_or_else(|| RuntimeError::new("storage writer stopped unexpectedly"))
         })
+    }
+}
+
+fn run_writer<S: Storage>(
+    mut storage: S,
+    incoming: &Receiver<Request>,
+    outgoing: &Sender<Completed>,
+    spare: &SyncSender<Vec<Entry>>,
+    group_bytes: usize,
+    group_delay: Duration,
+    select: Option<Select<S>>,
+) {
+    let mut next = None;
+    while let Some(write) = next.take().or_else(|| incoming.recv().ok()) {
+        let result = match write {
+            Request::Appends(mut batch) => {
+                let started = Instant::now();
+                // Write directly from the first staged buffer. Only inspect
+                // individual entry sizes when the next chunk must be split.
+                let reason = loop {
+                    let remaining_bytes = group_bytes.saturating_sub(batch.bytes);
+                    if remaining_bytes < record_bytes(0) {
+                        break "byte_cap";
+                    }
+                    let request = match incoming
+                        .recv_timeout(group_delay.saturating_sub(started.elapsed()))
+                    {
+                        Ok(request) => request,
+                        Err(RecvTimeoutError::Timeout) => break "input_timeout",
+                        Err(RecvTimeoutError::Disconnected) => break "disconnected",
+                    };
+                    let Request::Appends(mut more) = request else {
+                        next = Some(request);
+                        break "barrier";
+                    };
+                    if more.revision != batch.revision {
+                        next = Some(Request::Appends(more));
+                        break "revision";
+                    }
+                    if more.bytes > remaining_bytes {
+                        let mut bytes = 0;
+                        let mut count = 0;
+                        for entry in &more.entries {
+                            let size = record_bytes(entry.command.len());
+                            if size > remaining_bytes - bytes {
+                                break;
+                            }
+                            bytes += size;
+                            count += 1;
+                        }
+                        batch.bytes += bytes;
+                        more.bytes -= bytes;
+                        batch.entries.extend(more.entries.drain(..count));
+                        next = Some(Request::Appends(more));
+                        break "byte_cap";
+                    }
+                    batch.bytes += more.bytes;
+                    batch.entries.append(&mut more.entries);
+                    let _ = spare.try_send(more.entries);
+                };
+                let collection = CollectionTiming {
+                    reason,
+                    elapsed: started.elapsed(),
+                };
+                let result =
+                    persist_appends(&mut storage, batch.revision, &batch.entries, batch.bytes)
+                        .map(|completion| completion.collected(collection));
+                batch.entries.clear();
+                let _ = spare.try_send(batch.entries);
+                result
+            }
+            Request::Barrier(write) => persist_one(&mut storage, write),
+            Request::Snapshot(work) => {
+                let SnapshotWrite {
+                    prepared,
+                    log,
+                    reply,
+                } = *work;
+                let select = select.expect("only snapshot-enabled voters select images");
+                let result = select(&mut storage, prepared, log);
+                match reply {
+                    SnapshotReply::Ticket(ticket) => match result {
+                        Ok(position) => {
+                            ticket.complete(Ok(position));
+                            continue;
+                        }
+                        Err(error) => {
+                            let kind = match &error {
+                                skiff_storage::Error::Io(error) => error.kind(),
+                                _ => io::ErrorKind::Other,
+                            };
+                            let error = RuntimeError::caused_by("snapshot publication", error);
+                            ticket.complete(Err(io::Error::new(kind, error.to_string())));
+                            Err(error)
+                        }
+                    },
+                    SnapshotReply::Barrier(reply) => {
+                        let failed = result.is_err();
+                        let _ = reply.send(result.map(|_| ()).map_err(|error| {
+                            RuntimeError::caused_by("snapshot activation", error)
+                        }));
+                        if failed {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        let failed = result.is_err();
+        if outgoing.send(result).is_err() || failed {
+            break;
+        }
     }
 }
 
@@ -319,19 +515,26 @@ impl Persistence for Writer {
         }
         let barrier = write.is_barrier();
         let bytes = write_bytes(&write);
-        let queued = QueuedWrite { write, bytes };
-        if barrier {
-            self.flush()?;
-            self.send_batch(vec![queued])?;
+        if let Write::Append(revision, entry) = write {
+            if revision != self.staged.revision
+                || bytes > self.group_bytes.saturating_sub(self.staged.bytes)
+            {
+                self.flush()?;
+            }
+            if self.staged.entries.capacity() == 0
+                && let Ok(spare) = self.spare.try_recv()
+            {
+                self.staged.entries = spare;
+            }
+            self.staged.revision = revision;
+            self.staged.entries.push(entry);
+            self.staged.bytes += bytes;
+            if self.staged.bytes >= self.group_bytes {
+                self.flush()?;
+            }
         } else {
-            if bytes > self.group_bytes - self.staged_bytes {
-                self.flush()?;
-            }
-            self.staged.push(queued);
-            self.staged_bytes += bytes;
-            if self.staged_bytes >= self.group_bytes {
-                self.flush()?;
-            }
+            self.flush()?;
+            self.send(Request::Barrier(write))?;
         }
         self.pending += 1;
         self.pending_bytes += bytes;
@@ -339,11 +542,61 @@ impl Persistence for Writer {
         Ok(None)
     }
 
+    fn submit_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), RuntimeError> {
+        self.flush()?;
+        let Some(stage) = &self.snapshots else {
+            return Err(unsupported_checkpoint(checkpoint));
+        };
+        stage.submit(checkpoint);
+        Ok(())
+    }
+
+    fn snapshot_idle(&self) -> bool {
+        self.pending == 0 && self.prepared.is_some()
+    }
+
+    fn take_prepared_checkpoint(&mut self) -> Option<PreparedCheckpoint> {
+        self.prepared.as_ref()?.try_recv().ok()
+    }
+
+    fn finish_staging(&mut self) -> Result<(), RuntimeError> {
+        self.snapshots
+            .as_mut()
+            .map_or(Ok(()), SnapshotWorker::finish)
+    }
+
+    fn activate_snapshot(
+        &mut self,
+        prepared: PreparedSnapshot,
+        keep_suffix: bool,
+    ) -> Result<(), RuntimeError> {
+        assert!(self.snapshot_idle());
+        let (reply, completed) = mpsc::sync_channel(1);
+        let log = if keep_suffix {
+            SnapshotLog::Suffix
+        } else {
+            SnapshotLog::Empty
+        };
+        self.send(Request::Snapshot(Box::new(SnapshotWrite {
+            prepared,
+            log,
+            reply: SnapshotReply::Barrier(reply),
+        })))?;
+        // No Raft step may change an approved activation plan while the writer
+        // selects the root and syncs the directory.
+        completed
+            .recv()
+            .map_err(|_| RuntimeError::new("storage writer stopped during snapshot activation"))?
+    }
+
     fn flush(&mut self) -> Result<(), RuntimeError> {
-        self.staged_bytes = 0;
-        if !self.staged.is_empty() {
-            let batch = std::mem::take(&mut self.staged);
-            self.send_batch(batch)?;
+        if !self.staged.entries.is_empty() {
+            let append = AppendBatch {
+                revision: self.staged.revision,
+                entries: std::mem::take(&mut self.staged.entries),
+                bytes: std::mem::take(&mut self.staged.bytes),
+            };
+            self.send(Request::Appends(append))?;
         }
         Ok(())
     }
@@ -385,6 +638,16 @@ impl Persistence for Writer {
             }
         }
     }
+}
+
+fn unsupported_checkpoint(checkpoint: Checkpoint) -> RuntimeError {
+    let error = io::Error::new(
+        io::ErrorKind::Unsupported,
+        "persistence does not support checkpoints",
+    );
+    let runtime_error = RuntimeError::new(error.to_string());
+    checkpoint.request.complete(Err(error));
+    runtime_error
 }
 
 fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, RuntimeError> {
@@ -455,14 +718,15 @@ mod tests {
         let mut writer = Writer::spawn(
             MemoryStorage::default(),
             WriterLimits {
-                queue_bytes: max_wal_record_bytes() + 128,
+                queue_bytes: max_wal_record_bytes() + 160,
                 group_bytes: 112,
             },
             Duration::from_secs(30),
         )
         .unwrap();
-        // Aligned WAL sizes are 72, 48, and 32, including headers and checksums.
-        for (index, length) in [(1, 33), (2, 16), (3, 0)] {
+        // Aligned WAL sizes are 72, 32, 48, and 32. The first sync should take
+        // the first two records even though the last three are flushed together.
+        for (index, length) in [(1, 33), (2, 0), (3, 16), (4, 0)] {
             writer
                 .submit(Write::Append(
                     LogRevision::INITIAL,
@@ -473,19 +737,20 @@ mod tests {
                     },
                 ))
                 .unwrap();
+            if index == 1 {
+                writer.flush().unwrap();
+            }
         }
-        assert_eq!(writer.staged.len(), 2);
-        assert_eq!(writer.staged_bytes, 80);
-        assert_eq!(writer.pending_bytes(), 152);
+        assert_eq!(writer.pending_bytes(), 184);
         assert!(!writer.ready());
         let completion = writer.poll(Duration::from_secs(5)).unwrap().unwrap();
-        assert_eq!(completion.bytes, 72);
+        assert_eq!(completion.bytes, 104);
         assert_eq!(completion.collection.as_ref().unwrap().reason, "byte_cap");
         assert_eq!(
             completion.event,
             Event::LogDurable {
                 revision: LogRevision::INITIAL,
-                through: 1
+                through: 2
             }
         );
         assert!(writer.ready());
@@ -502,10 +767,41 @@ mod tests {
             completion.event,
             Event::LogDurable {
                 revision: LogRevision::INITIAL,
-                through: 3
+                through: 4
             }
         );
         assert_eq!(writer.pending_bytes(), 0);
+    }
+
+    #[test]
+    fn producer_reuses_a_consumed_append_buffer() {
+        let mut writer = Writer::spawn(
+            MemoryStorage::default(),
+            WriterLimits {
+                queue_bytes: max_wal_record_bytes() + 4096,
+                group_bytes: 4096,
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        let append = |index| {
+            Write::Append(
+                LogRevision::INITIAL,
+                Entry {
+                    index,
+                    term: 1,
+                    command: Bytes::new(),
+                },
+            )
+        };
+        writer.staged.entries.reserve(23);
+        let capacity = writer.staged.entries.capacity();
+        writer.submit(append(1)).unwrap();
+        writer.poll(Duration::from_secs(5)).unwrap().unwrap();
+
+        writer.submit(append(2)).unwrap();
+        assert_eq!(writer.staged.entries.capacity(), capacity);
+        writer.finish().unwrap();
     }
 
     #[test]
@@ -530,6 +826,7 @@ mod tests {
                     },
                 ))
                 .unwrap();
+            writer.flush().unwrap();
         }
         let state = HardState {
             current_term: 2,

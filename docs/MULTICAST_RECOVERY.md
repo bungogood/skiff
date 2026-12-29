@@ -14,9 +14,9 @@ The leader also waits for its own WAL to become durable.
   several followers need the same range. Status probes help distinguish lost
   data from a lost acknowledgment. Repairs can read older entries by index
   from the WAL; the runtime does not load the whole history.
-- UDP pacing limits encoded traffic. Replication windows, writer credit, and
-  outbound queues limit different resources. Socket handoff alone does not
-  establish delivery or durability.
+- Replication windows, writer credit, and outbound queues limit different
+  resources. The outbound queue reserves room for control. If it fills,
+  dropped appends are eligible for ordinary repair.
 
 See the [replication core](../crates/skiff-core/src/node/replication.rs),
 [append acknowledgments](../crates/skiff-core/src/node/append_ack.rs), and the
@@ -26,7 +26,7 @@ for the implementation and its loss tests.
 ## Measuring recovery
 
 Use fresh disk-backed voters on a private network or an isolated on-box bridge.
-Run a no-loss control with the same build, corpus, offer, and pacing. Then inject
+Run a no-loss control with the same build, corpus, and offer rate. Then inject
 loss at one follower, or at enough followers to block quorum progress. Check
 exact full apply on every voter, end-to-end drain, actual interface bytes,
 buffer drops, repair traffic, and WAL work. Keep on-box results separate from

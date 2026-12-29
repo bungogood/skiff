@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut};
 use crc32c::crc32c;
-use skiff_core::{Entry, Message};
+use skiff_core::{Entry, LogPosition, Message};
 use thiserror::Error;
 
 use crate::Frame;
@@ -24,7 +24,7 @@ pub const MIN_APPEND_FRAME_BYTES: usize = BATCH_OVERHEAD + INDEX_BYTES + LENGTH_
 
 const MAGIC: &[u8; 2] = b"SK";
 
-const VERSION: u8 = 9;
+const VERSION: u8 = 10;
 const TAG_BYTES: usize = MAGIC.len() + size_of_val(&VERSION) + size_of::<u8>();
 const INDEX_BYTES: usize = size_of::<u64>();
 const CRC_BYTES: usize = size_of::<u32>();
@@ -52,6 +52,7 @@ const APPEND_GAP: u8 = 9;
 const DATA_BATCH_CURRENT: u8 = 11;
 const DATA_BATCH_INHERITED: u8 = 13;
 const APPEND_PROBE: u8 = 14;
+const SNAPSHOT_OFFER: u8 = 15;
 
 pub(crate) fn multicast_data_kind(kind: u8) -> bool {
     kind == DATA_APPEND || kind == DATA_BATCH_CURRENT || kind == DATA_BATCH_INHERITED
@@ -59,6 +60,10 @@ pub(crate) fn multicast_data_kind(kind: u8) -> bool {
 
 pub(crate) fn multicast_data_frame(frame: &[u8]) -> bool {
     frame_kind(frame).is_some_and(multicast_data_kind)
+}
+
+pub(crate) fn snapshot_offer_frame(frame: &[u8]) -> bool {
+    frame_kind(frame) == Some(SNAPSHOT_OFFER)
 }
 
 fn frame_kind(frame: &[u8]) -> Option<u8> {
@@ -89,7 +94,7 @@ fn single_body_metadata_bytes(kind: u8) -> Result<usize, Error> {
     let fields = match kind {
         VOTE_GRANTED | VOTE_DENIED => 0,
         APPEND_RECEIPT | APPEND_PROBE => 1,
-        REQUEST_VOTE | APPEND_ACCEPTED | APPEND_REJECTED | APPEND_GAP => 2,
+        REQUEST_VOTE | APPEND_ACCEPTED | APPEND_REJECTED | APPEND_GAP | SNAPSHOT_OFFER => 2,
         HEARTBEAT => 3,
         DATA_APPEND => 4,
         _ => return Err(Error::UnknownKind),
@@ -156,6 +161,9 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
         ),
         Message::AppendReceipt { term, through } => (APPEND_RECEIPT, *term, &[*through], &[]),
         Message::AppendProbe { term, through } => (APPEND_PROBE, *term, &[*through], &[]),
+        Message::SnapshotOffer { term, position } => {
+            (SNAPSHOT_OFFER, *term, &[position.index, position.term], &[])
+        }
         Message::AppendGap {
             term,
             first,
@@ -472,6 +480,13 @@ fn decode_single(frame: Frame, kind: u8, payload_end: usize) -> Result<Message, 
         APPEND_PROBE => Ok(Message::AppendProbe {
             term,
             through: payload.get_u64(),
+        }),
+        SNAPSHOT_OFFER => Ok(Message::SnapshotOffer {
+            term,
+            position: LogPosition {
+                index: payload.get_u64(),
+                term: payload.get_u64(),
+            },
         }),
         APPEND_GAP => {
             let first = payload.get_u64();

@@ -1,20 +1,21 @@
 use std::io;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use skiff_core::{Entry, HardState, LogIndex, RecoveredState, Term};
+use skiff_core::{Entry, HardState, LogIndex, LogPosition};
 use thiserror::Error;
 
 mod file_storage;
 mod fs;
 mod hard_state;
 mod memory;
+mod snapshot;
 mod wal;
 
 pub use file_storage::{FileStorage, VoterStorage};
 pub use hard_state::HardStateStore;
 pub use memory::MemoryStorage;
-pub use wal::{SegmentedWal, wal_record_bytes};
+pub use snapshot::{PreparedSnapshot, SnapshotImage, SnapshotStager};
+pub use wal::{SegmentedWal, SnapshotLog, wal_record_bytes};
 
 use wal::format::{MIN_RECORD_BYTES, SEGMENT_HEADER_BYTES};
 
@@ -24,16 +25,11 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 1 << 30;
 ///
 /// Log appends are contiguous. [`Storage::sync_log`] confirms the durable
 /// frontier; segment rotation can publish an earlier prefix during append.
-/// Suffix replacement is a separate durable operation.
+/// Suffix replacement is a separate durable operation. Recovery and history
+/// reads are separate from this write interface.
 pub trait Storage {
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Reads durable hard state and log.
-    ///
-    /// # Errors
-    ///
-    /// Returns a storage read or validation error.
-    fn recovered_state(&self) -> Result<RecoveredState, Self::Error>;
     /// Durably publishes the next term and vote.
     ///
     /// # Errors
@@ -67,30 +63,6 @@ pub trait Storage {
     /// Returns an error for an invalid cut, outstanding writes, or I/O failure.
     /// After an I/O failure, reopen storage before continuing.
     fn replace_log_suffix(&mut self, entry: &Entry) -> Result<(), Self::Error>;
-    /// Reads one appended entry by index.
-    ///
-    /// # Errors
-    ///
-    /// Returns an implementation-specific read error.
-    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error>;
-    /// Reads an appended, half-open index range.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the range is outside the available log.
-    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error>;
-
-    /// Looks up a log term, treating index zero as Raft's sentinel term zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns an implementation-specific read error.
-    fn term(&self, index: LogIndex) -> Result<Option<Term>, Self::Error> {
-        if index == 0 {
-            return Ok(Some(0));
-        }
-        Ok(self.entry(index)?.map(|entry| entry.term))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +113,10 @@ pub enum Error {
     },
     #[error("cannot replace the log suffix at index {0}")]
     InvalidSuffixReplacement(LogIndex),
+    #[error("snapshot position {0:?} does not advance the selected durable log boundary")]
+    InvalidSnapshotPosition(LogPosition),
+    #[error("operation requires the full log, which is compacted through {0:?}")]
+    CompactedLog(LogPosition),
     #[error("log range {start}..{end} is outside the available log ending at {last_index}")]
     InvalidRange {
         start: LogIndex,

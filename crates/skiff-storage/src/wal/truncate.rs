@@ -1,13 +1,16 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::format::{
     HEADER_SLOT_BYTES, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN, SegmentHeader,
     decode_segment_header, encode_header_slot,
 };
-use super::{head, segment};
-use crate::{Error, fs::sync_directory};
+use super::{root::Root, segment};
+use crate::{
+    Error,
+    fs::{publish_file, sync_directory},
+};
 
 const INTENT: &str = "truncate.pending";
 const PREP: &str = "truncate.prep";
@@ -45,32 +48,37 @@ pub(super) fn plan(
     })
 }
 
-pub(super) fn publish(directory: &Path, header: SegmentHeader) -> Result<File, Error> {
+pub(super) fn publish(
+    directory: &Path,
+    header: SegmentHeader,
+    root: &mut Root,
+) -> Result<File, Error> {
+    validate_boundary(directory, header, *root)?;
     write_intent(directory, header)?;
-    finish(directory, header, segment::committed(directory)?)
+    finish(directory, header, &segment::committed(directory)?, root)
 }
 
 fn write_intent(directory: &Path, header: SegmentHeader) -> Result<(), Error> {
-    let prep = directory.join(PREP);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&prep)?;
-    file.write_all(&encode_header_slot(header))?;
-    file.sync_all()?;
-    fs::rename(prep, directory.join(INTENT))?;
-    sync_directory(directory)?;
-    Ok(())
+    Ok(publish_file(
+        directory,
+        INTENT,
+        PREP,
+        &encode_header_slot(header),
+    )?)
 }
 
-pub(super) fn resume(directory: &Path) -> Result<Option<u64>, Error> {
+pub(super) fn resume(
+    directory: &Path,
+    root: Option<&mut Root>,
+    paths: &[(u64, PathBuf)],
+) -> Result<(), Error> {
     let path = directory.join(INTENT);
     let mut file = match File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let root = root.ok_or_else(|| Error::corruption(directory, 0, "WAL root is missing"))?;
     if file.metadata()?.len() != HEADER_SLOT_BYTES as u64 {
         return Err(Error::corruption(
             &path,
@@ -84,30 +92,56 @@ pub(super) fn resume(directory: &Path) -> Result<Option<u64>, Error> {
     if bytes[80..88].iter().any(|&byte| byte != 0) {
         return Err(Error::corruption(&path, 80, "invalid truncation intent"));
     }
+    validate_boundary(directory, header, *root)?;
     // Replaying a plain cut can remove unsupported suffix segments before
-    // recovery sees them. Check every committed header before changing any.
-    let paths = segment::committed(directory)?;
-    for (_, path) in &paths {
-        segment::read_header(&mut File::open(path)?, path)?;
+    // recovery sees them. Check every selected header before changing any.
+    if !paths.iter().any(|(id, _)| *id == root.first) {
+        return Err(Error::corruption(
+            directory,
+            0,
+            "WAL root's first segment is missing",
+        ));
     }
-    finish(directory, header, paths)?;
-    Ok(Some(header.id))
+    for (id, path) in paths {
+        if (root.first..=root.active).contains(id) {
+            segment::read_header(&mut File::open(path)?, path)?;
+        }
+    }
+    finish(directory, header, paths, root)?;
+    Ok(())
+}
+
+fn validate_boundary(directory: &Path, header: SegmentHeader, root: Root) -> Result<(), Error> {
+    if !(root.first..=root.active).contains(&header.id)
+        || root
+            .snapshot
+            .is_some_and(|snapshot| header.durable_index < snapshot.index)
+    {
+        return Err(Error::corruption(
+            &directory.join(INTENT),
+            0,
+            "truncation crosses the selected WAL boundary",
+        ));
+    }
+    Ok(())
 }
 
 fn finish(
     directory: &Path,
     header: SegmentHeader,
-    paths: Vec<(u64, PathBuf)>,
+    paths: &[(u64, PathBuf)],
+    root: &mut Root,
 ) -> Result<File, Error> {
     let file = shorten_segment(directory, header)?;
     for (id, path) in paths {
-        if id > header.id {
+        if *id > header.id {
             fs::remove_file(path)?;
         }
     }
     // This sync also persists the deletions. Leave the intent until recovery
-    // can see the new head without it.
-    head::publish(directory, header.id)?;
+    // can see the updated root without it.
+    root.active = header.id;
+    root.publish(directory)?;
     fs::remove_file(directory.join(INTENT))?;
     sync_directory(directory)?;
     Ok(file)
@@ -139,9 +173,7 @@ fn shorten_segment(directory: &Path, header: SegmentHeader) -> Result<File, Erro
         ));
     }
     if !already_cut {
-        let offset = header.generation % 2 * HEADER_SLOT_BYTES as u64;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&encode_header_slot(header))?;
+        segment::write_header(&mut file, header)?;
     }
     file.sync_data()?;
     Ok(file)
@@ -150,12 +182,13 @@ fn shorten_segment(directory: &Path, header: SegmentHeader) -> Result<File, Erro
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::{Seek, SeekFrom, Write};
 
     use crc32c::crc32c;
     use skiff_core::Entry;
     use tempfile::tempdir;
 
-    use crate::{Config, FileStorage, Storage, wal_record_bytes};
+    use crate::{Config, FileStorage, SnapshotLog, Storage, wal_record_bytes};
 
     use super::*;
 
@@ -267,6 +300,13 @@ mod tests {
                 let mut storage = FileStorage::open(path, config).unwrap();
                 storage.append_log(&entries).unwrap();
                 storage.sync_log().unwrap();
+                let stager = storage.snapshot_stager().unwrap();
+                let image = stager.stage(entries[0].position(), |_| Ok(())).unwrap();
+                storage.select_snapshot(image, SnapshotLog::Full).unwrap();
+                assert!(matches!(
+                    storage.replace_log_suffix(&entries[0]),
+                    Err(Error::InvalidSuffixReplacement(1))
+                ));
             }
             let kept = &entries[..2];
             let offset = SEGMENT_HEADER_BYTES + 2 * u64::from(wal_record_bytes(3000).unwrap());
@@ -284,7 +324,8 @@ mod tests {
             };
             {
                 let mut storage = FileStorage::open(path, config).unwrap();
-                assert_eq!(storage.recovered_state().unwrap().log, kept);
+                assert_eq!(storage.durable_index(), 2);
+                assert_eq!(storage.entries(1..3).unwrap(), kept);
                 assert!(!path.join(INTENT).exists());
                 storage
                     .append_log(std::slice::from_ref(&replacement))
@@ -292,9 +333,14 @@ mod tests {
                 storage.sync_log().unwrap();
             }
             let storage = FileStorage::open(path, config).unwrap();
+            assert_eq!(storage.durable_index(), 3);
             assert_eq!(
-                storage.recovered_state().unwrap().log,
+                storage.entries(1..4).unwrap(),
                 [kept, &[replacement]].concat()
+            );
+            assert_eq!(
+                storage.restore_snapshot(|_| Ok(())).unwrap(),
+                Some((entries[0].position(), ()))
             );
         }
     }

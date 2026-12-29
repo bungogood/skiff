@@ -8,17 +8,34 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use skiff_core::{Entry, LogIndex, Node, NodeId, Role, Term};
+use skiff_core::{Entry, LogIndex, LogPosition, Node, NodeId, Role};
+use skiff_storage::FileStorage;
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 
 use crate::config::NodeConfig;
-use crate::runtime::{Application, ContiguousApplication};
+use crate::runtime::Application;
+use crate::snapshot::{self, Checkpoint, SnapshotClient, SnapshotStateMachine, Snapshots};
 use crate::telemetry::Telemetry;
 use crate::{disk, payload};
 
 type Reply<R> = SyncSender<Result<R, ClientError>>;
+type PendingReply<R> = (LogPosition, Reply<R>);
 /// A setup or terminal error with its original cause where available.
 pub type VoterError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The application logic executed against the committed log.
+pub trait StateMachine: Send + 'static {
+    type State: Send + 'static;
+    type Reply: Send + 'static;
+
+    /// Apply deterministically. Ordinary application rejections belong in
+    /// `Reply`; an I/O error stops the voter.
+    ///
+    /// # Errors
+    ///
+    /// Return an error if the committed command cannot be applied.
+    fn apply(&mut self, state: &mut Self::State, bytes: &[u8]) -> io::Result<Self::Reply>;
+}
 
 /// A bounded handle for submitting commands to one local voter.
 pub struct Client<R> {
@@ -139,48 +156,106 @@ impl Voter {
     /// requires storage created by [`Self::bootstrap`] with matching voter,
     /// peer, and application IDs.
     ///
-    /// All peers run the same deterministic, replay-safe callback against
-    /// initially empty application state. After restart, the first committed
-    /// request may trigger replay; startup does not mean the voter is leader
-    /// or caught up. The callback runs serially and must not call its own
-    /// blocking client. Encode ordinary application rejections in `R`;
-    /// an `io::Error` stops the voter.
+    /// Supply fresh application state. Apply runs on the voter thread and
+    /// must not call its own blocking client.
     ///
     /// # Errors
     ///
-    /// Returns a startup error if the worker, transport, or WAL cannot open.
-    pub fn start<R: Send + 'static>(
+    /// Returns a startup error if the worker, transport, or WAL cannot open,
+    /// or if the voter has a selected snapshot and requires
+    /// [`Self::start_with_snapshots`].
+    pub fn start<M: StateMachine>(
         config: NodeConfig,
         application_id: &str,
-        apply: impl FnMut(&[u8]) -> io::Result<R> + Send + 'static,
-    ) -> Result<(Self, Client<R>), VoterError> {
+        machine: M,
+        state: M::State,
+    ) -> Result<(Self, Client<M::Reply>), VoterError> {
+        Self::start_inner(config, application_id, machine, state, None)
+    }
+
+    /// Open a disk voter with snapshot capture and restore enabled.
+    ///
+    /// A selected snapshot is restored before startup succeeds. Later entries
+    /// still need Raft commit evidence before they can be applied.
+    /// With snapshot transfer configured, checkpoints also reclaim old WAL
+    /// segments and the voter can install snapshots offered by its leader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if startup fails, including when the selected
+    /// snapshot cannot be validated or decoded.
+    pub fn start_with_snapshots<M: SnapshotStateMachine>(
+        config: NodeConfig,
+        application_id: &str,
+        machine: M,
+        state: M::State,
+    ) -> Result<(Self, Client<M::Reply>, SnapshotClient), VoterError> {
+        let (snapshots, requests) = SnapshotClient::channel();
+        let (voter, commands) = Self::start_inner(
+            config,
+            application_id,
+            machine,
+            state,
+            Some(Snapshots::new(requests)),
+        )?;
+        Ok((voter, commands, snapshots))
+    }
+
+    fn start_inner<M: StateMachine>(
+        config: NodeConfig,
+        application_id: &str,
+        machine: M,
+        mut state: M::State,
+        snapshots: Option<Snapshots<M>>,
+    ) -> Result<(Self, Client<M::Reply>), VoterError> {
         validate_storage_config(&config, application_id)?;
+        if config.snapshot_transfer.is_some() && snapshots.is_none() {
+            return Err("snapshot transfer requires Voter::start_with_snapshots".into());
+        }
         let application_id = application_id.to_owned();
         let command_limit =
             payload::max_command_bytes(config.append_frame_bytes() - APPEND_OVERHEAD_BYTES);
         let (requests, receive) = mpsc::sync_channel(1);
+        let snapshots_enabled = snapshots.is_some();
         let (ready, startup) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker = thread::Builder::new().name("skiff-voter".into()).spawn(
             move || -> Result<(), VoterError> {
                 let telemetry = Telemetry::new(config.meter.as_ref());
-                let application = ClientApplication {
-                    apply,
-                    requests: receive,
-                    contiguous: ContiguousApplication::default(),
-                    admission: None,
-                    pending: None,
-                    telemetry: telemetry.clone(),
-                };
-                let mut runtime =
-                    match disk::open(&config, application, &application_id, telemetry.clone()) {
-                        Ok(opened) => opened,
-                        Err(error) => {
-                            let _ = ready.send(Err(error));
-                            return Ok(());
-                        }
+                let prepare = |storage: &FileStorage, node: Node| {
+                    let position = snapshot::restore(
+                        &mut state,
+                        storage,
+                        node.applied_index(),
+                        snapshots.as_ref(),
+                    )?;
+                    let application = ClientApplication {
+                        machine,
+                        state,
+                        requests: receive,
+                        applied: position,
+                        decode_scratch: Vec::new(),
+                        snapshots,
+                        admission: None,
+                        pending: None,
+                        telemetry: telemetry.clone(),
                     };
+                    Ok((application, node))
+                };
+                let mut runtime = match disk::open(
+                    &config,
+                    &application_id,
+                    telemetry.clone(),
+                    snapshots_enabled,
+                    prepare,
+                ) {
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return Ok(());
+                    }
+                };
                 let result = if ready.send(Ok(())).is_ok() {
                     catch_unwind(AssertUnwindSafe(|| runtime.run(&worker_stop)))
                         .map_err(|_| -> VoterError { "voter thread panicked".into() })
@@ -213,7 +288,8 @@ impl Voter {
     }
 
     /// Stop accepting commands and finish local WAL writes. This does not
-    /// wait for a quorum or cancel previously admitted commands.
+    /// wait for a quorum or cancel previously admitted commands. It waits
+    /// for an in-flight snapshot to finish.
     ///
     /// # Errors
     ///
@@ -261,20 +337,47 @@ impl Drop for Voter {
     }
 }
 
-struct ClientApplication<F, R> {
-    apply: F,
-    requests: Receiver<Request<R>>,
-    contiguous: ContiguousApplication,
-    admission: Option<Reply<R>>,
-    pending: Option<((Term, LogIndex), Reply<R>)>,
+struct ClientApplication<M: StateMachine> {
+    machine: M,
+    state: M::State,
+    requests: Receiver<Request<M::Reply>>,
+    applied: LogPosition,
+    decode_scratch: Vec<u8>,
+    snapshots: Option<Snapshots<M>>,
+    admission: Option<Reply<M::Reply>>,
+    pending: Option<PendingReply<M::Reply>>,
     telemetry: Telemetry,
 }
 
-impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for ClientApplication<F, R> {
+impl<M: StateMachine> Application for ClientApplication<M> {
     type Error = io::Error;
+    type SnapshotState = M::State;
 
-    fn accepts(&self, command: &[u8]) -> bool {
-        payload::with_command(command, |_| ()).is_ok()
+    fn snapshot_decoder(&self) -> Option<snapshot::SnapshotDecoder<M::State>> {
+        self.snapshots.as_ref().map(|snapshots| snapshots.decode)
+    }
+
+    fn install_snapshot(&mut self, position: LogPosition, state: M::State) -> M::State {
+        self.applied = position;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(location, _)| location.index <= position.index)
+            && let Some((_, reply)) = self.pending.take()
+        {
+            let _ = reply.try_send(Err(ClientError::OutcomeUnknown));
+        }
+        std::mem::replace(&mut self.state, state)
+    }
+
+    fn take_checkpoint(&mut self) -> Option<Checkpoint> {
+        self.snapshots
+            .as_ref()?
+            .capture(&self.machine, &self.state, self.applied)
+    }
+
+    fn accepts(&mut self, command: &[u8]) -> bool {
+        payload::with_command(command, &mut self.decode_scratch, |_| ()).is_ok()
     }
 
     fn next_proposal(&mut self, node: &Node) -> Option<Bytes> {
@@ -300,32 +403,35 @@ impl<R, F: FnMut(&[u8]) -> io::Result<R>> Application for ClientApplication<F, R
     fn proposal_admission(&mut self, entry: Option<&Entry>) {
         let reply = self.admission.take().expect("client proposal in progress");
         if let Some(entry) = entry {
-            self.pending = Some(((entry.term, entry.index), reply));
+            self.pending = Some((entry.position(), reply));
         } else {
             let _ = reply.try_send(Err(ClientError::Busy));
         }
     }
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error> {
-        let through = self.contiguous.apply(entries).map_err(io::Error::other)?;
         let mut bytes = 0;
         for entry in entries {
-            let response = payload::with_command(&entry.command, |command| {
-                bytes += command.len() as u64;
-                (self.apply)(command)
-            })
-            .map_err(io::Error::other)??;
+            let response =
+                payload::with_command(&entry.command, &mut self.decode_scratch, |command| {
+                    bytes += command.len() as u64;
+                    self.machine.apply(&mut self.state, command)
+                })
+                .map_err(io::Error::other)??;
             // A higher term may replace the same index with a different request.
             if self
                 .pending
                 .as_ref()
-                .is_some_and(|(location, _)| *location == (entry.term, entry.index))
+                .is_some_and(|(location, _)| *location == entry.position())
                 && let Some((_, reply)) = self.pending.take()
             {
                 let _ = reply.try_send(Ok(response));
             }
         }
+        if let Some(last) = entries.last() {
+            self.applied = last.position();
+        }
         self.telemetry.commands_applied(entries.len() as u64, bytes);
-        Ok(through)
+        Ok(self.applied.index)
     }
 }

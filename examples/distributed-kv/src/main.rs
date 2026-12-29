@@ -17,7 +17,10 @@ use opentelemetry_sdk::{
     Resource,
     metrics::{PeriodicReader, SdkMeterProvider},
 };
-use skiff_node::{Client, ClientError, NodeConfig, Voter, VoterError};
+use skiff_node::{
+    Client, ClientError, NodeConfig, SnapshotClient, SnapshotStateMachine, SnapshotWriter,
+    StateMachine, Voter, VoterError,
+};
 
 mod kv;
 use kv::{Command, Reply, State};
@@ -45,25 +48,50 @@ fn main() -> Result<(), VoterError> {
     }
     let listener = TcpListener::bind(args.listen.ok_or("listen address is required")?)?;
     let (config, provider, metrics) = setup_metrics(config, listener.local_addr()?)?;
-    let mut state = State::new();
-    let (voter, mut client) = Voter::start(config, APPLICATION_ID, move |bytes| {
-        let command = Command::decode(bytes)?;
-        let reply = command.apply(&mut state);
-        if let Some((operations, keys)) = &metrics {
-            operations.add(1, &[KeyValue::new("command", command.name())]);
-            keys.record(state.len() as u64, &[]);
-        }
-        Ok(reply)
-    })?;
+    let (voter, mut client, snapshots) = Voter::start_with_snapshots(
+        config,
+        APPLICATION_ID,
+        KvApplication { metrics },
+        State::new(),
+    )?;
     thread::Builder::new()
         .name("kv-listener".into())
-        .spawn(move || serve(&listener, &mut client))?;
+        .spawn(move || serve(&listener, &mut client, &snapshots))?;
     let result = voter.join();
     if let Some(provider) = provider {
         let exported = provider.shutdown().map_err(Into::into);
         return result.and(exported);
     }
     result
+}
+
+struct KvApplication {
+    metrics: Option<KvMetrics>,
+}
+
+impl StateMachine for KvApplication {
+    type State = State;
+    type Reply = Reply;
+
+    fn apply(&mut self, state: &mut State, bytes: &[u8]) -> io::Result<Reply> {
+        let command = Command::decode(bytes)?;
+        let reply = command.apply(state);
+        if let Some((operations, keys)) = &self.metrics {
+            operations.add(1, &[KeyValue::new("command", command.name())]);
+            keys.record(state.len() as u64, &[]);
+        }
+        Ok(reply)
+    }
+}
+
+impl SnapshotStateMachine for KvApplication {
+    fn capture(&self, state: &State) -> io::Result<SnapshotWriter> {
+        Ok(state.snapshot())
+    }
+
+    fn decode_snapshot(reader: &mut dyn Read) -> io::Result<State> {
+        State::decode_snapshot(reader)
+    }
 }
 
 fn setup_metrics(
@@ -105,16 +133,20 @@ fn setup_metrics(
     ))
 }
 
-fn serve(listener: &TcpListener, client: &mut Client<Reply>) {
+fn serve(listener: &TcpListener, client: &mut Client<Reply>, snapshots: &SnapshotClient) {
     for socket in listener.incoming() {
         let Ok(socket) = socket else {
             break;
         };
-        let _ = connection(socket, client);
+        let _ = connection(socket, client, snapshots);
     }
 }
 
-fn connection(socket: TcpStream, client: &mut Client<Reply>) -> io::Result<()> {
+fn connection(
+    socket: TcpStream,
+    client: &mut Client<Reply>,
+    snapshots: &SnapshotClient,
+) -> io::Result<()> {
     socket.set_nodelay(true)?;
     socket.set_read_timeout(Some(Duration::from_secs(60)))?;
     socket.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -134,11 +166,23 @@ fn connection(socket: TcpStream, client: &mut Client<Reply>) -> io::Result<()> {
                 output.write_all(b"+PONG\r\n")?;
                 continue;
             }
+            [name] if name.eq_ignore_ascii_case(b"SAVE") => {
+                let saved = snapshots
+                    .request()
+                    .and_then(|ticket| ticket.wait(Duration::from_secs(30)));
+                match saved {
+                    Ok(_) => output.write_all(b"+OK\r\n")?,
+                    Err(error) => write!(output, "-ERR snapshot: {error}\r\n")?,
+                }
+                continue;
+            }
             [name, key, value] if name.eq_ignore_ascii_case(b"SET") => Command::Set(key, value),
             [name, key] if name.eq_ignore_ascii_case(b"GET") => Command::Get(key),
             [name, key] if name.eq_ignore_ascii_case(b"DEL") => Command::Del(key),
             _ => {
-                output.write_all(b"-ERR expected PING, GET key, SET key value, or DEL key\r\n")?;
+                output.write_all(
+                    b"-ERR expected PING, GET key, SET key value, DEL key, or SAVE\r\n",
+                )?;
                 continue;
             }
         };

@@ -33,6 +33,7 @@ pub struct NodeConfig {
     timing: Timing,
     #[serde(default)]
     pub(crate) performance: Performance,
+    pub(crate) snapshot_transfer: Option<SnapshotTransfer>,
     #[serde(skip)]
     pub(crate) meter: Option<opentelemetry::metrics::Meter>,
 }
@@ -137,6 +138,14 @@ pub(crate) struct Peer {
     pub(crate) id: NodeId,
     pub(crate) address: SocketAddr,
     pub(crate) tls_cert_file: Option<PathBuf>,
+    pub(crate) snapshot_address: Option<SocketAddr>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotTransfer {
+    pub(crate) bind: SocketAddr,
+    pub(crate) max_bytes: NonZeroU64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,7 +174,6 @@ impl Default for Timing {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
     pub(crate) busy_poll: bool,
-    pub(crate) replicate_before_sync: bool,
     pub(crate) append_frame_bytes: usize,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
@@ -174,14 +182,12 @@ pub(crate) struct Performance {
     pub(crate) wal_group_bytes: NonZeroUsize,
     pub(crate) wal_group_delay_us: u64,
     pub(crate) udp_socket_buffer_bytes: Option<NonZeroUsize>,
-    pub(crate) udp_pace_mbps: Option<NonZeroU32>,
 }
 
 impl Default for Performance {
     fn default() -> Self {
         Self {
             busy_poll: true,
-            replicate_before_sync: false,
             append_frame_bytes: MAX_DATAGRAM_BYTES,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
@@ -190,7 +196,6 @@ impl Default for Performance {
             wal_group_bytes: NonZeroUsize::new(64 * 1024).unwrap(),
             wal_group_delay_us: 0,
             udp_socket_buffer_bytes: None,
-            udp_pace_mbps: None,
         }
     }
 }
@@ -220,17 +225,56 @@ impl NodeConfig {
                     id,
                     address,
                     tls_cert_file: None,
+                    snapshot_address: None,
                 })
                 .collect(),
             transport: Transport::default(),
             timing: Timing::default(),
             performance: Performance::default(),
+            snapshot_transfer: None,
             meter: None,
         };
         config
             .validate()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         Ok(config)
+    }
+
+    /// Enable snapshot transfer and WAL compaction on a trusted TCP network.
+    ///
+    /// Specify a separate local endpoint, a maximum application snapshot
+    /// payload size, and exactly one snapshot endpoint for every other voter.
+    /// Start the voter with [`crate::Voter::start_with_snapshots`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid endpoints, peers, byte limit, or transport.
+    pub fn with_snapshot_transfer(
+        mut self,
+        bind: SocketAddr,
+        max_bytes: u64,
+        peers: impl IntoIterator<Item = (NodeId, SocketAddr)>,
+    ) -> io::Result<Self> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let max_bytes =
+            NonZeroU64::new(max_bytes).ok_or_else(|| invalid("zero snapshot byte limit"))?;
+        for peer in &mut self.peers {
+            peer.snapshot_address = None;
+        }
+        for (id, address) in peers {
+            let peer = self
+                .peers
+                .iter_mut()
+                .find(|peer| peer.id == id)
+                .ok_or_else(|| invalid("unknown snapshot peer ID"))?;
+            if peer.snapshot_address.replace(address).is_some() {
+                return Err(invalid("duplicate snapshot peer ID"));
+            }
+        }
+        self.snapshot_transfer = Some(SnapshotTransfer { bind, max_bytes });
+        self.validate()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Ok(self)
     }
 
     /// Record Skiff metrics through the application's meter provider.
@@ -366,11 +410,6 @@ impl NodeConfig {
         {
             return Err("performance.udp_socket_buffer_bytes is only valid for UDP".into());
         }
-        if let Transport::Tcp {} | Transport::TcpTls { .. } = self.transport
-            && self.performance.udp_pace_mbps.is_some()
-        {
-            return Err("performance.udp_pace_mbps is only valid for UDP".into());
-        }
         if self.node_id == 0 {
             return Err("node_id must be nonzero".into());
         }
@@ -393,7 +432,56 @@ impl NodeConfig {
             );
         }
         self.validate_payload()?;
-        self.validate_network()
+        self.validate_network()?;
+        self.validate_snapshot_transfer()
+    }
+
+    fn validate_snapshot_transfer(&self) -> Result<(), String> {
+        let Some(transfer) = &self.snapshot_transfer else {
+            if self
+                .peers
+                .iter()
+                .any(|peer| peer.snapshot_address.is_some())
+            {
+                return Err("peer snapshot_address requires snapshot_transfer".into());
+            }
+            return Ok(());
+        };
+        if !matches!(
+            self.transport,
+            Transport::UdpUnicast { dtls: None } | Transport::Tcp {}
+        ) {
+            return Err("snapshot transfer is only available with plain UDP unicast or TCP".into());
+        }
+        if !is_unicast(transfer.bind.ip()) || transfer.bind.port() == 0 {
+            return Err("snapshot_transfer.bind must be a concrete unicast endpoint".into());
+        }
+        let is_raft_address = |endpoint: SocketAddr| {
+            (endpoint.port() == self.bind.port()
+                && (self.bind.ip().is_unspecified() || endpoint.ip() == self.bind.ip()))
+                || self.peers.iter().any(|peer| endpoint == peer.address)
+        };
+        if is_raft_address(transfer.bind) {
+            return Err("snapshot_transfer.bind must be separate from Raft endpoints".into());
+        }
+        let mut endpoints = BTreeSet::from([transfer.bind]);
+        for peer in &self.peers {
+            let endpoint = peer
+                .snapshot_address
+                .ok_or_else(|| format!("peer {} requires snapshot_address", peer.id))?;
+            if !is_unicast(endpoint.ip())
+                || endpoint.port() == 0
+                || endpoint.is_ipv4() != transfer.bind.is_ipv4()
+                || is_raft_address(endpoint)
+                || !endpoints.insert(endpoint)
+            {
+                return Err(format!(
+                    "peer {} must use a distinct snapshot endpoint",
+                    peer.id
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate_payload(&self) -> Result<(), String> {
@@ -570,6 +658,29 @@ mod tests {
     "#;
 
     #[test]
+    fn snapshot_transfer_requires_directed_plain_transport_and_all_endpoints() {
+        let bind = "127.0.0.1:9500".parse().unwrap();
+        let peer = "127.0.0.1:9501".parse().unwrap();
+        let plain: NodeConfig = toml::from_str(UNICAST).unwrap();
+        assert!(
+            plain
+                .with_snapshot_transfer(bind, 1024, [(2, peer)])
+                .is_ok()
+        );
+        let incomplete: NodeConfig = toml::from_str(UNICAST).unwrap();
+        assert!(incomplete.with_snapshot_transfer(bind, 1024, []).is_err());
+        let multicast: NodeConfig = toml::from_str(MULTICAST).unwrap();
+        let error = multicast
+            .with_snapshot_transfer(bind, 1024, [(2, peer)])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only available with plain UDP unicast or TCP")
+        );
+    }
+
+    #[test]
     fn encrypted_udp_reserves_envelope_bytes_and_requires_a_source_ip() {
         let pinned = UNICAST.replace("9401\" }", "9401\", tls_cert_file = \"peer.pem\" }");
         let encrypted = format!(
@@ -624,12 +735,6 @@ mod tests {
         let Transport::Tcp {} = config.transport else {
             panic!("expected TCP");
         };
-
-        let paced: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[transport]\nmode = \"tcp\"\n[performance]\nudp_pace_mbps = 1200"
-        ))
-        .unwrap();
-        assert!(paced.validate().unwrap_err().contains("udp_pace_mbps"));
     }
 
     #[test]
@@ -709,11 +814,10 @@ mod tests {
     #[test]
     fn performance_limits_are_tunable_and_bounded() {
         let config: NodeConfig = toml::from_str(&format!(
-            "{UNICAST}\n[performance]\nbusy_poll = false\nreplicate_before_sync = true\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_bytes = 33556480\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000"
+            "{UNICAST}\n[performance]\nbusy_poll = false\nreplication_window = 524288\nreplication_window_bytes = 22020096\nuncommitted_bytes = 44040192\nwal_queue_bytes = 33556480\nwal_group_bytes = 16777216\nwal_group_delay_us = 250000"
         ))
         .unwrap();
         config.validate().unwrap();
-        assert!(config.performance.replicate_before_sync);
         assert_eq!(config.performance.replication_window.get(), 524_288);
         assert_eq!(config.performance.wal_group_delay_us, 250_000);
         assert!(!config.performance.busy_poll);

@@ -29,8 +29,8 @@ instruments! {
     meter;
     handoff_frames: Counter<u64> = counter(meter, "skiff.network.handoff.frames",
         "Frames retired by the runtime after handing them to the transport", "{datagram}"),
-    paced_queue_drops: Counter<u64> = counter(meter, "skiff.network.paced_queue.drops",
-        "Datagrams discarded because the paced UDP queue is full", "{datagram}"),
+    outbound_drops: Counter<u64> = counter(meter, "skiff.network.outbound.drops",
+        "Frames discarded because the outbound queue is full", "{datagram}"),
     oldest_sent_frame_age_ns: Histogram<u64> =
         duration_histogram(meter, "skiff.network.outbound.oldest_sent.duration",
             "Age of the oldest frame accepted in an outbound send batch"),
@@ -135,9 +135,9 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn paced_queue_drop(&self) {
+    pub(crate) fn outbound_queue_drop(&self) {
         if let Some(inner) = &self.inner {
-            inner.paced_queue_drops.add(1, &[]);
+            inner.outbound_drops.add(1, &[]);
         }
     }
 

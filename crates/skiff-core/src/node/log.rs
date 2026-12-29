@@ -1,17 +1,24 @@
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 use core::cell::RefCell;
 
-use crate::{Entry, HistoryEntry, LogHistory, LogIndex, LogRevision, Term};
+use crate::{Entry, LogHistory, LogIndex, LogPosition, LogRevision, Term};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Anchor {
+    pub(super) position: LogPosition,
+    pub(super) byte_end: u64,
+}
 
 /// The in-memory tail, historical reads, and local log watermarks.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct LogState {
     pub(super) entries: Vec<Entry>,
     // Exclusive byte end of each entry. Index zero is the empty prefix.
     pub(super) byte_ends: Vec<u64>,
-    // Everything through `base` is kept in durable storage, not the hot tail.
-    pub(super) base: LogIndex,
-    pub(super) base_bytes: u64,
+    // Entries after the anchor through hot_base live only in durable storage.
+    pub(super) anchor: Anchor,
+    pub(super) hot_base: LogIndex,
+    pub(super) hot_base_bytes: u64,
     pub(super) history: Option<Box<dyn LogHistory>>,
     pub(super) history_error: RefCell<Option<String>>,
     pub(super) inherited_index: LogIndex,
@@ -25,26 +32,33 @@ pub(super) struct LogState {
 
 impl LogState {
     pub(super) fn push(&mut self, entry: Entry) {
-        let end =
-            self.byte_ends.last().copied().unwrap_or(self.base_bytes) + entry.replication_bytes();
+        let end = self
+            .byte_ends
+            .last()
+            .copied()
+            .unwrap_or(self.hot_base_bytes)
+            + entry.replication_bytes();
         self.byte_ends.push(end);
         self.entries.push(entry);
     }
 
     fn hot_offset(&self, index: LogIndex) -> Option<usize> {
-        usize::try_from(index.checked_sub(self.base.checked_add(1)?)?).ok()
+        usize::try_from(index.checked_sub(self.hot_base.checked_add(1)?)?).ok()
     }
 
-    fn archived(&self, index: LogIndex) -> Option<HistoryEntry> {
-        if index == 0 || index > self.base || self.history_error.borrow().is_some() {
+    fn archived<T>(
+        &self,
+        index: LogIndex,
+        read: impl FnOnce(&dyn LogHistory, LogIndex, LogIndex) -> Result<T, String>,
+    ) -> Option<T> {
+        if index <= self.anchor.position.index
+            || index > self.hot_base
+            || self.history_error.borrow().is_some()
+        {
             return None;
         }
-        match self
-            .history
-            .as_ref()
-            .expect("archived log has a reader")
-            .read(index, self.base)
-        {
+        let history = self.history.as_deref().expect("archived log has a reader");
+        match read(history, index, self.hot_base) {
             Ok(entry) => Some(entry),
             Err(error) => {
                 *self.history_error.borrow_mut() = Some(error);
@@ -54,26 +68,31 @@ impl LogState {
     }
 
     pub(super) fn byte_end(&self, index: LogIndex) -> u64 {
-        if index == 0 {
-            return 0;
+        if index == self.anchor.position.index {
+            return self.anchor.byte_end;
         }
-        if index == self.base {
-            return self.base_bytes;
+        debug_assert!(index > self.anchor.position.index);
+        if index == self.hot_base {
+            return self.hot_base_bytes;
         }
         if let Some(offset) = self.hot_offset(index) {
             return self.byte_ends[offset];
         }
-        self.archived(index).map_or(0, |entry| entry.byte_end)
+        self.archived(index, |history, index, through| {
+            history.metadata(index, through)
+        })
+        .map_or(0, |(_, byte_end)| byte_end)
     }
 
     pub(super) fn window_tip(&self, after: LogIndex, through: LogIndex, bytes: u64) -> LogIndex {
+        debug_assert!(after >= self.anchor.position.index);
         if through <= after {
             return through;
         }
         let end = self.byte_end(after).saturating_add(bytes);
-        if after >= self.base {
-            let start = usize::try_from(after - self.base).expect("hot log index fits usize");
-            let limit = usize::try_from(through - self.base).expect("hot log index fits usize");
+        if after >= self.hot_base {
+            let start = usize::try_from(after - self.hot_base).expect("hot log index fits usize");
+            let limit = usize::try_from(through - self.hot_base).expect("hot log index fits usize");
             let fit = self.byte_ends[start..limit].partition_point(|&offset| offset <= end);
             return after + fit.max(1) as LogIndex;
         }
@@ -101,28 +120,38 @@ impl LogState {
     }
 
     pub(super) fn term_at(&self, index: LogIndex) -> Option<Term> {
-        if index == 0 {
-            return Some(0);
+        if index == self.anchor.position.index {
+            return Some(self.anchor.position.term);
         }
         if let Some(offset) = self.hot_offset(index) {
             return self.entries.get(offset).map(|entry| entry.term);
         }
-        self.archived(index).map(|entry| entry.entry.term)
+        self.archived(index, |history, index, through| {
+            history.metadata(index, through)
+        })
+        .map(|(term, _)| term)
     }
 
-    pub(super) fn entry_at(&self, index: LogIndex) -> Option<Entry> {
+    pub(super) fn entry_at(&self, index: LogIndex) -> Option<Cow<'_, Entry>> {
         if let Some(offset) = self.hot_offset(index) {
-            return self.entries.get(offset).cloned();
+            return self.entries.get(offset).map(Cow::Borrowed);
         }
-        self.archived(index).map(|entry| entry.entry)
+        self.archived(index, |history, index, through| {
+            history.read(index, through)
+        })
+        .map(|entry| Cow::Owned(entry.entry))
     }
 
     pub(super) fn truncate(&mut self, keep: LogIndex) {
-        if keep < self.base {
-            self.base_bytes = self.byte_end(keep);
-            self.base = keep;
+        assert!(
+            keep >= self.anchor.position.index,
+            "cannot truncate the anchor"
+        );
+        if keep < self.hot_base {
+            self.hot_base_bytes = self.byte_end(keep);
+            self.hot_base = keep;
         }
-        let keep = usize::try_from(keep - self.base).expect("hot log index fits usize");
+        let keep = usize::try_from(keep - self.hot_base).expect("hot log index fits usize");
         self.entries.truncate(keep);
         self.byte_ends.truncate(keep);
     }
@@ -130,22 +159,22 @@ impl LogState {
     pub(super) fn evict_applied(&mut self) {
         const KEEP_ENTRIES: LogIndex = 65_536;
         const KEEP_BYTES: u64 = 8 * 1024 * 1024;
-        if self.history.is_none() || self.applied_index <= self.base {
+        if self.history.is_none() || self.applied_index <= self.hot_base {
             return;
         }
-        let applied_bytes = self.byte_end(self.applied_index) - self.base_bytes;
-        if self.applied_index - self.base < 2 * KEEP_ENTRIES && applied_bytes < 2 * KEEP_BYTES {
+        let applied_bytes = self.byte_end(self.applied_index) - self.hot_base_bytes;
+        if self.applied_index - self.hot_base < 2 * KEEP_ENTRIES && applied_bytes < 2 * KEEP_BYTES {
             return;
         }
-        let end = self.base_bytes + applied_bytes.saturating_sub(KEEP_BYTES);
+        let end = self.hot_base_bytes + applied_bytes.saturating_sub(KEEP_BYTES);
         let by_bytes = self.byte_ends.partition_point(|&position| position <= end);
         let by_count =
-            usize::try_from((self.applied_index - self.base).saturating_sub(KEEP_ENTRIES))
+            usize::try_from((self.applied_index - self.hot_base).saturating_sub(KEEP_ENTRIES))
                 .expect("hot log index fits usize");
         let discard = by_bytes.max(by_count).min(self.entries.len() - 1);
         if discard > 0 {
-            self.base += discard as LogIndex;
-            self.base_bytes = self.byte_ends[discard - 1];
+            self.hot_base += discard as LogIndex;
+            self.hot_base_bytes = self.byte_ends[discard - 1];
             self.entries.drain(..discard);
             self.byte_ends.drain(..discard);
         }

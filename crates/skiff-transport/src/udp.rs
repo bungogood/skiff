@@ -14,7 +14,10 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use bytes::BytesMut;
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
-use crate::{Datagram, DatagramTransport, Error, ReceivedDatagram, validate_receive_limits};
+use crate::{
+    Datagram, DatagramTransport, Error, ReceivedDatagram, directed_control_prefix,
+    validate_receive_limits,
+};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -142,6 +145,7 @@ fn validate_multicast_config(
 
 impl DatagramTransport for UdpTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+        let datagrams = directed_control_prefix(datagrams)?;
         let mut sent = 0;
         while sent < datagrams.len() {
             let remaining = &datagrams[sent..];

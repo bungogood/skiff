@@ -21,7 +21,7 @@ every batch to each follower.
 ## Embed it or try it
 
 Initialize a new voter once with `Voter::bootstrap`. Then use `Voter::start`
-with a `NodeConfig` and your application's apply callback. Construct the
+with a `NodeConfig` and your application's `StateMachine`. Construct the
 config in Rust or load it from TOML.
 `Client::execute` returns the callback's result after commit and apply.
 

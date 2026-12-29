@@ -1,24 +1,29 @@
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, VoterStorage};
-use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
+use skiff_transport::{
+    DatagramTransport, DtlsGroup, DtlsUdp, SnapshotListener, TcpTransport, UdpTransport,
+};
 
+use crate::VoterError;
 use crate::config::{MulticastRx, NodeConfig, Transport};
 use crate::runtime::{Application, Runtime, RuntimeConfig, Writer, WriterLimits};
+use crate::snapshot::Transfer;
 use crate::telemetry::Telemetry;
 
 type DiskRuntime<A> = Runtime<Box<dyn DatagramTransport>, Writer, A>;
 
 pub(super) fn open<A: Application>(
     config: &NodeConfig,
-    application: A,
     application_id: &str,
     telemetry: Telemetry,
-) -> Result<DiskRuntime<A>, Box<dyn std::error::Error + Send + Sync>> {
+    snapshots_enabled: bool,
+    prepare: impl FnOnce(&FileStorage, Node) -> Result<(A, Node), VoterError>,
+) -> Result<DiskRuntime<A>, VoterError> {
     let peers = config
         .peers
         .iter()
@@ -30,13 +35,52 @@ pub(super) fn open<A: Application>(
     };
     let transport = open_transport(config, multicast_group)?;
     let (storage, node) = open_storage(config, application_id, VoterStorage::Reopen)?;
-    let writer = Writer::spawn(
+    if node.retained_floor().index != 0 && config.snapshot_transfer.is_none() {
+        return Err("voter with a compacted WAL requires snapshot transfer configuration".into());
+    }
+    let (application, node) = prepare(&storage, node)?;
+    let transfer = config
+        .snapshot_transfer
+        .as_ref()
+        .map(|transfer| {
+            let decode = application.snapshot_decoder().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "snapshot transfer requires a snapshot-capable state machine",
+                )
+            })?;
+            Transfer::spawn(
+                SnapshotListener::bind(transfer.bind)?,
+                transfer.max_bytes.get(),
+                config.node_id,
+                config
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        (
+                            peer.id,
+                            peer.snapshot_address.expect("validated snapshot peer"),
+                        )
+                    })
+                    .collect(),
+                application_id,
+                &storage,
+                decode,
+            )
+        })
+        .transpose()?;
+    let writer = Writer::spawn_file(
         storage,
         WriterLimits {
             queue_bytes: config.performance.wal_queue_bytes.get(),
             group_bytes: config.performance.wal_group_bytes.get(),
         },
         Duration::from_micros(config.performance.wal_group_delay_us),
+        snapshots_enabled,
+        config
+            .snapshot_transfer
+            .as_ref()
+            .map(|settings| settings.max_bytes.get()),
     )?;
     let node = node
         .with_replication_window(config.performance.replication_window)
@@ -51,15 +95,14 @@ pub(super) fn open<A: Application>(
             election_timeout: config.election_timeout_range(),
             heartbeat_interval: config.heartbeat_interval(),
             multicast_group,
-            replicate_before_sync: config.performance.replicate_before_sync,
             append_frame_bytes: config.append_frame_bytes(),
         },
         telemetry,
         application,
     )?
     .with_busy_poll(config.performance.busy_poll);
-    if let Some(rate) = config.performance.udp_pace_mbps {
-        runtime = runtime.with_udp_pacing(rate);
+    if let Some(transfer) = transfer {
+        runtime = runtime.with_snapshot_transfer(transfer);
     }
     Ok(runtime)
 }
@@ -70,13 +113,17 @@ pub(super) fn open_storage(
     mode: VoterStorage,
 ) -> Result<(FileStorage, Node), skiff_storage::Error> {
     FileStorage::open_voter(
-        config.data_dir.join("applications").join(application_id),
+        voter_directory(config, application_id),
         Config::default(),
         config.node_id,
         config.peers.iter().map(|peer| peer.id),
         application_id,
         mode,
     )
+}
+
+fn voter_directory(config: &NodeConfig, application_id: &str) -> PathBuf {
+    config.data_dir.join("applications").join(application_id)
 }
 
 fn open_transport(

@@ -1,4 +1,7 @@
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use bytes::Bytes;
 
 use crate::{
@@ -37,7 +40,7 @@ fn advance_match(
     Some(previous.max(reported))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PeerProgress {
     pub(super) match_index: LogIndex,
     sent_through: LogIndex,
@@ -75,6 +78,34 @@ impl RepairAttempt {
 }
 
 impl PeerProgress {
+    fn previous(&self) -> LogIndex {
+        self.probe_previous.unwrap_or(self.match_index)
+    }
+
+    fn needs_snapshot(
+        &mut self,
+        log: &LogState,
+        term: Term,
+        recipient: NodeId,
+        mode: Replicate,
+        effects: &mut VecDeque<Effect>,
+    ) -> bool {
+        let position = log.anchor.position;
+        if self.previous() >= position.index {
+            return false;
+        }
+        if mode == Replicate::Retry {
+            self.sent_through = self.sent_through.max(position.index);
+            effects.push_back(Effect::SnapshotRequired {
+                recipient,
+                term,
+                position,
+            });
+            effects.extend(Node::keepalive(log, term, recipient, position.index));
+        }
+        true
+    }
+
     fn hold_live(&mut self, live_tip: LogIndex, window: LogIndex) -> bool {
         if self.recovery_ticks == 0 {
             self.recovery_fence = None;
@@ -117,8 +148,7 @@ impl PeerProgress {
         }
     }
 
-    // The first value is the predecessor. Equal bounds mean an empty append.
-    fn plan_appends(&mut self, through: LogIndex, mode: Replicate) -> Option<(LogIndex, LogIndex)> {
+    fn plan_appends(&mut self, through: LogIndex, mode: Replicate) -> Option<AppendRange> {
         if let Some(previous) = self.probe_previous {
             if mode != Replicate::Retry {
                 return None;
@@ -126,7 +156,10 @@ impl PeerProgress {
             let tip = previous.checked_add(1).filter(|&index| index <= through);
             let tip = tip.unwrap_or(previous);
             self.sent_through = self.sent_through.max(tip);
-            return Some((previous, tip));
+            return Some(AppendRange {
+                after: previous,
+                through: tip,
+            });
         }
 
         let after = if mode == Replicate::Retry {
@@ -141,12 +174,41 @@ impl PeerProgress {
         };
         if after < through {
             self.sent_through = self.sent_through.max(through);
-            return Some((after, through));
+            return Some(AppendRange { after, through });
         }
-        match mode {
-            Replicate::New => None,
-            Replicate::Retry => Some((after, after)),
-            Replicate::Commit => Some((self.match_index, self.match_index)),
+        let previous = match mode {
+            Replicate::New => return None,
+            Replicate::Retry => after,
+            Replicate::Commit => self.match_index,
+        };
+        Some(AppendRange {
+            after: previous,
+            through: previous,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct AppendRange {
+    after: LogIndex,
+    through: LogIndex,
+}
+
+#[derive(Clone, Copy)]
+enum AppendRoute {
+    Peer(NodeId),
+    Live,
+    Replay,
+    Repair(Option<NodeId>),
+}
+
+impl AppendRoute {
+    fn effect(self, message: Message) -> Effect {
+        match self {
+            Self::Peer(recipient) => Effect::Send { recipient, message },
+            Self::Live => Effect::MulticastAppend(message),
+            Self::Replay => Effect::MulticastReplay(message),
+            Self::Repair(recipient) => Effect::Repair { recipient, message },
         }
     }
 }
@@ -159,11 +221,101 @@ pub(super) struct LiveStream {
     sent: LogIndex,
     resolved_live: LogIndex,
     repaired_through: LogIndex,
+    probes: Vec<AppendRange>,
+    repairs: Vec<(AppendRange, NodeId)>,
 }
 
 impl LiveStream {
     fn sent_through(&self) -> LogIndex {
         self.sent.max(self.repaired_through)
+    }
+
+    fn plan_live(
+        &mut self,
+        log: &LogState,
+        window: LogIndex,
+        bytes: u64,
+        peers: &mut BTreeMap<NodeId, PeerProgress>,
+    ) -> Option<AppendRange> {
+        let base = log.commit_index.max(self.start);
+        let through = log.window_tip(
+            base,
+            log.replication_index.min(base.saturating_add(window)),
+            bytes,
+        );
+        let floor = log.anchor.position.index;
+        let after = self.sent.max(self.start).max(floor);
+        let mut recovering = false;
+        for progress in peers.values_mut() {
+            if progress.previous() >= floor {
+                recovering |= progress.hold_live(after, window);
+            }
+        }
+        if after < through && !recovering {
+            self.sent = through;
+            Some(AppendRange { after, through })
+        } else {
+            None
+        }
+    }
+
+    fn emit_probes(&mut self, log: &LogState, term: Term, effects: &mut VecDeque<Effect>) {
+        self.probes.sort_unstable();
+        let mut through = 0;
+        for range in self.probes.drain(..) {
+            let after = range.after.max(through);
+            if after < range.through {
+                through = range.through;
+                Node::emit_range(
+                    log,
+                    term,
+                    AppendRange { after, through },
+                    AppendRoute::Replay,
+                    effects,
+                );
+            }
+        }
+        self.repaired_through = self.repaired_through.max(through);
+    }
+
+    fn emit_repairs(&mut self, log: &LogState, term: Term, effects: &mut VecDeque<Effect>) {
+        let Some(mut after) = self.repairs.iter().map(|(range, _)| range.after).min() else {
+            return;
+        };
+        let end = self
+            .repairs
+            .iter()
+            .map(|(range, _)| range.through)
+            .max()
+            .unwrap_or(after);
+        while after < end {
+            let mut through = end;
+            let mut recipient = None;
+            let mut shared = false;
+            for &(range, peer) in &self.repairs {
+                if range.after > after {
+                    through = through.min(range.after);
+                } else if range.through > after {
+                    through = through.min(range.through);
+                    shared |= recipient.replace(peer).is_some();
+                }
+            }
+            if recipient.is_some() {
+                if shared {
+                    recipient = None;
+                    self.repaired_through = self.repaired_through.max(through);
+                }
+                Node::emit_range(
+                    log,
+                    term,
+                    AppendRange { after, through },
+                    AppendRoute::Repair(recipient),
+                    effects,
+                );
+            }
+            after = through;
+        }
+        self.repairs.clear();
     }
 }
 
@@ -179,7 +331,6 @@ pub(super) struct FollowerProgress {
     pub(super) matched: MatchedAppend,
     pub(super) requested_commit: LogIndex,
     // These indexes all belong to the leader, term, and revision in `matched`.
-    pending_ack_indexes: Vec<LogIndex>,
     reported_receipt: LogIndex,
     reported_gap: LogIndex,
     observed_ahead: LogIndex,
@@ -204,7 +355,6 @@ impl FollowerProgress {
                 through: 0,
             },
             requested_commit: 0,
-            pending_ack_indexes: Vec::new(),
             reported_receipt: 0,
             reported_gap: 0,
             observed_ahead: 0,
@@ -218,21 +368,14 @@ impl FollowerProgress {
         self.requested_commit = self.requested_commit.max(leader_commit);
     }
 
-    fn wait_for_ack(&mut self, through: LogIndex) {
-        let indexes = &mut self.pending_ack_indexes;
-        if indexes.last().is_none_or(|&last| last < through) {
-            indexes.push(through);
-        } else if let Err(position) = indexes.binary_search(&through) {
-            indexes.insert(position, through);
-        }
-    }
-
-    pub(super) fn take_durable_match(&mut self, durable: LogIndex) -> Option<MatchedAppend> {
-        let indexes = &mut self.pending_ack_indexes;
-        let ready = indexes.partition_point(|&through| through <= durable);
-        let &through = indexes[..ready].last()?;
-        indexes.drain(..ready);
-        Some(MatchedAppend {
+    pub(super) fn newly_durable_match(
+        &self,
+        previous: LogIndex,
+        durable: LogIndex,
+    ) -> Option<MatchedAppend> {
+        // Every prefix of the validated match belongs to this leader.
+        let through = self.matched.through.min(durable);
+        (through > previous).then_some(MatchedAppend {
             through,
             ..self.matched
         })
@@ -242,7 +385,6 @@ impl FollowerProgress {
         // An entry beyond the accepted tail cannot already be durable.
         debug_assert!(entry.index > log.durable_index);
         self.note_match(entry.index, leader_commit);
-        self.wait_for_ack(entry.index);
         log.push(entry.clone());
     }
 
@@ -267,36 +409,23 @@ pub(super) struct PendingReplacement {
 }
 
 impl Node {
-    pub(super) fn heartbeat_timeout(&mut self, retry: bool) -> Vec<Effect> {
+    pub(super) fn heartbeat_timeout(&mut self, effects: &mut VecDeque<Effect>) {
         let RoleState::Leader(peers) = &mut self.role else {
-            return Vec::new();
+            return;
         };
         for progress in peers.values_mut() {
             progress.repaired_gap_this_tick = false;
             progress.recovery_ticks = progress.recovery_ticks.saturating_sub(1);
-            if retry && progress.repair.as_mut().is_some_and(RepairAttempt::tick) {
+            if progress.repair.as_mut().is_some_and(RepairAttempt::tick) {
                 progress.repair = None;
             }
         }
-        let mut effects = Vec::new();
-        if retry {
-            self.replicate_all(Replicate::Retry, &mut effects);
-        } else {
-            let term = self.hard_state.current_term;
-            effects.extend(peers.iter().map(|(&recipient, progress)| {
-                let previous = progress.probe_previous.unwrap_or(progress.match_index);
-                Effect::SendKeepalive {
-                    recipient,
-                    message: Self::append_message(&self.log, term, previous, None),
-                }
-            }));
-        }
+        self.replicate(None, Replicate::Retry, effects);
         if self.multicast.is_some() {
             // A lease can expire while the leader has nothing new to persist.
-            self.replicate_all(Replicate::New, &mut effects);
+            self.replicate(None, Replicate::New, effects);
         }
-        effects.push(Effect::ResetTimer(Timer::Heartbeat));
-        effects
+        effects.push_back(Effect::ResetTimer(Timer::Heartbeat));
     }
 
     pub(super) fn append_entries(
@@ -304,9 +433,11 @@ impl Node {
         leader: NodeId,
         term: Term,
         message: Message,
-    ) -> Vec<Effect> {
+        effects: &mut VecDeque<Effect>,
+    ) {
         if term == 0 || term < self.hard_state.current_term {
-            return vec![self.append_rejection(leader, self.last_log_index() + 1)];
+            effects.push_back(self.append_rejection(leader, self.last_log_index() + 1));
+            return;
         }
         if term > self.hard_state.current_term {
             return self.persist_hard_state(
@@ -315,12 +446,18 @@ impl Node {
                     voted_for: None,
                 },
                 AfterHardStatePersisted::Append { leader, message },
+                effects,
             );
         }
-        self.accept_append(leader, message)
+        self.accept_append(leader, message, effects);
     }
 
-    pub(super) fn accept_append(&mut self, leader: NodeId, message: Message) -> Vec<Effect> {
+    pub(super) fn accept_append(
+        &mut self,
+        leader: NodeId,
+        message: Message,
+        effects: &mut VecDeque<Effect>,
+    ) {
         let Message::AppendEntries {
             term,
             prev_log_index,
@@ -329,58 +466,55 @@ impl Node {
             entry,
         } = message
         else {
-            return Vec::new();
+            return;
         };
         debug_assert_eq!(term, self.hard_state.current_term);
         if entry
             .as_ref()
             .is_some_and(|entry| !valid_entry_term(entry, prev_log_term, term))
         {
-            return vec![self.append_rejection(leader, self.last_log_index() + 1)];
+            effects.push_back(self.append_rejection(leader, self.last_log_index() + 1));
+            return;
         }
         match &self.role {
             RoleState::Follower(Some(progress)) if progress.matched.leader == leader => {}
             _ => self.follow(leader),
         }
         let last = self.last_log_index();
-        if prev_log_index > last {
-            let distance = LogIndex::from(
-                self.replication_window
-                    .get()
-                    .min(u32::from(MAX_REORDER_ENTRIES)),
+        if prev_log_index < self.log.anchor.position.index {
+            return self.reject_append(
+                leader,
+                self.log.anchor.position.index.saturating_add(1),
+                effects,
             );
+        }
+        if prev_log_index > last {
             if let Some(entry) = entry
                 && prev_log_index.checked_add(1) == Some(entry.index)
-                && let RoleState::Follower(Some(progress)) = &mut self.role
             {
-                // Even if the body is too far ahead to retain, it shows
-                // that the sender has reached beyond our missing prefix.
-                progress.observed_ahead = progress.observed_ahead.max(entry.index);
-                if entry.index - last <= distance {
-                    progress.defer_append(DeferredAppend {
+                self.observe_ahead(
+                    last,
+                    DeferredAppend {
                         prev_log_term,
                         leader_commit,
                         entry,
-                    });
-                } else {
-                    self.beyond_reorder_horizon
-                        .set(self.beyond_reorder_horizon.get().saturating_add(1));
-                }
+                    },
+                );
             }
-            return self.reject_append(leader, last + 1);
+            return self.reject_append(leader, last + 1, effects);
         }
         if self.log.term_at(prev_log_index) != Some(prev_log_term) {
-            return self.reject_append(leader, prev_log_index.max(1));
+            return self.reject_append(leader, prev_log_index.max(1), effects);
         }
         if entry
             .as_ref()
             .is_some_and(|entry| prev_log_index.checked_add(1) != Some(entry.index))
         {
-            return self.reject_append(leader, self.last_log_index() + 1);
+            return self.reject_append(leader, last + 1, effects);
         }
         if let Some(incoming) = &entry
             && let Some(retained) = self.log.entry_at(incoming.index)
-            && &retained != incoming
+            && retained.as_ref() != incoming
         {
             if !super::log::can_replace_suffix(
                 retained.term,
@@ -390,23 +524,24 @@ impl Node {
                 self.log.durable_index,
                 last,
             ) {
-                return self.reject_append(leader, incoming.index);
+                return self.reject_append(leader, incoming.index, effects);
             }
             let Some(revision) = self.log.revision.next() else {
-                return self.reject_append(leader, incoming.index);
+                return self.reject_append(leader, incoming.index, effects);
             };
             self.pending_write = Some(PendingWrite::ReplaceSuffix(PendingReplacement {
                 entry: incoming.clone(),
                 leader_commit,
                 revision,
             }));
-            return vec![
+            effects.extend([
                 Effect::ResetTimer(Timer::Election),
                 Effect::Persist(Write::ReplaceSuffix(
                     revision,
                     entry.expect("conflicting entry exists"),
                 )),
-            ];
+            ]);
+            return;
         }
         let through = entry.as_ref().map_or(prev_log_index, |entry| entry.index);
         if entry.is_none()
@@ -421,10 +556,29 @@ impl Node {
             through,
             leader_commit,
             entry.filter(|entry| entry.index > last),
-        )
+            effects,
+        );
     }
 
-    fn follow(&mut self, leader: NodeId) {
+    fn observe_ahead(&mut self, last: LogIndex, append: DeferredAppend) {
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            unreachable!("append established an active leader");
+        };
+        let index = append.entry.index;
+        progress.observed_ahead = progress.observed_ahead.max(index);
+        let distance = self
+            .replication_window
+            .get()
+            .min(u32::from(MAX_REORDER_ENTRIES));
+        if index - last <= LogIndex::from(distance) {
+            progress.defer_append(append);
+        } else {
+            self.beyond_reorder_horizon
+                .set(self.beyond_reorder_horizon.get().saturating_add(1));
+        }
+    }
+
+    pub(super) fn follow(&mut self, leader: NodeId) {
         self.role = RoleState::Follower(Some(FollowerProgress::new(
             leader,
             self.hard_state.current_term,
@@ -432,25 +586,57 @@ impl Node {
         )));
     }
 
+    pub(super) fn reset_compacted_repairs(&mut self, floor: LogIndex) {
+        if let Some(live) = &mut self.multicast {
+            live.start = live.start.max(floor);
+        }
+        if let RoleState::Leader(peers) = &mut self.role {
+            for progress in peers.values_mut() {
+                if progress.match_index < floor {
+                    progress.pending_gap = None;
+                    progress.repair = None;
+                    progress.receipt_fresh = false;
+                    progress.recovery_prefix = None;
+                    progress.recovery_ticks = 0;
+                    progress.recovery_fence = None;
+                }
+            }
+        }
+    }
+
     /// Processes one buffered append whose predecessor is now present.
     /// Call only when the runtime can accept another persistence effect.
     #[must_use]
     pub fn resume_append(&mut self) -> Option<Vec<Effect>> {
+        let mut effects = VecDeque::new();
+        self.resume_append_into(&mut effects)
+            .then(|| effects.into())
+    }
+
+    /// Resume one buffered append, appending its effects to the caller's queue.
+    #[must_use]
+    pub fn resume_append_into(&mut self, effects: &mut VecDeque<Effect>) -> bool {
         if self.pending_write.is_some() {
-            return None;
+            return false;
         }
         let next = self.last_log_index().saturating_add(1);
         let RoleState::Follower(Some(progress)) = &mut self.role else {
-            return None;
+            return false;
         };
-        let (&index, _) = progress.reordered.first_key_value()?;
-        if index > next {
-            return None;
+        if progress
+            .reordered
+            .first_key_value()
+            .is_none_or(|(&index, _)| index > next)
+        {
+            return false;
         }
-        let (index, append) = progress.reordered.pop_first()?;
+        let Some((index, append)) = progress.reordered.pop_first() else {
+            return false;
+        };
         progress.reordered_bytes -= append.entry.command.len();
         let leader = progress.matched.leader;
-        let effects = self.accept_append(
+        let start = effects.len();
+        self.accept_append(
             leader,
             Message::AppendEntries {
                 term: self.hard_state.current_term,
@@ -459,16 +645,22 @@ impl Node {
                 leader_commit: append.leader_commit,
                 entry: Some(append.entry),
             },
+            effects,
         );
-        Some(self.check_history(effects))
+        self.check_history(start, effects);
+        true
     }
 
-    pub(super) fn log_suffix_replaced(&mut self, revision: LogRevision) -> Vec<Effect> {
+    pub(super) fn log_suffix_replaced(
+        &mut self,
+        revision: LogRevision,
+        effects: &mut VecDeque<Effect>,
+    ) {
         let Some(PendingWrite::ReplaceSuffix(pending)) = &self.pending_write else {
-            return Vec::new();
+            return;
         };
         if pending.revision != revision {
-            return Vec::new();
+            return;
         }
         let Some(PendingWrite::ReplaceSuffix(pending)) = self.pending_write.take() else {
             unreachable!("matched pending replacement");
@@ -483,7 +675,7 @@ impl Node {
             unreachable!("suffix replaced without an active leader");
         };
         self.follow(progress.matched.leader);
-        self.finish_append(index, pending.leader_commit, None)
+        self.finish_append(index, pending.leader_commit, None, effects);
     }
 
     fn finish_append(
@@ -491,47 +683,40 @@ impl Node {
         through: LogIndex,
         leader_commit: LogIndex,
         new_entry: Option<Entry>,
-    ) -> Vec<Effect> {
+        effects: &mut VecDeque<Effect>,
+    ) {
         let context = self.ack_context();
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             unreachable!("append accepted without an active leader");
         };
+        effects.push_back(Effect::ResetTimer(Timer::Election));
         if let Some(entry) = new_entry {
             progress.stage_new_entry(&mut self.log, &entry, leader_commit);
-            return vec![
-                Effect::ResetTimer(Timer::Election),
-                Effect::Persist(Write::Append(self.log.revision, entry)),
-            ];
+            effects.push_back(Effect::Persist(Write::Append(self.log.revision, entry)));
+            return;
         }
         progress.note_match(through, leader_commit);
-        let mut effects = vec![Effect::ResetTimer(Timer::Election)];
         let matched = MatchedAppend {
             through,
             ..progress.matched
         };
-        match append_ack(matched, context) {
-            AppendAck::Send(effect) => {
-                effects.push(effect);
-                effects.extend(self.advance_follower_commit());
-            }
-            AppendAck::Wait => progress.wait_for_ack(through),
-            AppendAck::Discard => {}
+        if let AppendAck::Send(effect) = append_ack(matched, context) {
+            effects.push_back(effect);
+            self.advance_follower_commit(effects);
         }
-        effects
     }
 
-    pub(super) fn report_append_progress(&mut self) -> Vec<Effect> {
+    pub(super) fn report_append_progress(&mut self, effects: &mut VecDeque<Effect>) {
         let last = self.last_log_index();
         let next = last.saturating_add(1);
         let RoleState::Follower(Some(progress)) = &mut self.role else {
-            return Vec::new();
+            return;
         };
         let term = self.hard_state.current_term;
-        let mut effects = Vec::new();
         let through = progress.matched.through;
         if through > self.log.durable_index && through > progress.reported_receipt {
             progress.reported_receipt = through;
-            effects.push(Effect::Send {
+            effects.push_back(Effect::Send {
                 recipient: progress.matched.leader,
                 message: Message::AppendReceipt { term, through },
             });
@@ -546,7 +731,7 @@ impl Node {
             });
         if missing_through > last && next > progress.reported_gap {
             progress.reported_gap = next;
-            effects.push(Effect::Send {
+            effects.push_back(Effect::Send {
                 recipient: progress.matched.leader,
                 message: Message::AppendGap {
                     term,
@@ -555,7 +740,6 @@ impl Node {
                 },
             });
         }
-        effects
     }
 
     pub(super) fn repair_append_gap(
@@ -564,30 +748,36 @@ impl Node {
         term: Term,
         first: LogIndex,
         through: LogIndex,
-    ) -> Vec<Effect> {
+        effects: &mut VecDeque<Effect>,
+    ) {
         if term != self.hard_state.current_term || first == 0 || first > through {
-            return Vec::new();
+            return;
         }
         let multicast_sent = self
             .multicast
             .as_ref()
             .map(|live| live.sent_through().max(live.start));
         let RoleState::Leader(peers) = &mut self.role else {
-            return Vec::new();
+            return;
         };
         let Some(progress) = peers.get_mut(&follower) else {
-            return Vec::new();
+            return;
         };
         if progress.probe_previous.is_some()
             || (multicast_sent.is_none() && progress.repaired_gap_this_tick)
             || through <= progress.match_index
             || through > progress.sent_through.max(multicast_sent.unwrap_or(0))
         {
-            return Vec::new();
+            return;
         }
         // A durable ACK can overtake a gap request. Keep its missing suffix
         // and spend the repair budget only above the confirmed prefix.
         let first = first.max(progress.match_index + 1);
+        if first <= self.log.anchor.position.index
+            || progress.previous() < self.log.anchor.position.index
+        {
+            return;
+        }
         if let Some(multicast_sent) = multicast_sent {
             let prefix = first - 1;
             if progress
@@ -602,7 +792,7 @@ impl Node {
                 .repair
                 .is_some_and(|attempt| first <= attempt.through)
             {
-                return Vec::new();
+                return;
             }
             // A later starting point reports that this follower has moved
             // past the old hole. A reordered report cannot move it back.
@@ -610,7 +800,7 @@ impl Node {
                 .pending_gap
                 .is_some_and(|(pending, _)| pending >= first)
             {
-                return Vec::new();
+                return;
             }
             let eligible = progress.eligible(
                 &self.log,
@@ -628,49 +818,52 @@ impl Node {
                 );
                 progress.pending_gap = Some((first, capped));
             }
-            return Vec::new();
+            return;
         }
         progress.repaired_gap_this_tick = true;
         let capped = self
             .log
             .window_tip(first - 1, through, MAX_GAP_REPAIR_BYTES);
-        (first..=capped)
-            .map(|index| Effect::Repair {
-                recipient: Some(follower),
-                message: Self::append_message(&self.log, term, index - 1, Some(index)),
-            })
-            .collect()
+        if capped < first {
+            return;
+        }
+        Self::emit_range(
+            &self.log,
+            term,
+            AppendRange {
+                after: first - 1,
+                through: capped,
+            },
+            AppendRoute::Repair(Some(follower)),
+            effects,
+        );
     }
 
-    pub(super) fn flush_append_repairs(&mut self) -> Vec<Effect> {
+    pub(super) fn flush_append_repairs(&mut self, effects: &mut VecDeque<Effect>) {
         let RoleState::Leader(peers) = &mut self.role else {
-            return Vec::new();
+            return;
         };
         let Some(live) = &mut self.multicast else {
-            return Vec::new();
+            return;
         };
-        let mut ranges = Vec::new();
         for (&peer, progress) in peers {
             if let Some((first, through)) = progress.pending_gap.take()
-                && through > progress.match_index
+                && through > progress.match_index.max(self.log.anchor.position.index)
             {
+                let after = (first - 1)
+                    .max(progress.match_index)
+                    .max(self.log.anchor.position.index);
                 progress.sent_through = progress.sent_through.max(through);
                 progress.repair = Some(RepairAttempt {
                     through,
-                    handed_through: first - 1,
+                    handed_through: after,
                     ticks: 0,
                 });
-                ranges.push((
-                    first.saturating_sub(1).max(progress.match_index),
-                    through,
-                    peer,
-                ));
+                live.repairs.push((AppendRange { after, through }, peer));
             }
         }
-        let mut effects = Vec::new();
         let term = self.hard_state.current_term;
-        Self::emit_selective_ranges(&self.log, term, live, &ranges, &mut effects);
-        effects
+        live.emit_repairs(&self.log, term, effects);
     }
 
     /// Records the part of a planned repair accepted by the UDP socket.
@@ -712,50 +905,15 @@ impl Node {
         }
     }
 
-    fn emit_selective_ranges(
-        log: &LogState,
-        term: Term,
-        live: &mut LiveStream,
-        ranges: &[(LogIndex, LogIndex, NodeId)],
-        effects: &mut Vec<Effect>,
-    ) {
-        let mut boundaries: Vec<_> = ranges
-            .iter()
-            .flat_map(|&(after, through, _)| [after, through])
-            .collect();
-        boundaries.sort_unstable();
-        boundaries.dedup();
-        for pair in boundaries.windows(2) {
-            let (after, through) = (pair[0], pair[1]);
-            let mut demand = ranges
-                .iter()
-                .filter(|&&(start, end, _)| start <= after && through <= end);
-            let Some(&(_, _, peer)) = demand.next() else {
-                continue;
-            };
-            let recipient = if demand.next().is_some() {
-                live.repaired_through = live.repaired_through.max(through);
-                None
-            } else {
-                Some(peer)
-            };
-            for index in (after + 1)..=through {
-                effects.push(Effect::Repair {
-                    recipient,
-                    message: Self::append_message(log, term, index - 1, Some(index)),
-                });
-            }
-        }
-    }
-
     pub(super) fn append_probe(
         &mut self,
         from: NodeId,
         term: Term,
         through: LogIndex,
-    ) -> Vec<Effect> {
+        effects: &mut VecDeque<Effect>,
+    ) {
         if term != self.hard_state.current_term {
-            return Vec::new();
+            return;
         }
         if let RoleState::Follower(Some(progress)) = &mut self.role
             && progress.matched.leader == from
@@ -767,19 +925,14 @@ impl Node {
             // append path still waits for its WAL completion.
             let matched = progress.matched.through;
             let requested = progress.requested_commit;
-            let mut effects = self.finish_append(matched, requested, None);
-            effects.extend(self.report_append_progress());
-            return effects;
+            if matched >= self.log.anchor.position.index {
+                self.finish_append(matched, requested, None, effects);
+            }
+            self.report_append_progress(effects);
         }
-        Vec::new()
     }
 
-    pub(super) fn append_receipt(
-        &mut self,
-        follower: NodeId,
-        term: Term,
-        through: LogIndex,
-    ) -> Vec<Effect> {
+    pub(super) fn append_receipt(&mut self, follower: NodeId, term: Term, through: LogIndex) {
         let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
         if term == self.hard_state.current_term
             && let RoleState::Leader(peers) = &mut self.role
@@ -794,7 +947,6 @@ impl Node {
                 progress.receipt_fresh = true;
             }
         }
-        Vec::new()
     }
 
     pub(super) fn append_response(
@@ -804,7 +956,8 @@ impl Node {
         accepted: bool,
         match_index: LogIndex,
         retry_index: LogIndex,
-    ) -> Vec<Effect> {
+        effects: &mut VecDeque<Effect>,
+    ) {
         if term > self.hard_state.current_term {
             return self.persist_hard_state(
                 HardState {
@@ -812,57 +965,68 @@ impl Node {
                     voted_for: None,
                 },
                 AfterHardStatePersisted::StepDown,
+                effects,
             );
         }
         if term != self.hard_state.current_term {
-            return Vec::new();
+            return;
         }
         if !accepted && (retry_index == 0 || retry_index > self.last_log_index().saturating_add(1))
         {
-            return Vec::new();
+            return;
         }
         let multicast_sent = self.multicast.as_ref().map_or(0, LiveStream::sent_through);
         let RoleState::Leader(peers) = &mut self.role else {
-            return Vec::new();
+            return;
         };
         let Some(progress) = peers.get_mut(&follower) else {
-            return Vec::new();
+            return;
         };
         if accepted {
+            if match_index < self.log.anchor.position.index {
+                return;
+            }
+            let was_compacted = progress.previous() < self.log.anchor.position.index;
             let Some(next_match) = advance_match(
                 progress.match_index,
                 progress.sent_through.max(multicast_sent),
                 match_index,
                 progress.probe_previous.is_some(),
             ) else {
-                return Vec::new();
+                return;
             };
             progress.match_index = next_match;
-            if progress.probe_previous.take().is_some() {
+            if progress.probe_previous.take().is_some() || was_compacted {
                 progress.sent_through = progress.match_index;
             }
             let old_commit = self.log.commit_index;
-            let mut effects = self.advance_leader_commit();
+            self.advance_leader_commit(effects);
             if self.log.commit_index > old_commit {
-                self.replicate_all(Replicate::Commit, &mut effects);
+                self.replicate(None, Replicate::Commit, effects);
             } else {
-                self.replicate_peer(follower, Replicate::New, &mut effects);
+                self.replicate(Some(follower), Replicate::New, effects);
             }
-            return effects;
+            return;
         }
         // In the pipeline a rejection can be for an out-of-order or obsolete
         // datagram. Keep the confirmed prefix and let the timer retry the gap.
         let Some(previous) = progress.probe_previous else {
-            return Vec::new();
+            return;
         };
-        let previous = (retry_index - 1).min(previous - 1);
+        let hinted = retry_index - 1;
+        let previous = if hinted > previous && hinted <= self.log.durable_index {
+            // A compacted follower can hint at its boundary. Prove it by append.
+            hinted
+        } else {
+            hinted.min(previous.saturating_sub(1))
+        };
         progress.probe_previous = (previous != 0).then_some(previous);
         if previous == 0 {
             progress.sent_through = progress.match_index;
         }
-        let mut effects = Vec::new();
-        self.replicate_peer(follower, Replicate::Retry, &mut effects);
-        effects
+        if previous >= self.log.anchor.position.index {
+            self.replicate(Some(follower), Replicate::Retry, effects);
+        }
     }
 
     /// Admit a local proposal and return the write required to persist it.
@@ -910,7 +1074,7 @@ impl Node {
         Ok((self.log.revision, entry))
     }
 
-    pub(super) fn become_leader(&mut self) -> Vec<Effect> {
+    pub(super) fn become_leader(&mut self, effects: &mut VecDeque<Effect>) {
         let durable = self.log.durable_index;
         self.log.inherited_index = self.last_log_index();
         if let Some(live) = &mut self.multicast {
@@ -925,58 +1089,50 @@ impl Node {
                 (
                     peer,
                     PeerProgress {
-                        match_index: 0,
-                        sent_through: 0,
-                        received_through: 0,
-                        receipt_fresh: false,
-                        repaired_gap_this_tick: false,
-                        pending_gap: None,
-                        repair: None,
-                        recovery_prefix: None,
-                        recovery_ticks: 0,
-                        recovery_fence: None,
                         probe_previous: (durable != 0).then_some(durable),
+                        ..PeerProgress::default()
                     },
                 )
             })
             .collect();
         self.role = RoleState::Leader(peers);
-        let mut effects = Vec::new();
-        self.replicate_all(Replicate::Retry, &mut effects);
-        effects.push(Effect::ResetTimer(Timer::Heartbeat));
-        effects
+        self.replicate(None, Replicate::Retry, effects);
+        effects.push_back(Effect::ResetTimer(Timer::Heartbeat));
     }
 
     pub(super) fn log_submitted(
         &mut self,
         revision: LogRevision,
         through: LogIndex,
-    ) -> Vec<Effect> {
+        effects: &mut VecDeque<Effect>,
+    ) {
         let RoleState::Leader(_) = self.role else {
-            return Vec::new();
+            return;
         };
         if revision != self.log.revision
             || through <= self.log.replication_index
             || through > self.last_log_index()
         {
-            return Vec::new();
+            return;
         }
         self.log.replication_index = through;
-        let mut effects = Vec::new();
-        self.replicate_all(Replicate::New, &mut effects);
-        effects
+        self.replicate(None, Replicate::New, effects);
     }
 
-    pub(super) fn replicate_pending(&mut self, commit_advanced: bool, effects: &mut Vec<Effect>) {
+    pub(super) fn replicate_pending(
+        &mut self,
+        commit_advanced: bool,
+        effects: &mut VecDeque<Effect>,
+    ) {
         let mode = if commit_advanced {
             Replicate::Commit
         } else {
             Replicate::New
         };
-        self.replicate_all(mode, effects);
+        self.replicate(None, mode, effects);
     }
 
-    fn replicate_all(&mut self, mode: Replicate, effects: &mut Vec<Effect>) {
+    fn replicate(&mut self, peer: Option<NodeId>, mode: Replicate, effects: &mut VecDeque<Effect>) {
         let RoleState::Leader(peers) = &mut self.role else {
             return;
         };
@@ -984,203 +1140,144 @@ impl Node {
         let bytes = self.replication_window_bytes;
         let term = self.hard_state.current_term;
         let mut available = self.log.replication_index;
+        let mut watermark = None;
+        let mut replay = None;
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
-                let watermark = available.min(live.start.max(live.resolved_live));
-                let mut ranges = Vec::new();
-                for (&peer, progress) in peers {
-                    if progress.probe_previous.is_none() {
-                        effects.push(Effect::SendKeepalive {
-                            recipient: peer,
-                            message: Self::append_message(
-                                &self.log,
-                                term,
-                                progress.match_index,
-                                None,
-                            ),
-                        });
-                        if watermark > progress.match_index {
-                            effects.push(Effect::Send {
-                                recipient: peer,
-                                message: Message::AppendProbe {
-                                    term,
-                                    through: watermark,
-                                },
-                            });
-                        }
-                        continue;
-                    }
-                    let through = progress.eligible(&self.log, available, window, bytes);
-                    if let Some((after, through)) = progress.plan_appends(through, mode) {
-                        if after == through {
-                            Self::emit_appends(&self.log, term, peer, after, through, effects);
-                        } else {
-                            ranges.push((after, through));
-                        }
-                    }
+                watermark = peer
+                    .is_none()
+                    .then_some(available.min(live.start.max(live.resolved_live)));
+                replay = Some(live);
+            } else {
+                if peer.is_some() {
+                    return;
                 }
-                Self::emit_multicast_ranges(&self.log, term, live, &mut ranges, effects);
-                return;
-            }
-            let base = self.log.commit_index.max(live.start);
-            let through =
-                self.log
-                    .window_tip(base, available.min(base.saturating_add(window)), bytes);
-            let after = live.sent.max(live.start);
-            let mut recovering = false;
-            for peer in peers.values_mut() {
-                recovering |= peer.hold_live(after, window);
-            }
-            if after < through && !recovering {
-                for index in (after + 1)..=through {
-                    effects.push(Effect::MulticastAppend(Self::append_message(
-                        &self.log,
-                        term,
-                        index - 1,
-                        Some(index),
-                    )));
+                if let Some(range) = live.plan_live(&self.log, window, bytes, peers) {
+                    Self::emit_range(&self.log, term, range, AppendRoute::Live, effects);
+                    return;
                 }
-                live.sent = through;
-                return;
-            }
-            if mode == Replicate::New {
-                return;
-            }
-            // With no new live data, send the commit watermark by unicast.
-            available = 0;
-        }
-        let start = effects.len();
-        for (&peer, progress) in peers {
-            let through = progress.eligible(&self.log, available, window, bytes);
-            if let Some((after, through)) = progress.plan_appends(through, mode) {
-                Self::emit_appends(&self.log, term, peer, after, through, effects);
+                if mode == Replicate::New {
+                    return;
+                }
+                // No live data to piggyback the commit watermark.
+                available = 0;
             }
         }
-        // Keep equal appends adjacent so unicast sends can share one encoding.
-        effects[start..].sort_unstable_by_key(|effect| {
-            let Effect::Send {
-                recipient,
-                message:
-                    Message::AppendEntries {
-                        prev_log_index,
-                        entry,
-                        ..
-                    },
-            } = effect
-            else {
-                unreachable!("replication emits only append requests");
-            };
-            (*prev_log_index, entry.is_none(), *recipient)
-        });
-    }
 
-    fn replicate_peer(&mut self, peer: NodeId, mode: Replicate, effects: &mut Vec<Effect>) {
-        let RoleState::Leader(peers) = &mut self.role else {
-            return;
-        };
-        let mut available = self.log.replication_index;
-        if let Some(live) = &self.multicast {
-            if mode == Replicate::New {
-                return;
+        let start = effects.len();
+        let peers = peers.range_mut(peer.unwrap_or(NodeId::MIN)..=peer.unwrap_or(NodeId::MAX));
+        for (&recipient, progress) in peers {
+            if progress.needs_snapshot(&self.log, term, recipient, mode, effects) {
+                continue;
             }
-            available = available.min(live.start.max(live.sent));
-        }
-        if let Some(progress) = peers.get_mut(&peer) {
-            let term = self.hard_state.current_term;
-            let through = progress.eligible(
-                &self.log,
-                available,
-                self.replication_window.get().into(),
-                self.replication_window_bytes,
-            );
-            if let Some((after, through)) = progress.plan_appends(through, mode) {
-                if let Some(live) = &mut self.multicast
-                    && after < through
+            if let Some(through) = watermark
+                && progress.probe_previous.is_none()
+            {
+                effects.extend(Self::keepalive(
+                    &self.log,
+                    term,
+                    recipient,
+                    progress.match_index,
+                ));
+                if through > progress.match_index {
+                    effects.push_back(Effect::Send {
+                        recipient,
+                        message: Message::AppendProbe { term, through },
+                    });
+                }
+                continue;
+            }
+            let through = progress.eligible(&self.log, available, window, bytes);
+            if let Some(range) = progress.plan_appends(through, mode) {
+                if let Some(live) = &mut replay
+                    && range.after < range.through
                 {
-                    Self::emit_multicast_ranges(
+                    live.probes.push(range);
+                } else {
+                    Self::emit_range(
                         &self.log,
                         term,
-                        live,
-                        &mut [(after, through)],
+                        range,
+                        AppendRoute::Peer(recipient),
                         effects,
                     );
+                }
+            }
+        }
+        if let Some(live) = replay {
+            live.emit_probes(&self.log, term, effects);
+        } else if peer.is_none() {
+            // Equal appends stay adjacent so unicast can share one encoding.
+            effects.make_contiguous()[start..].sort_unstable_by_key(|effect| {
+                if let Effect::Send {
+                    recipient,
+                    message:
+                        Message::AppendEntries {
+                            prev_log_index,
+                            entry,
+                            ..
+                        },
+                } = effect
+                {
+                    (*prev_log_index, entry.is_none(), *recipient)
                 } else {
-                    Self::emit_appends(&self.log, term, peer, after, through, effects);
+                    (0, false, 0)
                 }
-            }
+            });
         }
     }
 
-    fn emit_multicast_ranges(
+    fn emit_range(
         log: &LogState,
         term: Term,
-        live: &mut LiveStream,
-        ranges: &mut [(LogIndex, LogIndex)],
-        effects: &mut Vec<Effect>,
+        AppendRange { after, through }: AppendRange,
+        route: AppendRoute,
+        effects: &mut VecDeque<Effect>,
     ) {
-        ranges.sort_unstable();
-        let mut emitted = 0;
-        for &(after, through) in ranges.iter() {
-            let after = after.max(emitted);
-            if after < through {
-                for index in (after + 1)..=through {
-                    effects.push(Effect::MulticastReplay(Self::append_message(
-                        log,
-                        term,
-                        index - 1,
-                        Some(index),
-                    )));
-                }
-                emitted = through;
-            }
+        let Some(mut prev_log_term) = log.term_at(after) else {
+            return;
+        };
+        if after == through {
+            effects.push_back(route.effect(Message::AppendEntries {
+                term,
+                prev_log_index: after,
+                prev_log_term,
+                leader_commit: log.commit_index,
+                entry: None,
+            }));
+            return;
         }
-        live.repaired_through = live.repaired_through.max(emitted);
-    }
-
-    fn emit_appends(
-        log: &LogState,
-        term: Term,
-        peer: NodeId,
-        after: LogIndex,
-        through: LogIndex,
-        effects: &mut Vec<Effect>,
-    ) {
-        if after < through {
-            for index in (after + 1)..=through {
-                effects.push(Self::append_effect(log, term, peer, index - 1, Some(index)));
-            }
-        } else {
-            effects.push(Self::append_effect(log, term, peer, after, None));
+        for index in after + 1..=through {
+            let Some(entry) = log.entry_at(index) else {
+                return;
+            };
+            let entry_term = entry.term;
+            effects.push_back(route.effect(Message::AppendEntries {
+                term,
+                prev_log_index: index - 1,
+                prev_log_term,
+                leader_commit: log.commit_index,
+                entry: Some(entry.into_owned()),
+            }));
+            prev_log_term = entry_term;
         }
     }
 
-    fn append_effect(
+    fn keepalive(
         log: &LogState,
         term: Term,
-        peer: NodeId,
+        recipient: NodeId,
         previous: LogIndex,
-        index: Option<LogIndex>,
-    ) -> Effect {
-        Effect::Send {
-            recipient: peer,
-            message: Self::append_message(log, term, previous, index),
-        }
-    }
-
-    fn append_message(
-        log: &LogState,
-        term: Term,
-        previous: LogIndex,
-        index: Option<LogIndex>,
-    ) -> Message {
-        Message::AppendEntries {
+    ) -> Option<Effect> {
+        let message = Message::AppendEntries {
             term,
             prev_log_index: previous,
-            prev_log_term: log.term_at(previous).unwrap_or(0),
+            prev_log_term: log.term_at(previous)?,
             leader_commit: log.commit_index,
-            entry: index.and_then(|index| log.entry_at(index)),
-        }
+            entry: None,
+        };
+        Some(Effect::Send { recipient, message })
     }
 
     fn append_rejection(&self, leader: NodeId, retry_index: LogIndex) -> Effect {
@@ -1195,10 +1292,10 @@ impl Node {
         }
     }
 
-    fn reject_append(&self, leader: NodeId, retry_index: LogIndex) -> Vec<Effect> {
-        vec![
+    fn reject_append(&self, leader: NodeId, retry_index: LogIndex, effects: &mut VecDeque<Effect>) {
+        effects.extend([
             self.append_rejection(leader, retry_index),
             Effect::ResetTimer(Timer::Election),
-        ]
+        ]);
     }
 }

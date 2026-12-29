@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role, Term};
@@ -13,7 +12,7 @@ use skiff_transport::{
     Datagram, DatagramTransport, Frame, PendingDatagram, SimulatedNetwork, SimulatedTransport,
 };
 
-use super::persistence::{Persistence, max_wal_record_bytes, record_bytes};
+use super::persistence::{max_wal_record_bytes, record_bytes};
 use super::{Application, Runtime, RuntimeConfig, RuntimeError, Writer, WriterLimits};
 use crate::telemetry::Telemetry;
 
@@ -311,7 +310,6 @@ fn runtime_config() -> RuntimeConfig {
         election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
         heartbeat_interval: Duration::from_millis(25),
         multicast_group: None,
-        replicate_before_sync: false,
         append_frame_bytes: protocol::MAX_DATAGRAM_BYTES,
     }
 }
@@ -616,20 +614,6 @@ fn lost_append_is_retransmitted_on_heartbeat() {
     harness.drop(&other);
     assert!(harness.pending().is_empty());
 
-    harness
-        .nodes
-        .get_mut(&1)
-        .unwrap()
-        .deliver(Event::HeartbeatKeepalive)
-        .unwrap();
-    assert_eq!(harness.pending().len(), 2);
-    assert!(
-        harness
-            .pending()
-            .iter()
-            .all(|frame| appended_entry(&frame.message).is_none())
-    );
-    harness.drain().unwrap();
     assert_eq!(harness.nodes[&1].node.commit_index(), 0);
 
     harness.heartbeat(1).unwrap();
@@ -902,12 +886,6 @@ struct FailingStorage {
 impl Storage for FailingStorage {
     type Error = InjectedStorageError;
 
-    fn recovered_state(&self) -> Result<skiff_core::RecoveredState, Self::Error> {
-        self.inner
-            .recovered_state()
-            .map_err(InjectedStorageError::Inner)
-    }
-
     fn persist_hard_state(&mut self, state: HardState) -> Result<(), Self::Error> {
         if self.fail_hard_state {
             return Err(InjectedStorageError::Injected("hard-state persistence"));
@@ -942,16 +920,6 @@ impl Storage for FailingStorage {
             .replace_log_suffix(entry)
             .map_err(InjectedStorageError::Inner)
     }
-
-    fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Self::Error> {
-        self.inner.entry(index).map_err(InjectedStorageError::Inner)
-    }
-
-    fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Self::Error> {
-        self.inner
-            .entries(range)
-            .map_err(InjectedStorageError::Inner)
-    }
 }
 
 fn failing_runtime(
@@ -967,7 +935,7 @@ fn failing_runtime(
         fail_sync: false,
         first_sync: None,
     };
-    let node = Node::recover(1, [2, 3], storage.recovered_state().unwrap()).unwrap();
+    let node = Node::recover(1, [2, 3], storage.inner.recovered_state().unwrap()).unwrap();
     Runtime::new(
         node,
         network.bind(address).unwrap(),
@@ -989,7 +957,7 @@ fn hard_state_failure_prevents_dependent_vote_requests() {
     assert!(error.to_string().contains("hard-state persistence failed"));
     assert_eq!(network.pending(), [] as [PendingDatagram; 0]);
     assert_eq!(
-        runtime.storage.recovered_state().unwrap().hard_state,
+        runtime.storage.inner.recovered_state().unwrap().hard_state,
         HardState::default()
     );
 }
@@ -1149,7 +1117,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
 }
 
 #[test]
-fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
+fn blocked_writer_allows_replication_but_bounds_proposals_and_blocks_commit() {
     const GROUP_ENTRIES: usize = 8;
     const QUEUE_ENTRIES: usize = 128;
     let command = Bytes::from_static(b"pending");
@@ -1193,12 +1161,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
                 },
             })
             .unwrap();
-        for datagram in network.pending() {
-            network.drop_datagram(datagram.id).unwrap();
-        }
-
         assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
-        runtime.storage.flush().unwrap();
         started.recv_timeout(timeout).unwrap();
         for _ in 1..QUEUE_ENTRIES {
             assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
@@ -1210,25 +1173,27 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         assert_eq!(runtime.node.log().len(), QUEUE_ENTRIES);
         assert_eq!(runtime.node.durable_index(), 0);
 
-        runtime.heartbeat_deadline = Instant::now();
+        runtime.deliver(Event::HeartbeatTimeout).unwrap();
+        assert!(network.pending().into_iter().any(|datagram| {
+            datagram.destination == runtime.peers[&2]
+                && appended_entry(&protocol::decode(datagram.bytes).unwrap())
+                    .is_some_and(|entry| entry.index == 1)
+        }));
         runtime
-            .turn(
-                &std::sync::atomic::AtomicBool::new(false),
-                &mut Instant::now(),
-            )
+            .deliver(Event::Received {
+                from: 2,
+                message: Message::AppendResponse {
+                    term: 1,
+                    accepted: true,
+                    match_index: 1,
+                    retry_index: 2,
+                },
+            })
             .unwrap();
-        assert_eq!(runtime.node.durable_index(), 0);
-        let heartbeats = network.pending();
-        assert_ne!(heartbeats, [] as [PendingDatagram; 0]);
-        for datagram in heartbeats {
-            let Message::AppendEntries {
-                entry: None,
-                prev_log_index: 0,
-                ..
-            } = protocol::decode(datagram.bytes).unwrap()
-            else {
-                panic!("an unsynced entry escaped the writer");
-            };
+        assert_eq!(runtime.node.peer_match_index(2), Some(1));
+        assert_eq!(runtime.node.commit_index(), 0);
+        assert_eq!(runtime.node.applied_index(), 0);
+        for datagram in network.pending() {
             network.drop_datagram(datagram.id).unwrap();
         }
 
@@ -1245,6 +1210,7 @@ fn blocked_writer_allows_heartbeats_and_bounds_pending_proposals() {
         } else {
             assert!(runtime.poll_storage(timeout).unwrap());
             assert_eq!(runtime.node.durable_index(), 1);
+            assert_eq!(runtime.node.applied_index(), 1);
             while runtime.node.durable_index() < QUEUE_ENTRIES as u64 {
                 let before = runtime.node.durable_index();
                 assert!(runtime.poll_storage(timeout).unwrap());
@@ -1272,6 +1238,7 @@ struct FailingApplication {
 
 impl Application for FailingApplication {
     type Error = InjectedApplicationError;
+    type SnapshotState = ();
 
     fn apply(&mut self, _entries: &[Entry]) -> Result<LogIndex, Self::Error> {
         self.attempts += 1;

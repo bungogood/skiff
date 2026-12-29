@@ -3,6 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStrea
 use std::thread;
 use std::time::{Duration, Instant};
 
+use skiff_core::{LogPosition, Message};
+use skiff_transport::protocol::encode;
 use skiff_transport::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SimulatedNetwork, TcpTransport,
     UdpTransport,
@@ -171,6 +173,42 @@ fn simulated_multicast_fans_out_to_members() {
     assert_eq!(second_frame.as_ref(), b"append");
     assert_eq!(first_frame.as_ref().as_ptr(), append.as_ref().as_ptr());
     assert_eq!(second_frame.as_ref().as_ptr(), append.as_ref().as_ptr());
+}
+
+#[test]
+fn snapshot_offers_use_the_directed_path_only() {
+    let network = SimulatedNetwork::default();
+    let mut sender = network.bind(localhost(10_003)).unwrap();
+    let destination = localhost(10_004);
+    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 192, 0, 1)), 9_400);
+    let offer = encode(&Message::SnapshotOffer {
+        term: 12,
+        position: LogPosition {
+            index: 50,
+            term: 10,
+        },
+    })
+    .unwrap();
+    let directed = Datagram {
+        destination,
+        bytes: &offer,
+    };
+    let multicast = Datagram {
+        destination: group,
+        bytes: &offer,
+    };
+    assert_eq!(sender.try_send(&[directed, multicast]).unwrap(), 1);
+    assert!(matches!(
+        sender.try_send(&[multicast]),
+        Err(Error::InvalidInput(_))
+    ));
+    assert_eq!(network.pending()[0].destination, destination);
+
+    let mut udp = UdpTransport::bind(localhost(0)).unwrap();
+    assert!(matches!(
+        udp.try_send(&[multicast]),
+        Err(Error::InvalidInput(_))
+    ));
 }
 
 #[test]

@@ -10,6 +10,7 @@
 pub mod bypass;
 pub mod protocol;
 mod simulated;
+mod snapshot;
 mod tcp;
 mod udp;
 
@@ -20,6 +21,10 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
+pub use snapshot::{
+    IncomingSnapshot, PendingSnapshot, SnapshotLimits, SnapshotListener, SnapshotReader,
+    SnapshotRequest, request_snapshot,
+};
 pub use tcp::TcpTransport;
 pub use udp::{DtlsGroup, DtlsUdp, UDP_ENCRYPTION_OVERHEAD, UdpTransport};
 
@@ -69,11 +74,6 @@ pub struct ReceivedDatagram {
 
 /// A nonblocking, message-oriented transport.
 pub trait DatagramTransport {
-    /// Extra bytes added to each datagram payload for UDP pacing.
-    fn datagram_overhead(&self) -> usize {
-        0
-    }
-
     /// Attempts to send an ordered prefix of the supplied datagrams.
     ///
     /// # Errors
@@ -113,10 +113,6 @@ pub trait DatagramTransport {
 }
 
 impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
-    fn datagram_overhead(&self) -> usize {
-        (**self).datagram_overhead()
-    }
-
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
         (**self).try_send(datagrams)
     }
@@ -136,4 +132,16 @@ fn validate_receive_limits(max_datagrams: usize, max_datagram_bytes: usize) -> R
         return Err(Error::InvalidInput("receive limits must be positive"));
     }
     Ok(())
+}
+
+fn directed_control_prefix<'a, 'b>(
+    datagrams: &'a [Datagram<'b>],
+) -> Result<&'a [Datagram<'b>], Error> {
+    match datagrams.iter().position(|datagram| {
+        datagram.destination.ip().is_multicast() && protocol::snapshot_offer_frame(datagram.bytes)
+    }) {
+        Some(0) => Err(Error::InvalidInput("snapshot offers must be directed")),
+        Some(index) => Ok(&datagrams[..index]),
+        None => Ok(datagrams),
+    }
 }

@@ -6,24 +6,25 @@ mod progress;
 mod receipt;
 mod recovery;
 mod replication;
+mod snapshot;
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    vec,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     vec::Vec,
 };
 use core::cell::Cell;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    Effect, Entry, Event, HardState, HistoryReadStats, LogHistory, LogIndex, Message, NodeId, Role,
-    Term,
+    Effect, Entry, Event, HardState, HistoryReadStats, LogHistory, LogIndex, LogPosition, Message,
+    NodeId, Role,
 };
 use election::PendingHardState;
 use log::LogState;
 use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
 
 pub use recovery::{RecoveryError, RecoveryScan};
+pub use snapshot::SnapshotPlan;
 
 #[derive(Debug)]
 enum RoleState {
@@ -170,76 +171,97 @@ impl Node {
     }
 
     pub fn step(&mut self, event: Event) -> Vec<Effect> {
-        if let Some(error) = &*self.log.history_error.borrow() {
-            return vec![Effect::HistoryReadFailed(error.clone())];
+        let mut effects = VecDeque::new();
+        self.step_into(event, &mut effects);
+        effects.into()
+    }
+
+    /// Append this step's effects to a caller-owned queue.
+    pub fn step_into(&mut self, event: Event, effects: &mut VecDeque<Effect>) {
+        let start = effects.len();
+        if self.check_history(start, effects) {
+            return;
         }
-        let effects = match (&self.pending_write, event) {
+        match (&self.pending_write, event) {
             (_, Event::ApplicationCompleted(index)) => self.application_completed(index),
+            (_, Event::ResumeApplication) => self.request_apply(effects),
             (Some(PendingWrite::ReplaceSuffix(_)), Event::LogSuffixReplaced(revision)) => {
-                self.log_suffix_replaced(revision)
+                self.log_suffix_replaced(revision, effects);
             }
             (Some(PendingWrite::HardState(_)), Event::HardStatePersisted(state)) => {
-                self.hard_state_persisted(state)
+                self.hard_state_persisted(state, effects);
             }
             (Some(PendingWrite::HardState(_)), Event::LogDurable { revision, through }) => {
                 self.record_durable(revision, through);
-                Vec::new()
             }
             // A cut changes the meaning of log indexes. An ordinary append
             // completion cannot be used as evidence of replacement durability.
-            (Some(_), _) | (None, Event::HardStatePersisted(_) | Event::LogSuffixReplaced(_)) => {
-                Vec::new()
-            }
-            (None, Event::Campaign | Event::ElectionTimeout) => self.start_campaign(),
-            (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(true),
-            (None, Event::HeartbeatKeepalive) => self.heartbeat_timeout(false),
-            (None, Event::ReportAppendProgress) => self.report_append_progress(),
-            (None, Event::FlushRepairs) => self.flush_append_repairs(),
-            (None, Event::Received { from, message }) => self.receive(from, message),
+            (Some(_), _) | (None, Event::HardStatePersisted(_) | Event::LogSuffixReplaced(_)) => {}
+            (None, Event::Campaign | Event::ElectionTimeout) => self.start_campaign(effects),
+            (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(effects),
+            (None, Event::ReportAppendProgress) => self.report_append_progress(effects),
+            (None, Event::FlushRepairs) => self.flush_append_repairs(effects),
+            (None, Event::Received { from, message }) => self.receive(from, message, effects),
             (None, Event::LogSubmitted { revision, through }) => {
-                self.log_submitted(revision, through)
+                self.log_submitted(revision, through, effects);
             }
-            (None, Event::LogDurable { revision, through }) => self.log_durable(revision, through),
-        };
-        self.check_history(effects)
-    }
-
-    fn check_history(&self, effects: Vec<Effect>) -> Vec<Effect> {
-        if let Some(error) = &*self.log.history_error.borrow() {
-            return vec![Effect::HistoryReadFailed(error.clone())];
+            (None, Event::LogDurable { revision, through }) => {
+                self.log_durable(revision, through, effects);
+            }
         }
-        effects
+        self.check_history(start, effects);
     }
 
-    fn receive(&mut self, from: NodeId, message: Message) -> Vec<Effect> {
+    fn check_history(&self, start: usize, effects: &mut VecDeque<Effect>) -> bool {
+        if let Some(error) = &*self.log.history_error.borrow() {
+            effects.truncate(start);
+            effects.push_back(Effect::HistoryReadFailed(error.clone()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn receive(&mut self, from: NodeId, message: Message, effects: &mut VecDeque<Effect>) {
         if from == self.id || !self.voters.contains(&from) {
-            return Vec::new();
+            return;
         }
         match message {
             Message::RequestVote {
                 term,
                 last_log_index,
                 last_log_term,
-            } => self.request_vote(from, term, last_log_index, last_log_term),
+            } => self.request_vote(from, term, last_log_index, last_log_term, effects),
             Message::VoteResponse { term, granted } => {
-                self.handle_vote_response(from, term, granted)
+                self.handle_vote_response(from, term, granted, effects);
             }
             message @ Message::AppendEntries { term, .. } => {
-                self.append_entries(from, term, message)
+                self.append_entries(from, term, message, effects);
             }
             Message::AppendResponse {
                 term,
                 accepted,
                 match_index,
                 retry_index,
-            } => self.append_response(from, term, accepted, match_index, retry_index),
+            } => self.append_response(from, term, accepted, match_index, retry_index, effects),
             Message::AppendReceipt { term, through } => self.append_receipt(from, term, through),
-            Message::AppendProbe { term, through } => self.append_probe(from, term, through),
+            Message::AppendProbe { term, through } => {
+                self.append_probe(from, term, through, effects);
+            }
             Message::AppendGap {
                 term,
                 first,
                 through,
-            } => self.repair_append_gap(from, term, first, through),
+            } => self.repair_append_gap(from, term, first, through, effects),
+            Message::SnapshotOffer { term, position } => {
+                if self.accepts_snapshot(from, term, position) {
+                    effects.push_back(Effect::ReceiveSnapshot {
+                        leader: from,
+                        term,
+                        position,
+                    });
+                }
+            }
         }
     }
 
@@ -248,14 +270,13 @@ impl Node {
         self.log
             .entries
             .last()
-            .map_or(self.log.base, |entry| entry.index)
+            .map_or(self.log.hot_base, |entry| entry.index)
     }
 
-    pub(super) fn last_durable_position(&self) -> (Term, LogIndex) {
-        (
-            self.log.term_at(self.log.durable_index).unwrap_or(0),
-            self.log.durable_index,
-        )
+    /// The last compacted position. Genesis means the log is retained in full.
+    #[must_use]
+    pub fn retained_floor(&self) -> LogPosition {
+        self.log.anchor.position
     }
 
     pub(super) fn other_voters(&self) -> impl Iterator<Item = NodeId> + '_ {

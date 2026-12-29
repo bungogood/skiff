@@ -1,7 +1,7 @@
 use crate::runtime::RuntimeError;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use lz4_flex::block::{
-    CompressTable, compress_into_with_table, decompress, get_maximum_output_size,
+    CompressTable, compress_into_with_table, decompress_into, get_maximum_output_size,
 };
 
 const MAGIC: &[u8; 3] = b"SP1";
@@ -65,9 +65,10 @@ pub(crate) const fn max_command_bytes(max_payload: usize) -> usize {
     }
 }
 
-/// Decode one command, borrowing the body directly for a raw block.
+/// Borrow a raw command or expand one compressed block into reusable scratch.
 pub(crate) fn with_command<R>(
     block: &[u8],
+    scratch: &mut Vec<u8>,
     apply: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, RuntimeError> {
     let invalid = || RuntimeError::new("invalid single-command payload block");
@@ -78,12 +79,14 @@ pub(crate) fn with_command<R>(
     if !(LENGTH_BYTES..=MAX_EXPANDED_BYTES).contains(&size) {
         return Err(invalid());
     }
-    let expanded;
     let mut body = match *codec {
         RAW if body.len() == size => body,
         LZ4 if !body.is_empty() && body.len() < size => {
-            expanded = decompress(body, size).map_err(|_| invalid())?;
-            expanded.as_slice()
+            scratch.resize(size, 0);
+            if decompress_into(body, scratch).map_err(|_| invalid())? != size {
+                return Err(invalid());
+            }
+            scratch.as_slice()
         }
         _ => return Err(invalid()),
     };
@@ -117,16 +120,18 @@ mod tests {
 
     #[test]
     fn rejects_raw_blocks_with_invalid_command_boundaries() {
-        assert!(with_command(b"SP1\0\0\x01\0\x03\0\x02x", |_| ()).is_err());
-        assert!(with_command(b"SP1\0\0\x01\0\x03\0\0x", |_| ()).is_err());
+        let mut scratch = Vec::new();
+        assert!(with_command(b"SP1\0\0\x01\0\x03\0\x02x", &mut scratch, |_| ()).is_err());
+        assert!(with_command(b"SP1\0\0\x01\0\x03\0\0x", &mut scratch, |_| ()).is_err());
     }
 
     #[test]
     fn command_encoding_preserves_layout_and_borrows_raw_bytes() {
         let mut encoder = CommandEncoder::new();
+        let mut scratch = Vec::new();
         let raw = encoder.encode(b"raw");
         assert_eq!(raw[3], RAW);
-        with_command(&raw, |command| {
+        with_command(&raw, &mut scratch, |command| {
             assert_eq!(command, b"raw");
             assert_eq!(
                 command.as_ptr(),
@@ -134,17 +139,27 @@ mod tests {
             );
         })
         .unwrap();
+        assert_eq!(scratch.capacity(), 0);
 
         let original = [b'z'; 256];
         let compressed = encoder.encode(&original);
         assert_eq!(compressed[3], LZ4);
-        with_command(&compressed, |command| assert_eq!(command, original)).unwrap();
+        with_command(&compressed, &mut scratch, |command| {
+            assert_eq!(command, original);
+        })
+        .unwrap();
+        let storage = scratch.as_ptr();
+        with_command(&compressed, &mut scratch, |command| {
+            assert_eq!(command, original);
+            assert_eq!(command.as_ptr(), storage.wrapping_add(LENGTH_BYTES));
+        })
+        .unwrap();
     }
 
     #[test]
     fn embedded_commands_reject_legacy_multi_command_blocks() {
         let legacy = Bytes::from_static(b"SP1\0\0\x02\0\x06\0\x01a\0\x01b");
-        assert!(with_command(&legacy, |_| ()).is_err());
+        assert!(with_command(&legacy, &mut Vec::new(), |_| ()).is_err());
     }
 
     #[test]
@@ -167,6 +182,7 @@ mod tests {
         });
         let commands = compressible.chain(noisy).collect::<Vec<_>>();
         let mut encoder = CommandEncoder::new();
+        let mut scratch = Vec::new();
         for (previous, command) in (0..).zip(commands) {
             assert!(command.len() <= max_command);
             let block = encoder.encode(&command);
@@ -192,7 +208,10 @@ mod tests {
                 panic!("expected one append");
             };
             assert_eq!(entry.command, block);
-            with_command(&entry.command, |decoded| assert_eq!(decoded, command)).unwrap();
+            with_command(&entry.command, &mut scratch, |decoded| {
+                assert_eq!(decoded, command);
+            })
+            .unwrap();
         }
     }
 }
