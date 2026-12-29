@@ -22,8 +22,8 @@ use bytes::Bytes;
 
 pub use simulated::{PendingDatagram, SimulatedNetwork, SimulatedTransport};
 pub use snapshot::{
-    IncomingSnapshot, PendingSnapshot, SnapshotLimits, SnapshotListener, SnapshotReader,
-    SnapshotRequest, request_snapshot,
+    IncomingSnapshot, SnapshotLimits, SnapshotListener, SnapshotReader, SnapshotRequest,
+    request_snapshot,
 };
 pub use tcp::TcpTransport;
 pub use udp::{DtlsGroup, DtlsUdp, UDP_ENCRYPTION_OVERHEAD, UdpTransport};

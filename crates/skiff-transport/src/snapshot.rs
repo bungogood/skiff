@@ -97,54 +97,37 @@ impl SnapshotListener {
         self.0.local_addr()
     }
 
-    /// Accepts one connection, without reading or waiting for a request.
+    /// Polls for a connection, then reads the request on the calling worker.
+    /// An empty listener returns immediately; an accepted connection is read
+    /// under the configured deadlines.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid limits or a failed accept.
-    pub fn try_accept(&self, limits: SnapshotLimits) -> io::Result<Option<PendingSnapshot>> {
+    /// Returns an error for invalid limits, a malformed request, or failed I/O.
+    pub fn try_request(&self, limits: SnapshotLimits) -> io::Result<Option<IncomingSnapshot>> {
         let deadline = limits.deadline()?;
-        match self.0.accept() {
-            Ok((stream, peer)) => Ok(Some(PendingSnapshot {
-                connection: Connection {
-                    stream,
-                    limits,
-                    deadline,
-                },
-                peer,
-            })),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-/// An accepted snapshot connection awaiting a request header.
-#[derive(Debug)]
-pub struct PendingSnapshot {
-    connection: Connection,
-    peer: SocketAddr,
-}
-
-impl PendingSnapshot {
-    /// Reads one request on a blocking worker.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an invalid header, timeout, or connection failure.
-    pub fn read_request(mut self) -> io::Result<IncomingSnapshot> {
-        self.connection.stream.set_nonblocking(false)?;
+        let (stream, peer) = match self.0.accept() {
+            Ok(connection) => connection,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        stream.set_nonblocking(false)?;
+        let mut connection = Connection {
+            stream,
+            limits,
+            deadline,
+        };
         let mut header = [0; REQUEST_BYTES];
-        self.connection.read_exact(&mut header)?;
+        connection.read_exact(&mut header)?;
         let (magic, fields) = header.split_at(REQUEST_MAGIC.len());
         if magic != REQUEST_MAGIC {
             return Err(invalid_data("invalid snapshot request header"));
         }
-        Ok(IncomingSnapshot {
-            connection: self.connection,
-            peer: self.peer,
+        Ok(Some(IncomingSnapshot {
+            connection,
+            peer,
             request: SnapshotRequest::decode(fields),
-        })
+        }))
     }
 }
 
@@ -265,36 +248,21 @@ pub fn request_snapshot(
 
     Ok(SnapshotReader {
         connection,
-        length,
         remaining: length,
-        checksum: Some(crc32c(&response)),
-        verified: false,
+        checksum: crc32c(&response),
     })
 }
 
-/// A reader limited to the advertised snapshot body. Stage bytes until `finish` succeeds.
+/// A reader limited to the advertised snapshot body. EOF only marks the body
+/// boundary; call [`Self::finish`] before using the staged bytes.
 #[derive(Debug)]
 pub struct SnapshotReader {
     connection: Connection,
-    length: u64,
     remaining: u64,
-    checksum: Option<u32>,
-    verified: bool,
+    checksum: u32,
 }
 
 impl SnapshotReader {
-    /// Returns the total advertised body length, bounded by the configured byte limit.
-    #[must_use]
-    pub fn len(&self) -> u64 {
-        self.length
-    }
-
-    /// Returns whether the body is zero bytes long.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.length == 0
-    }
-
     /// Verifies the CRC32C trailer and exact end of the transfer after reading the body.
     ///
     /// # Errors
@@ -307,35 +275,18 @@ impl SnapshotReader {
                 "snapshot body not consumed",
             ));
         }
-        self.verify_end()
-    }
-
-    fn verify_end(&mut self) -> io::Result<()> {
-        if self.verified {
-            return Ok(());
-        }
-        let checksum = self
-            .checksum
-            .take()
-            .ok_or_else(|| invalid_data("invalid snapshot trailer"))?;
         let mut trailer = [0; size_of::<u32>()];
         self.connection.read_exact(&mut trailer)?;
-        if u32::from_be_bytes(trailer) != checksum {
+        if u32::from_be_bytes(trailer) != self.checksum {
             return Err(invalid_data("snapshot checksum mismatch"));
         }
-        self.connection.expect_eof()?;
-        self.verified = true;
-        Ok(())
+        self.connection.expect_eof()
     }
 }
 
 impl Read for SnapshotReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            self.verify_end()?;
+        if buffer.is_empty() || self.remaining == 0 {
             return Ok(0);
         }
         let limit = bounded_len(self.remaining, buffer.len());
@@ -344,9 +295,7 @@ impl Read for SnapshotReader {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.remaining -= count as u64;
-        self.checksum = self
-            .checksum
-            .map(|checksum| crc32c_append(checksum, &buffer[..count]));
+        self.checksum = crc32c_append(self.checksum, &buffer[..count]);
         Ok(count)
     }
 }
@@ -434,11 +383,11 @@ mod tests {
         overall_timeout: Duration::from_secs(3),
     };
 
-    fn accept(listener: &SnapshotListener, limits: SnapshotLimits) -> PendingSnapshot {
+    fn accept(listener: &SnapshotListener, limits: SnapshotLimits) -> IncomingSnapshot {
         let deadline = Instant::now() + limits.overall_timeout;
         loop {
-            if let Some(pending) = listener.try_accept(limits).unwrap() {
-                return pending;
+            if let Some(incoming) = listener.try_request(limits).unwrap() {
+                return incoming;
             }
             assert!(Instant::now() < deadline, "connection was not accepted");
             thread::sleep(Duration::from_millis(1));
@@ -448,18 +397,17 @@ mod tests {
     #[test]
     fn transfers_a_snapshot_larger_than_the_copy_buffer() {
         let listener = SnapshotListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        assert!(listener.try_accept(LIMITS).unwrap().is_none());
+        assert!(listener.try_request(LIMITS).unwrap().is_none());
         let address = listener.local_addr().unwrap();
         let data = vec![42; COPY_BYTES * 2 + 1];
         thread::scope(|scope| {
             let serve = scope.spawn(|| {
-                let incoming = accept(&listener, LIMITS).read_request().unwrap();
+                let incoming = accept(&listener, LIMITS);
                 assert_eq!(incoming.request(), REQUEST);
                 assert_eq!(incoming.peer_addr().ip(), address.ip());
                 incoming.send(data.len() as u64, data.as_slice()).unwrap();
             });
             let mut reader = request_snapshot(address, REQUEST, LIMITS).unwrap();
-            assert_eq!(reader.len(), data.len() as u64);
             let mut received = vec![0; data.len()];
             reader.read_exact(&mut received).unwrap();
             reader.finish().unwrap();
@@ -476,14 +424,15 @@ mod tests {
             thread::scope(|scope| {
                 let serve = scope.spawn(|| {
                     accept(&listener, LIMITS)
-                        .read_request()
-                        .unwrap()
                         .send(length, &b"abc"[..])
                         .unwrap_err()
                 });
                 let mut reader = request_snapshot(address, REQUEST, LIMITS).unwrap();
                 assert_eq!(
-                    reader.read_to_end(&mut Vec::new()).unwrap_err().kind(),
+                    io::copy(&mut reader, &mut io::sink())
+                        .and_then(|_| reader.finish())
+                        .unwrap_err()
+                        .kind(),
                     io::ErrorKind::UnexpectedEof
                 );
                 let expected = if length == 2 {
@@ -575,9 +524,8 @@ mod tests {
             io_timeout: Duration::from_millis(30),
             ..LIMITS
         };
-        let pending = accept(&listener, limits);
         assert_eq!(
-            pending.read_request().unwrap_err().kind(),
+            listener.try_request(limits).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
     }
@@ -592,18 +540,16 @@ mod tests {
             io_timeout: Duration::from_millis(50),
             ..LIMITS
         };
-        let pending = accept(&listener, limits);
-        socket2::SockRef::from(&pending.connection.stream)
-            .set_send_buffer_size(COPY_BYTES)
-            .unwrap();
         let mut request = [0; REQUEST_BYTES];
         request[..4].copy_from_slice(REQUEST_MAGIC);
         REQUEST.encode(&mut request[4..]);
         client.write_all(&request).unwrap();
+        let incoming = accept(&listener, limits);
+        socket2::SockRef::from(&incoming.connection.stream)
+            .set_send_buffer_size(COPY_BYTES)
+            .unwrap();
         assert_eq!(
-            pending
-                .read_request()
-                .unwrap()
+            incoming
                 .send(length, io::repeat(0).take(length))
                 .unwrap_err()
                 .kind(),

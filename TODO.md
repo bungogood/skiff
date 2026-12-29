@@ -4,8 +4,7 @@
 
 `1.0.0-rc.1` targets a fixed-membership, disk-backed Raft library. Applications
 own command encoding, deterministic apply, replies, and metrics export.
-Upgrade voters together for wire v9. The WAL record format is unchanged;
-older development directories are unsupported.
+Wire v11 requires freshly bootstrapped voter directories.
 
 ### 1. Fix the contracts and make the code reviewable
 

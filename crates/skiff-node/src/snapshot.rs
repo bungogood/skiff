@@ -428,11 +428,8 @@ fn serve_snapshots(
     binding: &[u8],
 ) {
     while !stop.load(Ordering::Relaxed) {
-        let Ok(Some(pending)) = listener.try_accept(limits) else {
+        let Ok(Some(incoming)) = listener.try_request(limits) else {
             thread::park_timeout(Duration::from_millis(10));
-            continue;
-        };
-        let Ok(incoming) = pending.read_request() else {
             continue;
         };
         let request = incoming.request();
