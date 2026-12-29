@@ -180,7 +180,13 @@ fn initialize(directory: &Path, path: &Path) -> Result<(), Error> {
 }
 
 pub(crate) fn validate_transition(previous: HardState, next: HardState) -> Result<(), Error> {
-    let detail = if next.voted_for == Some(0) {
+    transition_violation(previous, next)
+        .map_or(Ok(()), |detail| Err(Error::InvalidHardState(detail)))
+}
+
+// Keep the transition check independent of filesystem errors for Lean extraction.
+fn transition_violation(previous: HardState, next: HardState) -> Option<&'static str> {
+    Some(if matches!(next.voted_for, Some(0)) {
         "voted-for node ID cannot be zero"
     } else if next.current_term == 0 && next.voted_for.is_some() {
         "term zero cannot contain a vote"
@@ -192,12 +198,11 @@ pub(crate) fn validate_transition(previous: HardState, next: HardState) -> Resul
                 "vote cannot change within the same term"
             }
             (Some(_), None) => "vote cannot be cleared within the same term",
-            _ => return Ok(()),
+            _ => return None,
         }
     } else {
-        return Ok(());
-    };
-    Err(Error::InvalidHardState(detail))
+        return None;
+    })
 }
 
 fn encode_slot(number: u64, state: HardState) -> [u8; SLOT_BYTES] {
