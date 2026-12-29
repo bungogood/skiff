@@ -173,7 +173,7 @@ fn shorten_segment(directory: &Path, header: SegmentHeader) -> Result<File, Erro
         ));
     }
     if !already_cut {
-        segment::write_header(&mut file, header)?;
+        segment::write_header(&file, header)?;
     }
     file.sync_data()?;
     Ok(file)

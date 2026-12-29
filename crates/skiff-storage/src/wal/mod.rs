@@ -569,8 +569,13 @@ impl SegmentedWal {
     }
 
     fn checkpoint_active(&mut self) -> Result<(), Error> {
+        // Activation and the last successful checkpoint already persisted
+        // this boundary. Rotation may reach here with no pending records.
+        if self.active.write_offset == self.batch_start {
+            return Ok(());
+        }
         let header = self.next_checkpoint_header()?;
-        segment::write_header(&mut self.active.file, header)?;
+        segment::write_header(&self.active.file, header)?;
         let sync_ns = sync_with_timing(&self.active.file)?;
         self.active.generation = header.generation;
         self.durable_index = self.last_index;
@@ -1123,7 +1128,7 @@ mod tests {
     // Materialize a crash image in which the new header reached storage.
     // The test controls which bytes of the batch reached storage with it.
     fn persist_image_header(wal: &mut SegmentedWal, header: SegmentHeader) {
-        segment::write_header(&mut wal.active.file, header).unwrap();
+        segment::write_header(&wal.active.file, header).unwrap();
         wal.active.file.sync_data().unwrap();
     }
 
@@ -1194,6 +1199,9 @@ mod tests {
             let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
             wal.append_batch(&prefix).unwrap();
             wal.sync().unwrap();
+            let generation = wal.active.generation;
+            assert_eq!(wal.sync().unwrap(), prefix[0].index);
+            assert_eq!(wal.active.generation, generation);
             assert_eq!(wal.active.generation, 1);
 
             wal.append_batch(&batch).unwrap();

@@ -1,5 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,6 +33,19 @@ pub(crate) fn sync_with_timing(file: &File) -> io::Result<u64> {
     let started = Instant::now();
     file.sync_data()?;
     Ok(duration_ns(started))
+}
+
+pub(crate) fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    return file.write_all_at(bytes, offset);
+    #[cfg(not(unix))]
+    {
+        let _ = (file, bytes, offset);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "storage pwrite requires Unix",
+        ))
+    }
 }
 
 pub(crate) fn duration_ns(started: Instant) -> u64 {

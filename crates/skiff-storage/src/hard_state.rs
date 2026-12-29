@@ -3,14 +3,11 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-
 use crc32c::crc32c;
 use skiff_core::HardState;
 
 use crate::Error;
-use crate::fs::{lock_directory, sync_directory};
+use crate::fs::{lock_directory, sync_directory, write_at};
 
 const FILE_NAME: &str = "hard-state";
 const PREP_FILE_NAME: &str = "hard-state.prep";
@@ -134,9 +131,9 @@ impl HardStateStore {
         let first_slot = 1 - self.generation.slot;
         let second_slot = self.generation.slot;
         let bytes = encode_slot(number, next);
-        let result = write_slot(&self.file, first_slot, &bytes)
+        let result = write_at(&self.file, &bytes, (first_slot * SLOT_BYTES) as u64)
             .and_then(|()| self.file.sync_data())
-            .and_then(|()| write_slot(&self.file, second_slot, &bytes))
+            .and_then(|()| write_at(&self.file, &bytes, (second_slot * SLOT_BYTES) as u64))
             .and_then(|()| self.file.sync_data());
         if let Err(error) = result {
             self.poisoned = true;
@@ -270,19 +267,6 @@ fn decode_slot(slot: usize, bytes: &[u8]) -> Option<Generation> {
             voted_for,
         },
     })
-}
-
-fn write_slot(file: &File, slot: usize, bytes: &[u8; SLOT_BYTES]) -> std::io::Result<()> {
-    #[cfg(unix)]
-    return file.write_all_at(bytes, (slot * SLOT_BYTES) as u64);
-    #[cfg(not(unix))]
-    {
-        let _ = (file, slot, bytes);
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "hard-state pwrite requires Unix",
-        ))
-    }
 }
 
 fn read_u32(bytes: &[u8]) -> u32 {

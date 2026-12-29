@@ -6,7 +6,7 @@ use crc32c::crc32c_append;
 use skiff_core::LogIndex;
 
 use crate::Error;
-use crate::fs::{preallocate, sync_directory};
+use crate::fs::{preallocate, sync_directory, write_at};
 
 use super::format::{
     HEADER_SLOT_BYTES, MIN_RECORD_BYTES, Record, SEGMENT_HEADER_BYTES, SEGMENT_HEADER_LEN,
@@ -33,9 +33,8 @@ impl ActiveSegment {
         }
     }
 
-    pub(super) fn write_records(&mut self, records: &[u8]) -> std::io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.write_offset))?;
-        self.file.write_all(records)
+    pub(super) fn write_records(&self, records: &[u8]) -> std::io::Result<()> {
+        write_at(&self.file, records, self.write_offset)
     }
 }
 
@@ -66,7 +65,7 @@ pub(super) fn prepare(directory: &Path, capacity: u64, id: u64) -> Result<Prepar
 }
 
 pub(super) fn activate(
-    mut prepared: PreparedSegment,
+    prepared: PreparedSegment,
     directory: &Path,
     first_index: LogIndex,
     capacity: u64,
@@ -81,7 +80,7 @@ pub(super) fn activate(
         batch_start: SEGMENT_HEADER_BYTES,
         batch_crc: 0,
     };
-    write_header(&mut prepared.file, header)?;
+    write_header(&prepared.file, header)?;
     prepared.file.sync_data()?;
     let path = path(directory, prepared.id);
     fs::rename(&prepared.path, &path)?;
@@ -89,11 +88,12 @@ pub(super) fn activate(
     Ok(ActiveSegment::new(prepared.file, header))
 }
 
-pub(super) fn write_header(file: &mut File, header: SegmentHeader) -> std::io::Result<()> {
-    file.seek(SeekFrom::Start(
+pub(super) fn write_header(file: &File, header: SegmentHeader) -> std::io::Result<()> {
+    write_at(
+        file,
+        &encode_header_slot(header),
         header.generation % 2 * HEADER_SLOT_BYTES as u64,
-    ))?;
-    file.write_all(&encode_header_slot(header))
+    )
 }
 
 pub(super) fn recover<T>(
