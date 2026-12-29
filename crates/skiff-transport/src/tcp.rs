@@ -1,13 +1,14 @@
 mod tls;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, BufRead, IoSlice, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use rustls::{ClientConnection, ServerConnection, Stream};
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use tls::Tls;
 
 use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
@@ -16,6 +17,7 @@ const HELLO_MAGIC: [u8; 4] = *b"SKTC";
 const HELLO_BYTES: usize = 6;
 const QUEUE_FRAMES: usize = 1024;
 const QUEUE_BYTES: usize = 1024 * 1024;
+const RECEIVE_BUFFER_BYTES: usize = 8 * 1024;
 const IO_BUDGET: usize = 64;
 const RETRY_DELAY: Duration = Duration::from_millis(25);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -377,7 +379,8 @@ struct Incoming {
     source: SocketAddr,
     peer: Option<SocketAddr>,
     header: [u8; HELLO_BYTES],
-    frame: Option<Vec<u8>>,
+    buffer: BytesMut,
+    frame_len: usize,
     offset: usize,
     deadline: Instant,
 }
@@ -395,7 +398,8 @@ impl Incoming {
             source,
             peer: None,
             header: [0; HELLO_BYTES],
-            frame: None,
+            buffer: BytesMut::new(),
+            frame_len: 0,
             offset: 0,
             deadline: now + HANDSHAKE_TIMEOUT,
         }
@@ -408,7 +412,12 @@ impl Incoming {
         security: Option<&Tls>,
     ) -> io::Result<Option<ReceivedDatagram>> {
         if self.peer.is_none() {
-            if !self.read_header(HELLO_BYTES)? {
+            if !read_available(
+                &mut self.stream,
+                self.tls.as_deref_mut(),
+                &mut self.header,
+                &mut self.offset,
+            )? {
                 return Ok(None);
             }
             let mut peer = self.source;
@@ -425,63 +434,45 @@ impl Incoming {
             self.peer = Some(peer);
             self.offset = 0;
         }
-        if self.frame.is_none() {
-            if !self.read_header(2)? {
+        if self.frame_len == 0 {
+            if !read_available(
+                &mut self.stream,
+                self.tls.as_deref_mut(),
+                &mut self.header[..2],
+                &mut self.offset,
+            )? {
                 return Ok(None);
             }
             let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
             if length == 0 || length > max_bytes {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
-            self.frame = Some(Vec::with_capacity(length));
+            // Only the unused tail stays writable. Reclaim the allocation if
+            // prior frames have been dropped; otherwise they retain their bytes.
+            if self.buffer.len() < length {
+                self.buffer.clear();
+                self.buffer.resize(length.max(RECEIVE_BUFFER_BYTES), 0);
+            }
+            self.frame_len = length;
             self.offset = 0;
         }
-        let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
-        let frame = self.frame.as_mut().expect("read the frame length");
-        if let Some(tls) = &mut self.tls {
-            let mut encrypted = Stream::new(tls.as_mut(), &mut self.stream);
-            while frame.len() < length {
-                let available = match encrypted.fill_buf() {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    result => result?,
-                };
-                if available.is_empty() {
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
-                }
-                let take = available.len().min(length - frame.len());
-                frame.extend_from_slice(&available[..take]);
-                encrypted.consume(take);
-            }
-        } else {
-            let socket = SockRef::from(&self.stream);
-            while frame.len() < length {
-                let filled = frame.len();
-                let received =
-                    read_some(|| socket.recv(&mut frame.spare_capacity_mut()[..length - filled]))?;
-                if received == 0 {
-                    return Ok(None);
-                }
-                // SAFETY: recv initialized this many bytes in the supplied spare
-                // capacity, bounded by the remaining length of this frame.
-                unsafe { frame.set_len(filled + received) };
-            }
+        if !read_available(
+            &mut self.stream,
+            self.tls.as_deref_mut(),
+            &mut self.buffer[..self.frame_len],
+            &mut self.offset,
+        )? {
+            return Ok(None);
         }
+        self.offset = 0;
         Ok(Some(ReceivedDatagram {
             source: self.peer.expect("handshake completed"),
-            bytes: self.frame.take().expect("complete frame").into(),
+            bytes: self
+                .buffer
+                .split_to(std::mem::take(&mut self.frame_len))
+                .freeze(),
             truncated: false,
         }))
-    }
-
-    fn read_header(&mut self, length: usize) -> io::Result<bool> {
-        let target = &mut self.header[..length];
-        if let Some(tls) = &mut self.tls {
-            let mut encrypted = Stream::new(tls.as_mut(), &mut self.stream);
-            read_available(&mut encrypted, target, &mut self.offset)
-        } else {
-            read_available(&mut self.stream, target, &mut self.offset)
-        }
     }
 }
 
@@ -511,27 +502,26 @@ fn ignore_pending(result: io::Result<()>) -> io::Result<()> {
 }
 
 fn read_available(
-    stream: &mut impl Read,
+    stream: &mut TcpStream,
+    tls: Option<&mut ServerConnection>,
     target: &mut [u8],
     offset: &mut usize,
 ) -> io::Result<bool> {
+    let mut encrypted;
+    let reader: &mut dyn Read = if let Some(tls) = tls {
+        encrypted = Stream::new(tls, stream);
+        &mut encrypted
+    } else {
+        stream
+    };
     while *offset < target.len() {
-        let received = read_some(|| stream.read(&mut target[*offset..]))?;
-        if received == 0 {
-            return Ok(false);
+        match reader.read(&mut target[*offset..]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(received) => *offset += received,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) => return Err(error),
         }
-        *offset += received;
     }
     Ok(true)
-}
-
-fn read_some(mut read: impl FnMut() -> io::Result<usize>) -> io::Result<usize> {
-    loop {
-        match read() {
-            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(0),
-            result => return result,
-        }
-    }
 }

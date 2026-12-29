@@ -4,7 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use skiff_transport::{
-    Datagram, DatagramTransport, Error, Frame, SimulatedNetwork, TcpTransport, UdpTransport,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SimulatedNetwork, TcpTransport,
+    UdpTransport,
 };
 
 #[test]
@@ -19,11 +20,19 @@ fn tcp_retains_frames_across_partial_reads_and_reconnects() {
     stream.write_all(b"\0\x05ab").unwrap();
     assert!(receiver.try_receive(4, 64).is_err());
     stream.write_all(b"cde\0\x01f").unwrap();
-    let frames = wait_for_tcp(&mut receiver, 2);
+    let [first, second] = wait_for_tcp(&mut receiver, 2).try_into().unwrap();
     assert_eq!(
-        frames,
-        [(source, b"abcde".to_vec()), (source, b"f".to_vec())]
+        first.bytes.as_ref().as_ptr_range().end,
+        second.bytes.as_ptr()
     );
+
+    // Force a buffer refill while both slices remain in use.
+    let large = [0x42; 16 * 1024];
+    let length = u16::try_from(large.len()).unwrap();
+    stream.write_all(&length.to_be_bytes()).unwrap();
+    stream.write_all(&large).unwrap();
+    let [refill] = wait_for_tcp(&mut receiver, 1).try_into().unwrap();
+    assert_eq!(refill.bytes.as_ref(), large);
 
     stream.write_all(b"\0\x06pa").unwrap();
     drop(stream);
@@ -31,7 +40,16 @@ fn tcp_retains_frames_across_partial_reads_and_reconnects() {
     stream.write_all(b"SKTC").unwrap();
     stream.write_all(&source.port().to_be_bytes()).unwrap();
     stream.write_all(b"\0\x01g").unwrap();
-    assert_eq!(wait_for_tcp(&mut receiver, 1), [(source, b"g".to_vec())]);
+    let [reconnected] = wait_for_tcp(&mut receiver, 1).try_into().unwrap();
+    for (datagram, expected) in [
+        (first, b"abcde".as_slice()),
+        (second, b"f"),
+        (reconnected, b"g"),
+    ] {
+        assert_eq!(datagram.source, source);
+        assert_eq!(datagram.bytes.as_ref(), expected);
+        assert!(!datagram.truncated);
+    }
 }
 
 #[test]
@@ -77,15 +95,12 @@ fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
     }
 }
 
-fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<ReceivedDatagram> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut frames = Vec::new();
     while frames.len() < count {
-        match receiver.try_receive(count, 64) {
-            Ok(batch) => frames.extend(batch.into_iter().map(|frame| {
-                assert!(!frame.truncated);
-                (frame.source, frame.bytes.as_ref().to_vec())
-            })),
+        match receiver.try_receive(count, usize::from(u16::MAX)) {
+            Ok(batch) => frames.extend(batch),
             Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
             Err(error) => panic!("TCP receive failed: {error}"),
         }
