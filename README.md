@@ -1,42 +1,72 @@
 # Skiff
 
-**An embeddable Rust library for disk-backed Raft over UDP multicast.**
-Skiff replicates a log without making the leader send a separate copy of
-every batch to each follower.
+Skiff is an embeddable Rust Raft library for services that need a durable,
+ordered log across a fixed set of voters. On a multicast network, the leader
+sends each new batch once to the group. Followers acknowledge point-to-point,
+and a gap repair can target one follower or cover a range shared by several.
+UDP unicast and TCP are also supported.
 
-**1.0.0-rc.1** · Rust 1.101 · [MIT](LICENSE)
+## Run three voters locally
 
-## How it works
+With [rustup](https://rustup.rs/) on Linux or macOS, allow at least 3 GiB for
+the WALs and leave UDP ports `9401`–`9403` free. From the repository root:
 
-- **Send once, repair gaps.** The leader multicasts new entries and repairs
-  missing ranges. Followers send acknowledgments point-to-point. Unicast UDP
-  and TCP are available where multicast isn't.
-- **Commit after durable writes.** Replication can overlap the local
-  write-ahead log (WAL) sync. Receipts guide repair; only durable ACKs count
-  toward commit, and the leader must have synced the prefix itself.
-- **Keep the core small.** A deterministic `no_std` Raft core is separate from
-  disk and networking. Linux can receive multicast with AF_XDP or DPDK;
-  encrypted transport is available with DTLS for UDP or TLS for TCP.
+```sh
+cargo build --locked --release -p skiff-bench
+demo=$(mktemp -d)
+cp examples/distributed-kv/node-*.toml "$demo/"
+target/release/skiff-bench \
+  "$demo/node-1.toml" "$demo/node-2.toml" "$demo/node-3.toml" \
+  --operations 1000 --command-bytes 256 --operations-per-command 5
+```
 
-## Embed it or try it
+Look for `verified voters=3`. The ledger checks the exact operation order
+and payload on every voter. It reports user bytes/s through the last voter
+to finish applying and latency per blocking command. This is a local smoke
+test. For an interactive demo, try the
+[distributed key-value store](examples/distributed-kv/README.md) with `redis-cli`.
 
-Initialize a new voter once with `Voter::bootstrap`. Then use `Voter::start`
-with a `NodeConfig` and your application's `StateMachine`. Construct the
-config in Rust or load it from TOML.
-`Client::execute` returns the callback's result after commit and apply.
+## Embed a voter
 
-Run the [distributed KV example](examples/distributed-kv/README.md) with
-`redis-cli`, or use its request handler and deterministic apply callback as
-a starting point for your application. The [ledger benchmark](examples/benchmarks/README.md)
-uses the same public API.
+Use `skiff-node` from Git. Rust 1.101 is required.
 
-## What’s verified
+```sh
+cargo add --git https://github.com/bungogood/skiff.git --rev 9d098ef9e6659e09c13e6e8d02c1fb281099d64e skiff-node
+```
 
-Lean checks selected Rust contracts for commit, durable ACKs, voting, and
-suffix replacement. Full leader completeness is still open. Two Chicago disk
-voters applied the same encrypted workload over kernel UDP, AF_XDP copy, and
-DPDK AF_XDP copy; hardware zero-copy is still unmeasured in Skiff.
+Your application encodes commands and implements `StateMachine` for
+deterministic apply and typed replies. Bootstrap each voter once with
+`Voter::bootstrap`, then use
+`Voter::start` for both the first run and restarts. `Client::execute` returns
+after durable quorum commit and local apply. A timeout can leave the outcome
+unknown; an application retry needs to be safe to repeat.
+See the [counter example and API](crates/skiff-node/src/lib.rs) and
+[voter configuration](docs/RUST_ARCHITECTURE.md#node-configuration).
 
-[Architecture and proof scope](docs/RUST_ARCHITECTURE.md#lean-verification) ·
-[Application benchmark](examples/benchmarks/README.md#application-benchmark) ·
-[Bypass setup and results](docs/KERNEL_BYPASS.md)
+## Design and scope
+
+- **Replication overlaps disk I/O.** The leader can send an append while its
+  WAL sync runs. Commit still requires a durable quorum, including the
+  leader's own synced prefix, and follows Raft's current-term rule.
+- **One deterministic Raft core.** `skiff-core` is `no_std` with `alloc`.
+  The node runtime handles timers, transport, disk writes, and application
+  callbacks. Cold replay reads the WAL in bounded batches.
+- **Application-owned snapshots.** `SnapshotStateMachine` defines capture
+  and restore. Local checkpoints retain the full WAL by default. On a trusted
+  private network, plain TCP or UDP unicast voters can enable online snapshot
+  installation and reclaim old WAL segments.
+- **Pre-1.0 scope.** Membership is fixed. Wire v12 requires freshly
+  bootstrapped voter directories; there is no mixed-version upgrade path.
+
+## Verification and benchmarks
+
+The fault harness tests loss, repair, and persistence failures. Lean checks
+selected contracts against extracted Rust and models WAL and snapshot
+publication. The full link from reachable Rust executions to those proofs
+remains open. The [benchmark guide](examples/benchmarks/README.md) explains
+how to reproduce the local ledger test; the [measurement plan](TODO.md#3-produce-publishable-performance-evidence)
+defines what qualifies as a published result.
+
+[Architecture](docs/RUST_ARCHITECTURE.md) · [Snapshot setup](docs/SNAPSHOTS.md) ·
+[Multicast recovery](docs/MULTICAST_RECOVERY.md) · [Proof scope](docs/RUST_ARCHITECTURE.md#lean-verification) ·
+[MIT license](LICENSE)
