@@ -4,7 +4,39 @@
 
 `1.0.0-rc.1` targets a fixed-membership, disk-backed Raft library. Applications
 own command encoding, deterministic apply, replies, and metrics export.
-Wire v12 requires freshly bootstrapped voter directories.
+Wire v13 requires freshly bootstrapped voter directories.
+
+### Immediate priorities from the architecture review
+
+1. **Cluster contract.**
+   - [x] Make the append frame budget an immutable `[cluster]` setting. Bind
+     it to the voter manifest and reject different budgets before messages
+     enter Raft. Test reopen with a changed budget and differently configured
+     peers; keep WAL credits, election timers, and socket tuning node-local.
+2. **Memory and control progress under load.**
+   - [ ] Stop small retained commands from pinning full UDP receive slots.
+     Measure retained allocation bytes, RSS, and CPU on small and MTU-sized
+     appends before choosing where to compact.
+   - [ ] Give the reactor bounded work per turn. Exercise safe control
+     progress under a full WAL queue, blocked application, and cold repair,
+     while preserving term/vote persistence and append ACK barriers.
+   - [ ] Remove filesystem I/O from the shared history-index lock and take
+     cold repair/replay off the Raft transition path. Stage segment preparation
+     outside snapshot activation and measure the remaining publication pause.
+3. **Bounded send work.**
+   - [ ] Replace per-entry send effects and receiver regrouping with bounded
+     range work. Keep planned, transport-accepted, received, and durable
+     progress distinct. Separate TCP queue drops from socket writes in metrics.
+4. **Multicast recovery and readiness.**
+   - [ ] Support online installation and WAL reclamation on the multicast
+     profile. Publish restart time against log size and test crash boundaries.
+   - [ ] Expose an explicit applied/readiness boundary and establish it on an
+     idle restarted cluster without an application command.
+5. **Evidence before tuning.**
+   - [ ] Run the three-host Linux baseline below, including slow followers
+     and disk stalls; capture healthy-quorum p99/p99.9, CPU and RSS, and
+     user, encoded, WAL, and interface byte rates. Keep bypass experimental
+     until it beats the kernel path at equal durability and offered load.
 
 ### 1. Fix the contracts and make the code reviewable
 

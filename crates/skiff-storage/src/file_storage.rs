@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(crate) const MANIFEST_FILE_NAME: &str = "storage.manifest";
-const MANIFEST: &[u8] = b"SKIFFSTORAGE\x06";
+const MANIFEST: &[u8] = b"SKIFFSTORAGE\x07";
 
 /// How to open a voter directory bound to a configured Raft identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,7 +135,7 @@ impl FileStorage {
         Self::open_raft(directory.as_ref(), config, id, peers, None)
     }
 
-    /// Opens and validates a disk voter by its node ID, peer IDs and application ID.
+    /// Opens and validates a disk voter by its identity and cluster frame budget.
     /// Restore the selected image with [`Self::restore_snapshot`] before
     /// processing events on the recovered node.
     ///
@@ -148,11 +148,13 @@ impl FileStorage {
         id: NodeId,
         peers: impl IntoIterator<Item = NodeId>,
         application_id: &str,
+        frame_budget: u16,
         mode: VoterStorage,
     ) -> Result<(Self, Node), Error> {
         let mut peers: Vec<_> = peers.into_iter().collect();
         peers.sort_unstable();
         let mut manifest = MANIFEST.to_vec();
+        manifest.extend_from_slice(&frame_budget.to_be_bytes());
         manifest.extend_from_slice(&id.to_be_bytes());
         manifest.extend_from_slice(&(peers.len() as u64).to_be_bytes());
         for peer in &peers {
@@ -274,7 +276,7 @@ fn check_manifest(
         (_, None) => return Ok(false),
         (Some(VoterStorage::Bootstrap), _) => "voter storage is already initialized",
         (_, Some(actual)) if actual == expected => return Ok(true),
-        (_, _) => "storage manifest format or voter identity does not match",
+        (_, _) => "storage manifest format, voter identity, or cluster frame budget does not match",
     };
     Err(Error::corruption(&path, 0, error))
 }

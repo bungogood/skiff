@@ -53,8 +53,8 @@ When a validated retry needs a purged entry, send the follower a directed
 offer. A dedicated, bounded TCP stream transfers one immutable image to
 that voter; the data path does not carry snapshot chunks in append frames.
 The sender checks the requester's configured IP, voter ID, and active offer.
-The receiver checks the offered position, exact application and membership
-binding, and stream length and checksum before decoding.
+The receiver checks the offered position, application, membership, cluster
+frame budget, and stream length and checksum before decoding.
 
 Decode into detached application state off the reactor. At installation,
 recheck the leader, term, transfer, and progress. Serialize durable

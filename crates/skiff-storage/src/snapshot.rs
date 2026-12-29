@@ -566,13 +566,18 @@ mod tests {
             1,
             [2],
             "app1",
+            1452,
             VoterStorage::Bootstrap,
         )?;
         entries(&mut source_storage);
         let source_stager = source_storage.snapshot_stager()?;
         source_storage
             .select_snapshot(source_stager.stage(FIRST, |_| Ok(()))?, SnapshotLog::Full)?;
-        for (id, peer, app) in [(2, 1, "app1"), (1, 2, "app2")] {
+        for (id, peer, app, budget) in [
+            (2, 1, "app1", 1452),
+            (1, 2, "app2", 1452),
+            (1, 2, "app1", 512),
+        ] {
             let target = tempfile::tempdir()?;
             let (mut target_storage, _) = FileStorage::open_voter(
                 target.path(),
@@ -580,6 +585,7 @@ mod tests {
                 id,
                 [peer],
                 app,
+                budget,
                 VoterStorage::Bootstrap,
             )?;
             entries(&mut target_storage);

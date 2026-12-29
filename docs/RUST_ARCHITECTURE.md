@@ -4,7 +4,7 @@
 | --- | --- |
 | `skiff-core` | Deterministic `no_std` Raft with `alloc`, fixed membership, and explicit events and effects |
 | `skiff-storage` | Segmented WAL, hard state, recovery, and the in-memory test backend |
-| `skiff-transport` | Bounded v9 codec, sockets, and simulated delivery |
+| `skiff-transport` | Bounded v13 codec, sockets, and simulated delivery |
 | `skiff-node` | Embedding API, effect interpreter, and WAL worker |
 
 `Node::step` owns elections, replication, and commit. The runtime owns
@@ -36,7 +36,8 @@ ordinary persistence effect queue.
 
 ## Transport
 
-V12 frames use CRC32C. One or more appends share the same bounded batch
+V13 frames use CRC32C. Every frame declares the cluster's append budget.
+One or more appends share the same bounded batch
 layout, with the entry term stored only for inherited entries. UDP delivers a frame per
 datagram; TCP adds a two-byte length. A command has a one-byte codec tag.
 LZ4 also carries the expanded length and is selected only if the whole payload
@@ -53,9 +54,9 @@ In a deterministic nine-voter test, four appends produced 32 unicast send
 effects or four multicast effects before runtime packing. That is a packet
 fanout comparison, not a throughput result.
 
-The WAL and wire formats are independent of the package version. V12
-requires freshly bootstrapped voter storage: the maximum command shrank
-by four bytes so it always fits when inherited. AF_XDP and
+The WAL and wire formats are independent of the package version. V13
+requires freshly bootstrapped voter storage. The budget declaration costs
+two bytes per frame. AF_XDP and
 DPDK are opt-in Linux receive paths; see [setup and evidence](KERNEL_BYPASS.md).
 
 ## Node configuration
@@ -66,8 +67,11 @@ from TOML are resolved from its directory. Unknown keys fail startup.
 Run `Voter::bootstrap(&config, application_id)` once for a new voter.
 `Voter::start(config, application_id, state_machine, state)` reopens
 `data_dir/applications/<application_id>` and checks its voter, membership,
-and application IDs. All peers need the same application format and frame
-limit. Never bootstrap to replace lost voter storage. Older development
+and application IDs and the agreed `[cluster] append_frame_bytes`. All peers
+need the same application format and cluster budget. A different budget
+fails reopen; received frames with a different budget are rejected before
+Raft and counted as `cluster_frame_budget_mismatch`. Never bootstrap to
+replace lost voter storage. Older development
 directories are unsupported; start a fresh cluster in new directories.
 
 `Client::execute` returns the local application result after commit and apply.
@@ -105,7 +109,7 @@ retained. Otherwise checkpoints keep the full WAL. See the
 | --- | --- |
 | `[timing] heartbeat_ms`, `election_min_ms`, `election_max_ms` | 100, 300, 600 |
 | `[performance] busy_poll` | `true` |
-| `append_frame_bytes` | 1,452 before transport overhead; 1,399 with DTLS. Set a lower common limit for smaller MTUs and check existing WAL entries before lowering it. |
+| `[cluster] append_frame_bytes` | 1,452 by default; 1,399 with DTLS. Set a lower common limit for smaller MTUs before bootstrapping. Explicit values must fit the selected transport. |
 | `replication_window`, `replication_window_bytes`, `uncommitted_bytes` | 32,768 entries, 16 KiB, 256 KiB |
 | `wal_queue_bytes`, `wal_group_bytes`, `wal_group_delay_us` | 256 KiB, 64 KiB, zero. Actual encoded WAL record bytes count toward the budgets. |
 | `udp_socket_buffer_bytes` | Optional UDP socket buffer size. |

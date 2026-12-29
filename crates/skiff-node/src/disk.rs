@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use skiff_core::Node;
 use skiff_storage::{Config, FileStorage, VoterStorage};
-use skiff_transport::{
-    DatagramTransport, DtlsGroup, DtlsUdp, SnapshotListener, TcpTransport, UdpTransport,
-};
+use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
 
 use crate::VoterError;
 use crate::config::{MulticastRx, NodeConfig, Transport};
@@ -49,24 +47,7 @@ pub(super) fn open<A: Application>(
                     "snapshot transfer requires a snapshot-capable state machine",
                 )
             })?;
-            Transfer::spawn(
-                SnapshotListener::bind(transfer.bind)?,
-                transfer.max_bytes.get(),
-                config.node_id,
-                config
-                    .peers
-                    .iter()
-                    .map(|peer| {
-                        (
-                            peer.id,
-                            peer.snapshot_address.expect("validated snapshot peer"),
-                        )
-                    })
-                    .collect(),
-                application_id,
-                &storage,
-                decode,
-            )
+            Transfer::spawn(config, transfer, application_id, &storage, decode)
         })
         .transpose()?;
     let writer = Writer::spawn_file(
@@ -118,6 +99,7 @@ pub(super) fn open_storage(
         config.node_id,
         config.peers.iter().map(|peer| peer.id),
         application_id,
+        u16::try_from(config.append_frame_bytes()).expect("validated cluster frame budget"),
         mode,
     )
 }

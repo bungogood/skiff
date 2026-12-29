@@ -31,6 +31,8 @@ pub struct NodeConfig {
     #[serde(default)]
     timing: Timing,
     #[serde(default)]
+    cluster: Cluster,
+    #[serde(default)]
     pub(crate) performance: Performance,
     pub(crate) snapshot_transfer: Option<SnapshotTransfer>,
     #[serde(skip)]
@@ -169,11 +171,16 @@ impl Default for Timing {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cluster {
+    append_frame_bytes: Option<usize>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Performance {
     pub(crate) busy_poll: bool,
-    pub(crate) append_frame_bytes: usize,
     pub(crate) replication_window: NonZeroU32,
     pub(crate) replication_window_bytes: NonZeroU64,
     pub(crate) uncommitted_bytes: NonZeroU64,
@@ -187,7 +194,6 @@ impl Default for Performance {
     fn default() -> Self {
         Self {
             busy_poll: true,
-            append_frame_bytes: MAX_DATAGRAM_BYTES,
             replication_window: NonZeroU32::new(32_768).unwrap(),
             replication_window_bytes: NonZeroU64::new(16 * 1024).unwrap(),
             uncommitted_bytes: NonZeroU64::new(256 * 1024).unwrap(),
@@ -229,6 +235,7 @@ impl NodeConfig {
                 .collect(),
             transport: Transport::default(),
             timing: Timing::default(),
+            cluster: Cluster::default(),
             performance: Performance::default(),
             snapshot_transfer: None,
             meter: None,
@@ -484,10 +491,10 @@ impl NodeConfig {
     }
 
     fn validate_payload(&self) -> Result<(), String> {
-        let frame_bytes = self.performance.append_frame_bytes;
-        if !(MIN_APPEND_FRAME_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
+        let maximum = self.transport_frame_limit();
+        if !(MIN_APPEND_FRAME_BYTES..=maximum).contains(&self.append_frame_bytes()) {
             return Err(format!(
-                "performance.append_frame_bytes must be between {MIN_APPEND_FRAME_BYTES} and {MAX_DATAGRAM_BYTES}"
+                "cluster.append_frame_bytes must be between {MIN_APPEND_FRAME_BYTES} and {maximum} for this transport"
             ));
         }
         Ok(())
@@ -501,12 +508,17 @@ impl NodeConfig {
     }
 
     pub(crate) fn append_frame_bytes(&self) -> usize {
-        let maximum = if self.dtls().is_some() {
+        self.cluster
+            .append_frame_bytes
+            .unwrap_or_else(|| self.transport_frame_limit())
+    }
+
+    fn transport_frame_limit(&self) -> usize {
+        if self.dtls().is_some() {
             MAX_DATAGRAM_BYTES - UDP_ENCRYPTION_OVERHEAD
         } else {
             MAX_DATAGRAM_BYTES
-        };
-        self.performance.append_frame_bytes.min(maximum)
+        }
     }
 
     fn validate_network(&self) -> Result<(), String> {
@@ -689,6 +701,16 @@ mod tests {
             config.append_frame_bytes() + UDP_ENCRYPTION_OVERHEAD,
             skiff_transport::protocol::MAX_DATAGRAM_BYTES
         );
+        let oversized: NodeConfig = toml::from_str(&format!(
+            "{encrypted}\n[cluster]\nappend_frame_bytes = 1452"
+        ))
+        .unwrap();
+        assert!(
+            oversized
+                .validate()
+                .unwrap_err()
+                .contains("cluster.append_frame_bytes")
+        );
         let wildcard = encrypted.replace("127.0.0.1:9400", "0.0.0.0:9400");
         let config: NodeConfig = toml::from_str(&wildcard).unwrap();
         assert!(config.validate().unwrap_err().contains("concrete bind IP"));
@@ -843,6 +865,20 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .contains("wal_group_delay_us")
+        );
+    }
+
+    #[test]
+    fn cluster_frame_budget_is_not_a_local_tuning_knob() {
+        let configured: NodeConfig =
+            toml::from_str(&format!("{UNICAST}\n[cluster]\nappend_frame_bytes = 512")).unwrap();
+        configured.validate().unwrap();
+        assert_eq!(configured.append_frame_bytes(), 512);
+        assert!(
+            toml::from_str::<NodeConfig>(&format!(
+                "{UNICAST}\n[performance]\nappend_frame_bytes = 512"
+            ))
+            .is_err()
         );
     }
 

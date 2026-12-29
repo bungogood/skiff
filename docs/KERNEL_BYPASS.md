@@ -90,7 +90,7 @@ Load the AF_XDP and ring-mempool PMDs with EAL `-d` arguments if the
 distribution does not load them automatically. Both backends accept
 untagged, unfragmented IPv4 UDP for the configured multicast endpoint;
 sockets still service multicast membership, directed messages, and every
-send. Leave room in `performance.append_frame_bytes` for IPv4, UDP, and any
+send. Leave room in `[cluster] append_frame_bytes` for IPv4, UDP, and any
 DTLS multicast envelope within the interface MTU. A 1,300-byte cap is
 suitable for the 1,450-byte Chicago VPC MTU. On virtual links where transmit
 checksum offload leaves incomplete checksums visible to XDP, disable that

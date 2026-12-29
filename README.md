@@ -55,7 +55,8 @@ See the [counter example and API](crates/skiff-node/src/lib.rs) and
   and restore. Local checkpoints retain the full WAL by default. On a trusted
   private network, plain TCP or UDP unicast voters can enable online snapshot
   installation and reclaim old WAL segments.
-- **Pre-1.0 scope.** Membership is fixed. Wire v12 requires freshly
+- **Pre-1.0 scope.** Membership and the append budget are fixed across the
+  cluster. Wire v13 requires freshly
   bootstrapped voter directories; there is no mixed-version upgrade path.
 
 ## Verification and benchmarks

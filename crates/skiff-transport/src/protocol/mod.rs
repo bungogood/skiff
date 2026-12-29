@@ -2,7 +2,8 @@
 //!
 //! The common prefix is magic, version, kind, and term. The kind determines
 //! the fields that follow. A data frame carries a nonempty contiguous run
-//! with a shared entry term and length-prefixed commands.
+//! with a shared entry term and length-prefixed commands. The trailer binds
+//! every message to the cluster's frame budget.
 
 use std::collections::VecDeque;
 
@@ -22,12 +23,13 @@ pub const MAX_COMMAND_BYTES: usize = MAX_DATAGRAM_BYTES - APPEND_OVERHEAD_BYTES;
 
 const MAGIC: &[u8; 2] = b"SK";
 
-const VERSION: u8 = 12;
+const VERSION: u8 = 13;
 const TAG_BYTES: usize = MAGIC.len() + size_of_val(&VERSION) + size_of::<u8>();
 const INDEX_BYTES: usize = size_of::<u64>();
 const CRC_BYTES: usize = size_of::<u32>();
-const COMMON_BYTES: usize = TAG_BYTES + INDEX_BYTES + CRC_BYTES;
 const LENGTH_BYTES: usize = size_of::<u16>();
+const TRAILER_BYTES: usize = LENGTH_BYTES + CRC_BYTES;
+const COMMON_BYTES: usize = TAG_BYTES + INDEX_BYTES + TRAILER_BYTES;
 const BATCH_OVERHEAD: usize = COMMON_BYTES + 3 * INDEX_BYTES + LENGTH_BYTES;
 // Bound the number of logical messages processed per packet.
 const MAX_BATCH_ENTRIES: u16 = 256;
@@ -84,6 +86,8 @@ pub enum Error {
     InvalidFields,
     #[error("append entry is not contiguous with its predecessor")]
     InvalidEntries,
+    #[error("peer declares a {peer}-byte cluster frame budget; local budget is {local} bytes")]
+    FrameBudgetMismatch { peer: usize, local: usize },
 }
 
 fn control_metadata_bytes(kind: u8) -> Result<usize, Error> {
@@ -104,6 +108,16 @@ fn control_metadata_bytes(kind: u8) -> Result<usize, Error> {
 /// Returns an error for an oversized command, non-contiguous append, or
 /// malformed repair range.
 pub fn encode(message: &Message) -> Result<Frame, Error> {
+    encode_with_frame_limit(message, MAX_DATAGRAM_BYTES)
+}
+
+/// Encodes a message with the declared cluster frame budget.
+///
+/// # Errors
+///
+/// Returns an error for an invalid frame budget or message.
+pub fn encode_with_frame_limit(message: &Message, frame_limit: usize) -> Result<Frame, Error> {
+    validate_frame_limit(frame_limit)?;
     let (kind, term, fields): (_, _, &[u64]) = match message {
         Message::RequestVote {
             term,
@@ -123,13 +137,16 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
             entry,
         } => match entry {
             Some(entry) => {
-                validate_append(*prev_log_index, entry, MAX_DATAGRAM_BYTES)?;
-                return Ok(finish_frame(start_append_frame(
-                    *term,
-                    [*prev_log_index, *prev_log_term, *leader_commit],
-                    entry,
-                    0,
-                )));
+                validate_append(*prev_log_index, entry, frame_limit)?;
+                return Ok(finish_frame(
+                    start_append_frame(
+                        *term,
+                        [*prev_log_index, *prev_log_term, *leader_commit],
+                        entry,
+                        0,
+                    ),
+                    frame_limit,
+                ));
             }
             None => (
                 HEARTBEAT,
@@ -172,7 +189,14 @@ pub fn encode(message: &Message) -> Result<Frame, Error> {
     for &field in fields {
         bytes.put_u64(field);
     }
-    Ok(finish_frame(bytes))
+    Ok(finish_frame(bytes, frame_limit))
+}
+
+fn validate_frame_limit(frame_limit: usize) -> Result<(), Error> {
+    if !(APPEND_OVERHEAD_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_limit) {
+        return Err(Error::InvalidLength);
+    }
+    Ok(())
 }
 
 fn validate_append(previous: u64, entry: &Entry, frame_limit: usize) -> Result<(), Error> {
@@ -191,7 +215,8 @@ fn encode_header(bytes: &mut Vec<u8>, kind: u8, term: u64) {
     bytes.put_u64(term);
 }
 
-fn finish_frame(mut bytes: Vec<u8>) -> Frame {
+fn finish_frame(mut bytes: Vec<u8>, frame_limit: usize) -> Frame {
+    bytes.put_u16(u16::try_from(frame_limit).expect("bounded frame budget"));
     let checksum = crc32c(&bytes);
     bytes.put_u32(checksum);
     bytes.into()
@@ -254,9 +279,7 @@ impl AppendBatch {
     /// Returns an error if the limit is outside the supported range or the
     /// message is not a valid single data append that fits the limit.
     pub fn with_frame_limit(first: Message, frame_limit: usize) -> Result<Self, Error> {
-        if !(APPEND_OVERHEAD_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_limit) {
-            return Err(Error::InvalidLength);
-        }
+        validate_frame_limit(frame_limit)?;
         let Message::AppendEntries {
             term,
             prev_log_index,
@@ -297,7 +320,7 @@ impl AppendBatch {
         let used = if self.count == 1 {
             append_overhead(first.term != self.term) + first.command.len()
         } else {
-            self.bytes.len() + CRC_BYTES
+            self.bytes.len() + TRAILER_BYTES
         };
         if self.term != *next_term
             || self.leader_commit != *next_commit
@@ -332,11 +355,14 @@ impl AppendBatch {
         if self.count == 1 {
             self.bytes = self.start_frame(0);
         } else {
-            let count_offset = BATCH_OVERHEAD - CRC_BYTES - LENGTH_BYTES;
+            let count_offset = BATCH_OVERHEAD - TRAILER_BYTES - LENGTH_BYTES;
             self.bytes[count_offset..count_offset + LENGTH_BYTES]
                 .copy_from_slice(&self.count.to_be_bytes());
         }
-        (finish_frame(self.bytes), usize::from(self.count))
+        (
+            finish_frame(self.bytes, self.frame_limit),
+            usize::from(self.count),
+        )
     }
 
     fn start_frame(&self, capacity: usize) -> Vec<u8> {
@@ -375,36 +401,65 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
 /// Returns an error for an invalid version, kind, size, checksum, or message body.
 pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
     let mut rest = VecDeque::new();
-    let first = decode_packet_into(frame, &mut rest)?;
+    let first = decode_packet_into(frame, None, &mut rest)?;
     Ok((first, rest.into()))
 }
 
 /// Decodes a packet, reusing the caller's buffer for remaining appends.
+/// A voter supplies its local cluster budget; diagnostics may inspect any budget.
 ///
 /// # Errors
 ///
-/// Returns an error for malformed frames, leaving `rest` empty.
-pub fn decode_packet_into(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
+/// Returns an error for malformed frames or mismatched budgets, leaving `rest` empty.
+pub fn decode_packet_into(
+    frame: Frame,
+    expected_frame_limit: Option<usize>,
+    rest: &mut VecDeque<Message>,
+) -> Result<Message, Error> {
     rest.clear();
-    decode_packet_inner(frame, rest).inspect_err(|_| rest.clear())
+    decode_packet_inner(frame, expected_frame_limit, rest).inspect_err(|_| rest.clear())
 }
 
-fn decode_packet_inner(frame: Frame, rest: &mut VecDeque<Message>) -> Result<Message, Error> {
+fn decode_packet_inner(
+    frame: Frame,
+    expected_frame_limit: Option<usize>,
+    rest: &mut VecDeque<Message>,
+) -> Result<Message, Error> {
     let bytes = frame.as_ref();
     if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
     }
     let kind = frame_kind(bytes).ok_or(Error::InvalidIdentity)?;
-    let payload_end = bytes.len() - CRC_BYTES;
-    if crc32c(&bytes[..payload_end]) != (&bytes[payload_end..]).get_u32() {
+    let crc_start = bytes.len() - CRC_BYTES;
+    if crc32c(&bytes[..crc_start]) != (&bytes[crc_start..]).get_u32() {
         return Err(Error::Checksum);
+    }
+    let payload_end = crc_start - LENGTH_BYTES;
+    let frame_limit = usize::from((&bytes[payload_end..crc_start]).get_u16());
+    validate_frame_limit(frame_limit)?;
+    if bytes.len() > frame_limit {
+        return Err(Error::InvalidLength);
+    }
+    if let Some(local) = expected_frame_limit
+        && local != frame_limit
+    {
+        return Err(Error::FrameBudgetMismatch {
+            peer: frame_limit,
+            local,
+        });
     }
     let inherited = match kind {
         DATA_BATCH_CURRENT => false,
         DATA_BATCH_INHERITED => true,
         _ => return decode_control(&bytes[TAG_BYTES..payload_end], kind),
     };
-    decode_batch(frame, payload_end, inherited, rest)
+    decode_batch(
+        frame,
+        payload_end,
+        inherited,
+        frame_limit - APPEND_OVERHEAD_BYTES,
+        rest,
+    )
 }
 
 fn decode_control(mut payload: &[u8], kind: u8) -> Result<Message, Error> {
@@ -471,9 +526,10 @@ fn decode_batch(
     mut payload: Frame,
     payload_end: usize,
     inherited: bool,
+    command_limit: usize,
     rest: &mut VecDeque<Message>,
 ) -> Result<Message, Error> {
-    if payload_end + CRC_BYTES < append_overhead(inherited) {
+    if payload_end + TRAILER_BYTES < append_overhead(inherited) {
         return Err(Error::InvalidLength);
     }
     payload.truncate(payload_end);
@@ -493,7 +549,7 @@ fn decode_batch(
     }
     let mut read_record = || {
         let len = usize::from(payload.try_get_u16().map_err(|_| Error::InvalidLength)?);
-        if len > MAX_COMMAND_BYTES || payload.len() < len {
+        if len > command_limit || payload.len() < len {
             return Err(Error::InvalidLength);
         }
         let command = payload.split_to(len);

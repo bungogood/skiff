@@ -12,7 +12,10 @@ use skiff_core::{LogIndex, LogPosition, NodeId, Term};
 use skiff_storage::{FileStorage, PreparedSnapshot, SnapshotStager};
 use skiff_transport::{SnapshotLimits, SnapshotListener, request_snapshot};
 
-use crate::service::StateMachine;
+use crate::{
+    config::{NodeConfig, SnapshotTransfer},
+    service::StateMachine,
+};
 
 /// Serialize an owned, immutable application image on the snapshot worker.
 pub type SnapshotWriter = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send>;
@@ -256,32 +259,26 @@ pub(crate) struct Transfer<S> {
 
 impl<S: Send + 'static> Transfer<S> {
     pub(crate) fn spawn(
-        listener: SnapshotListener,
-        max_bytes: u64,
-        local: NodeId,
-        peers: BTreeMap<NodeId, SocketAddr>,
+        config: &NodeConfig,
+        settings: &SnapshotTransfer,
         application_id: &str,
         storage: &FileStorage,
         decode: SnapshotDecoder<S>,
     ) -> io::Result<Self> {
-        // The wire payload binds the application image to the exact voter set.
-        // The receiver stages the image with its own storage manifest.
-        let mut voters: Vec<_> = peers.keys().copied().chain([local]).collect();
-        voters.sort_unstable();
-        let mut binding = Vec::from((voters.len() as u64).to_be_bytes());
-        for voter in voters {
-            binding.extend_from_slice(&voter.to_be_bytes());
-        }
-        binding.push(u8::try_from(application_id.len()).expect("validated application ID"));
-        binding.extend_from_slice(application_id.as_bytes());
-        let binding: Arc<[u8]> = binding.into();
-        let limits = SnapshotLimits {
-            max_bytes: max_bytes.checked_add(binding.len() as u64).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "snapshot byte limit overflows")
-            })?,
-            io_timeout: Duration::from_secs(2),
-            overall_timeout: Duration::from_secs(30),
-        };
+        let listener = SnapshotListener::bind(settings.bind)?;
+        let local = config.node_id;
+        let peers: BTreeMap<_, _> = config
+            .peers
+            .iter()
+            .map(|peer| {
+                (
+                    peer.id,
+                    peer.snapshot_address.expect("validated snapshot peer"),
+                )
+            })
+            .collect();
+        let binding = snapshot_binding(config, application_id);
+        let limits = snapshot_limits(settings.max_bytes.get(), binding.len())?;
         let send_stager = storage.snapshot_stager()?;
         let receive_stager = storage.snapshot_stager()?;
         let (work, requested) = mpsc::sync_channel(1);
@@ -416,6 +413,39 @@ impl<S: Send + 'static> Transfer<S> {
             .expect("snapshot receiver is running")
             .0
     }
+}
+
+/// The application image is shared by voters; each receiver stages it with
+/// its own per-voter storage manifest.
+fn snapshot_binding(config: &NodeConfig, application_id: &str) -> Arc<[u8]> {
+    let mut voters: Vec<_> = config
+        .peers
+        .iter()
+        .map(|peer| peer.id)
+        .chain([config.node_id])
+        .collect();
+    voters.sort_unstable();
+    let mut binding = Vec::from((voters.len() as u64).to_be_bytes());
+    for voter in voters {
+        binding.extend_from_slice(&voter.to_be_bytes());
+    }
+    let frame_budget =
+        u16::try_from(config.append_frame_bytes()).expect("validated cluster frame budget");
+    binding.extend_from_slice(&frame_budget.to_be_bytes());
+    binding.push(u8::try_from(application_id.len()).expect("validated application ID"));
+    binding.extend_from_slice(application_id.as_bytes());
+    binding.into()
+}
+
+fn snapshot_limits(max_bytes: u64, binding_len: usize) -> io::Result<SnapshotLimits> {
+    let max_bytes = max_bytes.checked_add(binding_len as u64).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "snapshot byte limit overflows")
+    })?;
+    Ok(SnapshotLimits {
+        max_bytes,
+        io_timeout: Duration::from_secs(2),
+        overall_timeout: Duration::from_secs(30),
+    })
 }
 
 fn serve_snapshots(

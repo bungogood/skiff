@@ -8,7 +8,7 @@ use bytes::Bytes;
 use skiff_core::{
     Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer, Write,
 };
-use skiff_transport::protocol::{self, APPEND_OVERHEAD_BYTES, AppendBatch, MAX_DATAGRAM_BYTES};
+use skiff_transport::protocol::{self, AppendBatch, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram,
 };
@@ -473,11 +473,21 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.rejected_input("unknown_source", 1);
                 continue;
             };
-            let Ok(message) =
-                protocol::decode_packet_into(datagram.bytes, &mut self.inbound_appends)
-            else {
-                self.telemetry.rejected_input("malformed_frame", 1);
-                continue;
+            let message = match protocol::decode_packet_into(
+                datagram.bytes,
+                Some(self.append_frame_bytes),
+                &mut self.inbound_appends,
+            ) {
+                Ok(message) => message,
+                Err(error) => {
+                    let reason = if matches!(error, protocol::Error::FrameBudgetMismatch { .. }) {
+                        "cluster_frame_budget_mismatch"
+                    } else {
+                        "malformed_frame"
+                    };
+                    self.telemetry.rejected_input(reason, 1);
+                    continue;
+                }
             };
             self.inbound_append_source = from;
             if let Message::AppendEntries { .. } = message {
@@ -525,8 +535,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if let Message::AppendEntries {
             entry: Some(entry), ..
         } = &message
-            && (entry.command.len() > self.append_frame_bytes - APPEND_OVERHEAD_BYTES
-                || !self.application.accepts(&entry.command))
+            && !self.application.accepts(&entry.command)
         {
             self.telemetry.rejected_input("invalid_append_payload", 1);
             return Ok(());
@@ -905,7 +914,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn queue_control(&mut self, recipient: NodeId, message: &Message) -> Result<(), RuntimeError> {
         self.enqueue_packet(
             self.peer_address(recipient)?,
-            protocol::encode(message)?,
+            protocol::encode_with_frame_limit(message, self.append_frame_bytes)?,
             OutboundKind::Control,
             None,
         )
@@ -933,7 +942,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if entry.is_none() {
             self.route_packet(
                 &packets.next_targets,
-                protocol::encode(&message)?,
+                protocol::encode_with_frame_limit(&message, self.append_frame_bytes)?,
                 OutboundKind::Heartbeat,
                 None,
             )?;
@@ -1363,6 +1372,38 @@ mod tests {
         else {
             panic!("expected the empty transport to block");
         };
+    }
+
+    #[test]
+    fn mismatched_budget_cannot_cast_a_vote() {
+        let network = SimulatedNetwork::default();
+        let address = "127.0.0.1:9101".parse().unwrap();
+        let mut runtime = runtime(network.bind(address).unwrap());
+        let mut peer = network.bind("127.0.0.1:9102".parse().unwrap()).unwrap();
+        runtime.deliver(Event::ElectionTimeout).unwrap();
+        let vote = Message::VoteResponse {
+            term: 1,
+            granted: true,
+        };
+        for (budget, expected_leadership) in [(512, false), (MAX_DATAGRAM_BYTES, true)] {
+            let frame = protocol::encode_with_frame_limit(&vote, budget).unwrap();
+            peer.try_send(&[Datagram {
+                destination: address,
+                bytes: &frame,
+            }])
+            .unwrap();
+            let packet = network
+                .pending()
+                .into_iter()
+                .find(|packet| packet.destination == address)
+                .unwrap();
+            network.deliver(packet.id).unwrap();
+            runtime.receive().unwrap();
+            assert_eq!(
+                runtime.node.role() == skiff_core::Role::Leader,
+                expected_leadership
+            );
+        }
     }
 
     #[test]

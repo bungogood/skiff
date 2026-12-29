@@ -8,6 +8,7 @@ use skiff_transport::protocol::{
 };
 
 const CHECKSUM_BYTES: usize = 4;
+const TRAILER_BYTES: usize = 6;
 
 fn round_trip(message: &Message) {
     assert_eq!(decode(encode(message).unwrap()).unwrap(), *message);
@@ -56,7 +57,7 @@ fn snapshot_offer_is_fixed_size_and_carries_both_terms() {
     };
     round_trip(&message);
     let frame = encode(&message).unwrap();
-    assert_eq!(frame.len(), 32);
+    assert_eq!(frame.len(), 34);
     for insertion in [false, true] {
         let malformed = edit(frame.clone(), |bytes| {
             if insertion {
@@ -79,7 +80,7 @@ fn wire_magic_must_match() {
         retry_index: 3,
     };
     let frame = encode(&ack).unwrap();
-    assert_eq!(&frame[..3], b"SK\x0c");
+    assert_eq!(&frame[..3], b"SK\x0d");
     for magic in [b"XK", b"SX"] {
         let packet = edit(frame.clone(), |bytes| {
             bytes[..2].copy_from_slice(magic);
@@ -105,9 +106,9 @@ fn heartbeat_and_zero_byte_command_are_distinct() {
         leader_commit: 88,
         entry: Some(entry(92, 12, b"")),
     };
-    assert_eq!(encode(&heartbeat).unwrap().len(), 40);
+    assert_eq!(encode(&heartbeat).unwrap().len(), 42);
     let frame = encode(&append).unwrap();
-    assert_eq!(frame.len(), 44);
+    assert_eq!(frame.len(), 46);
     assert_eq!(
         AppendBatch::new(append.clone()).unwrap().finish(),
         (frame, 1)
@@ -141,7 +142,7 @@ fn decoded_command_shares_the_frame_allocation() {
         entry: Some(entry(41, 11, b"shared command")),
     })
     .unwrap();
-    let command_start = APPEND_OVERHEAD_BYTES - CHECKSUM_BYTES;
+    let command_start = APPEND_OVERHEAD_BYTES - TRAILER_BYTES;
     let expected_pointer = encoded.as_ref()[command_start..].as_ptr();
 
     let Message::AppendEntries {
@@ -174,10 +175,10 @@ fn append_receipt_is_a_distinct_compact_frame() {
         through: 87,
     };
     let encoded = encode(&message).unwrap();
-    assert_eq!(encoded.len(), 24);
+    assert_eq!(encoded.len(), 26);
     assert_eq!(decode(encoded.clone()), Ok(message));
     let malformed = edit(encoded, |bytes| {
-        bytes.insert(bytes.len() - CHECKSUM_BYTES, 1);
+        bytes.insert(bytes.len() - TRAILER_BYTES, 1);
         rewrite_checksum(bytes);
     });
     assert_eq!(decode(malformed), Err(Error::InvalidLength));
@@ -215,7 +216,7 @@ fn append_gap_round_trips_only_valid_nonempty_ranges() {
 #[test]
 fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
     assert_eq!(MAX_DATAGRAM_BYTES, 1_500 - 40 - 8);
-    assert_eq!(MAX_COMMAND_BYTES, 1_400);
+    assert_eq!(MAX_COMMAND_BYTES, 1_398);
 
     let message = Message::AppendEntries {
         term: 9,
@@ -258,7 +259,7 @@ fn append_batches_include_command_lengths() {
     let (encoded, count) = batch.finish();
     assert_eq!(count, 41);
     assert_eq!(encoded[3], 11);
-    assert_eq!(encoded.len(), 42 + 41 * 34);
+    assert_eq!(encoded.len(), 44 + 41 * 34);
     let (first, rest) = decode_packet(encoded).unwrap();
     assert!(
         std::iter::once(first)
@@ -286,7 +287,7 @@ fn append_batch_keeps_every_command_and_rejects_invalid_lengths() {
     }
     let (frame, count) = batch.finish();
     assert_eq!(count, 4);
-    assert_eq!(frame.len(), 42 + 4 * 2 + 12);
+    assert_eq!(frame.len(), 44 + 4 * 2 + 12);
     let malformed = edit(frame.clone(), |bytes| {
         bytes[38..40].copy_from_slice(&u16::MAX.to_be_bytes());
         rewrite_checksum(bytes);
@@ -299,11 +300,11 @@ fn append_batch_keeps_every_command_and_rejects_invalid_lengths() {
         rewrite_checksum(bytes);
     });
     assert_eq!(
-        decode_packet_into(late_error, &mut reuse),
+        decode_packet_into(late_error, Some(MAX_DATAGRAM_BYTES), &mut reuse),
         Err(Error::InvalidLength)
     );
     assert!(reuse.is_empty());
-    let first = decode_packet_into(frame, &mut reuse).unwrap();
+    let first = decode_packet_into(frame, Some(MAX_DATAGRAM_BYTES), &mut reuse).unwrap();
     assert_eq!(reuse.capacity(), capacity);
     let rest = reuse.into_iter();
     assert!(std::iter::once(first).chain(rest).eq(messages));
@@ -329,7 +330,7 @@ fn inherited_batches_preserve_the_full_term_and_split_at_term_changes() {
         let (encoded, count) = batch.finish();
         assert_eq!(count, 2);
         assert_eq!(encoded[3], 13);
-        assert_eq!(encoded.len(), 42 + 8 + 4 + 1 + command.len());
+        assert_eq!(encoded.len(), 44 + 8 + 4 + 1 + command.len());
         assert_eq!(decode_packet(encoded).unwrap(), (first, vec![second]));
     }
 }
@@ -350,7 +351,7 @@ fn empty_commands_still_respect_the_batch_entry_limit() {
     assert!(!batch.try_push(&append(257)));
     let (frame, count) = batch.finish();
     assert_eq!(count, 256);
-    assert_eq!(frame.len(), 42 + 256 * 2);
+    assert_eq!(frame.len(), 44 + 256 * 2);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
     for count in [0u16, 1, 257, u16::MAX] {
         let malformed = edit(frame.clone(), |bytes| {
@@ -375,7 +376,7 @@ fn malformed_tail_rejects_the_whole_batch() {
     assert!(batch.try_push(&append(2)));
     let (packet, _) = batch.finish();
     let truncated_record = edit(packet.clone(), |bytes| {
-        bytes.remove(bytes.len() - CHECKSUM_BYTES - 1);
+        bytes.remove(bytes.len() - TRAILER_BYTES - 1);
         rewrite_checksum(bytes);
     });
     assert_eq!(decode_packet(truncated_record), Err(Error::InvalidLength));
@@ -403,7 +404,7 @@ fn smaller_frame_limit_bounds_plain_batches() {
     assert!(!batch.try_push(&append(41)));
     let (frame, count) = batch.finish();
     assert_eq!(count, 40);
-    assert_eq!(frame.len(), 42 + 40 * 34);
+    assert_eq!(frame.len(), 44 + 40 * 34);
     let (first, rest) = decode_packet(frame).unwrap();
     assert!(std::iter::once(first).chain(rest).eq((1..=40).map(append)));
 }
@@ -451,7 +452,7 @@ fn control_frames_require_the_exact_size_for_their_kind() {
         })
         .unwrap(),
         |bytes| {
-            bytes.insert(bytes.len() - CHECKSUM_BYTES, 1);
+            bytes.insert(bytes.len() - TRAILER_BYTES, 1);
             rewrite_checksum(bytes);
         },
     );
@@ -487,7 +488,7 @@ fn unsupported_version_is_rejected() {
     })
     .unwrap();
     let old_version = edit(encoded.clone(), |bytes| {
-        bytes[2] = 11;
+        bytes[2] = 12;
         rewrite_checksum(bytes);
     });
     let old_header = edit(old_version.clone(), |bytes| {

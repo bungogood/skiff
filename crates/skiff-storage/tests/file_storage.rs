@@ -40,7 +40,7 @@ fn facade_persists_and_recovers_both_stores() {
     }
     assert_eq!(
         fs::read(directory.path().join("storage.manifest")).unwrap(),
-        b"SKIFFSTORAGE\x06"
+        b"SKIFFSTORAGE\x07"
     );
 
     let storage = FileStorage::open(directory.path(), SMALL_WAL).unwrap();
@@ -95,8 +95,9 @@ fn voter_reopen_requires_bootstrap_and_matching_identity() {
 
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("applications/kv");
-    let open =
-        |id, peers, app, mode| FileStorage::open_voter(&path, SMALL_WAL, id, peers, app, mode);
+    let open = |id, peers, app, mode| {
+        FileStorage::open_voter(&path, SMALL_WAL, id, peers, app, 1452, mode)
+    };
 
     assert!(open(1, [2, 3], "kv", Reopen).is_err());
     assert!(!path.exists());
@@ -105,6 +106,10 @@ fn voter_reopen_requires_bootstrap_and_matching_identity() {
     assert!(open(2, [1, 3], "kv", Reopen).is_err());
     assert!(open(1, [2, 4], "kv", Reopen).is_err());
     assert!(open(1, [2, 3], "other", Reopen).is_err());
+    assert!(matches!(
+        FileStorage::open_voter(&path, SMALL_WAL, 1, [2, 3], "kv", 512, Reopen),
+        Err(Error::Corruption { detail, .. }) if detail.contains("cluster frame budget")
+    ));
     drop(open(1, [3, 2], "kv", Reopen).unwrap());
 
     let root = path.join("wal.root");
@@ -131,7 +136,7 @@ fn voter_rejects_a_missing_newest_wal_segment() {
         segment_bytes: 4096 + 4 * 40,
         ..SMALL_WAL
     };
-    let open = |mode| FileStorage::open_voter(path, config, 1, [2, 3], "kv", mode);
+    let open = |mode| FileStorage::open_voter(path, config, 1, [2, 3], "kv", 1452, mode);
     let (mut storage, _) = open(VoterStorage::Bootstrap).unwrap();
     storage
         .persist_hard_state(HardState {
