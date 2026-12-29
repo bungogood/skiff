@@ -51,6 +51,19 @@ impl FileStorage {
         self.wal.entries(range)
     }
 
+    /// Create a range reader that can run on another thread while the WAL
+    /// writer appends. Ranges must still be retained when the read begins.
+    pub fn retained_reader(
+        &self,
+    ) -> impl FnMut(Range<LogIndex>) -> Result<Vec<Entry>, Error> + Send + use<> {
+        let reader = self.wal.reader();
+        let lock = Arc::clone(self.hard_state.lock_handle());
+        move |range| {
+            let _voter_lock = &lock;
+            reader.entries(range)
+        }
+    }
+
     /// Hold the voter lock while a background worker stages snapshot images.
     ///
     /// # Errors

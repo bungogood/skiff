@@ -19,7 +19,9 @@ use crate::{
 };
 
 mod persistence;
+mod replay;
 pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_bytes};
+use replay::Replay;
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
@@ -226,6 +228,7 @@ pub(crate) struct Runtime<
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
     effects: VecDeque<Effect>,
+    replay: Option<Replay>,
     replay_entries: Vec<Entry>,
     busy_poll: bool,
     append_frame_bytes: usize,
@@ -332,6 +335,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
             effects: VecDeque::new(),
+            replay: None,
             replay_entries: Vec::new(),
             busy_poll: false,
             append_frame_bytes: config.append_frame_bytes,
@@ -358,6 +362,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self
     }
 
+    pub(crate) fn with_replay<E: fmt::Display>(
+        mut self,
+        read: impl FnMut(std::ops::Range<LogIndex>) -> Result<Vec<Entry>, E> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        self.replay = Some(Replay::spawn(read)?);
+        Ok(self)
+    }
+
     pub(crate) fn with_snapshot_transfer(mut self, transfer: Transfer<A::SnapshotState>) -> Self {
         self.snapshots = Some(transfer);
         self
@@ -377,6 +389,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn turn(&mut self, stop: &AtomicBool, next_snapshot: &mut Instant) -> Result<(), RuntimeError> {
         let replay_pending = self.node.applied_index() < self.node.commit_index();
+        self.poll_replay()?;
         for _ in 0..WAL_COMPLETIONS_PER_TURN {
             if !self.poll_storage(Duration::ZERO)? {
                 break;
@@ -399,14 +412,14 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         } else if now >= self.election_deadline && self.storage.control_ready() {
             self.deliver(Event::ElectionTimeout)?;
         }
-        if replay_pending && !stop.load(Ordering::Relaxed) {
+        if replay_pending && !self.replay_in_flight() && !stop.load(Ordering::Relaxed) {
             self.deliver(Event::ResumeApplication)?;
         }
         if self.telemetry.enabled() && now >= *next_snapshot {
             self.observe_metrics();
             *next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
         }
-        if self.node.applied_index() < self.node.commit_index()
+        if self.node.applied_index() < self.node.commit_index() && !self.replay_in_flight()
             || receive_needs_poll && self.storage.control_ready()
         {
             return Ok(());
@@ -671,6 +684,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_snapshots(&mut self) -> Result<(), RuntimeError> {
+        // Keep the requested application range stable until it completes.
+        // In particular, don't wait for reclamation while its reader is busy.
+        if self.replay_in_flight() {
+            return Ok(());
+        }
         if let Some(snapshots) = &mut self.snapshots
             && let Some(incoming) = snapshots
                 .poll()
@@ -679,6 +697,28 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             self.install_snapshot(incoming)?;
         }
         self.activate_local_checkpoint()
+    }
+
+    fn replay_in_flight(&self) -> bool {
+        self.replay.as_ref().is_some_and(|replay| replay.pending)
+    }
+
+    fn poll_replay(&mut self) -> Result<(), RuntimeError> {
+        let Some(replay) = &mut self.replay else {
+            return Ok(());
+        };
+        let Some(result) = replay.poll()? else {
+            return Ok(());
+        };
+        self.telemetry.replay_read(result.duration);
+        let entries = result
+            .entries
+            .map_err(|error| RuntimeError::new(format!("committed log read failed: {error}")))?;
+        let completed = self
+            .application
+            .apply(&entries)
+            .map_err(|error| RuntimeError::caused_by("application", error))?;
+        self.deliver(Event::ApplicationCompleted(completed))
     }
 
     fn drain_snapshot_writes(&mut self) -> Result<(), RuntimeError> {
@@ -852,6 +892,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     continue;
                 }
                 Effect::Apply { after, through } => {
+                    if self.node.application_uses_history(after)
+                        && let Some(replay) = &mut self.replay
+                    {
+                        replay.request(after, through)?;
+                        continue;
+                    }
                     let entries = self
                         .node
                         .application_entries(after, through, &mut self.replay_entries)

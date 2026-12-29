@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role, Term};
-use skiff_storage::{MemoryStorage, Storage};
+use skiff_storage::{Config, FileStorage, MemoryStorage, Storage};
 use skiff_transport::protocol;
 use skiff_transport::{
     Datagram, DatagramTransport, Frame, PendingDatagram, SimulatedNetwork, SimulatedTransport,
@@ -1018,6 +1018,108 @@ fn send_simulated_frame(
         .find(|packet| packet.destination == follower)
         .unwrap();
     network.deliver(packet.id).unwrap();
+}
+
+#[test]
+fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = Config {
+        segment_bytes: 16 * 1024,
+        ..Config::default()
+    };
+    let mut storage = FileStorage::open(directory.path(), config).unwrap();
+    storage
+        .persist_hard_state(HardState {
+            current_term: 1,
+            voted_for: None,
+        })
+        .unwrap();
+    let entries: Vec<_> = (1..=1025)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            command: Bytes::copy_from_slice(&index.to_be_bytes()),
+        })
+        .collect();
+    storage.append_log(&entries).unwrap();
+    storage.sync_log().unwrap();
+    drop(storage);
+
+    let (storage, node) = FileStorage::open_node(directory.path(), config, 1, [2, 3]).unwrap();
+    let mut read = storage.retained_reader();
+    let (started, reading) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let network = SimulatedNetwork::default();
+    let local = "127.0.0.1:19201".parse().unwrap();
+    let peer_address = "127.0.0.1:19202".parse().unwrap();
+    let mut peer = network.bind(peer_address).unwrap();
+    let mut runtime = Runtime::new(
+        node,
+        network.bind(local).unwrap(),
+        storage,
+        BTreeMap::from([(2, peer_address), (3, "127.0.0.1:19203".parse().unwrap())]),
+        runtime_config(),
+        Telemetry::default(),
+    )
+    .unwrap()
+    .with_replay(move |range| {
+        started.send(range.clone()).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+        let batch = read(range)?;
+        assert_eq!(batch, entries[..1024]);
+        Ok::<_, skiff_storage::Error>(batch)
+    })
+    .unwrap();
+
+    let heartbeat = protocol::encode(&Message::AppendEntries {
+        term: 1,
+        prev_log_index: 1025,
+        prev_log_term: 1,
+        leader_commit: 1025,
+        entry: None,
+    })
+    .unwrap();
+    send_simulated_frame(&network, &mut peer, local, &heartbeat);
+    runtime.receive().unwrap();
+    assert_eq!(reading.recv_timeout(timeout).unwrap(), 1..1025);
+    assert_eq!(runtime.node.commit_index(), 1025);
+    assert_eq!(runtime.application.applied_index(), 0);
+
+    let election_generation = runtime.election_generation;
+    send_simulated_frame(&network, &mut peer, local, &heartbeat);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.election_generation, election_generation + 1);
+
+    let vote = protocol::encode(&Message::RequestVote {
+        term: 2,
+        last_log_index: 1025,
+        last_log_term: 1,
+    })
+    .unwrap();
+    send_simulated_frame(&network, &mut peer, local, &vote);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.storage.hard_state().voted_for, Some(2));
+    assert!(network.pending().iter().any(|packet| {
+        protocol::decode(packet.bytes.clone()).unwrap()
+            == Message::VoteResponse {
+                term: 2,
+                granted: true,
+            }
+    }));
+    assert!(runtime.replay_in_flight());
+    assert_eq!(runtime.node.applied_index(), 0);
+
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + timeout;
+    while runtime.replay_in_flight() {
+        runtime.poll_replay().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(runtime.application.applied_index(), 1024);
+    runtime.deliver(Event::ResumeApplication).unwrap();
+    assert_eq!(runtime.application.applied_index(), 1025);
 }
 
 #[test]

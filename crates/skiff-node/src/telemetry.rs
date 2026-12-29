@@ -68,6 +68,8 @@ instruments! {
         "WAL history page loads on cache misses", "{page}"),
     wal_history_load_ns: Counter<u64> = counter(meter, "skiff.wal.history.load.duration",
         "Time spent loading and decoding WAL history pages", "ns"),
+    replay_read_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.replay.read.duration",
+        "Time spent reading a committed application batch from the WAL"),
     local_log_index: Gauge<u64> = index_gauge(meter, "skiff.log.local.last.index",
         "Highest accepted local log index, including entries awaiting durability"),
     hot_log_entries: Gauge<u64> = meter
@@ -99,6 +101,12 @@ instruments! {
 }
 
 impl Telemetry {
+    pub(crate) fn replay_read(&self, duration: Duration) {
+        if let Some(inner) = &self.inner {
+            inner.replay_read_ns.record(duration_ns(duration), &[]);
+        }
+    }
+
     pub(crate) fn new(meter: Option<&Meter>) -> Self {
         Self {
             inner: meter.map(|meter| Arc::new(Instruments::new(meter))),

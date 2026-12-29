@@ -36,10 +36,13 @@ ordinary persistence effect queue.
    index lock, then read under a file-stability lock shared with suffix
    replacement and reclamation. Ordinary appends and rotation can continue
    during the scan. The reactor applies committed ranges in order in bounded
-   batches, borrowing the hot tail or using a replay buffer for archived
-   entries. A restarted application begins with empty state or a restored
-   local snapshot. A new committed request can trigger replay of the remaining
-   prefix. External side effects need their own replay and retry policy.
+   batches, borrowing the hot tail or reading one outstanding archived batch
+   on a worker. The reactor continues to process control traffic during that
+   read and applies the returned entries in order. The worker read duration
+   is recorded as `skiff.wal.replay.read.duration`. A restarted application
+   begins with empty state or a restored local snapshot. A new committed
+   request can trigger replay of the remaining prefix. External side effects
+   need their own replay and retry policy.
 
 ## Transport
 

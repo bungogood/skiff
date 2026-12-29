@@ -170,6 +170,12 @@ impl Node {
         }
         Ok(scratch)
     }
+
+    /// Whether a requested application batch starts in retained disk history.
+    #[must_use]
+    pub fn application_uses_history(&self, after: LogIndex) -> bool {
+        after < self.log.hot_base
+    }
 }
 
 fn accept_durable(

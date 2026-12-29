@@ -50,6 +50,7 @@ pub(super) fn open<A: Application>(
             Transfer::spawn(config, transfer, application_id, &storage, decode)
         })
         .transpose()?;
+    let read = storage.retained_reader();
     let writer = Writer::spawn_file(
         storage,
         WriterLimits {
@@ -81,7 +82,8 @@ pub(super) fn open<A: Application>(
         telemetry,
         application,
     )?
-    .with_busy_poll(config.performance.busy_poll);
+    .with_busy_poll(config.performance.busy_poll)
+    .with_replay(read)?;
     if let Some(transfer) = transfer {
         runtime = runtime.with_snapshot_transfer(transfer);
     }

@@ -178,7 +178,6 @@ impl SegmentedWal {
     ///
     /// Returns an error if the range is out of bounds or the records cannot be read.
     pub fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
-        let mut entries = Vec::new();
         if self.poisoned {
             return Err(Error::Poisoned);
         }
@@ -187,12 +186,7 @@ impl SegmentedWal {
             .read()
             .map_err(|_| Error::Poisoned)?
             .plan(range)?;
-        if let Some(plan) = plan {
-            plan.visit(&self.directory, |_, record, buffer| {
-                entries.push(record.take_entry(buffer));
-            })?;
-        }
-        Ok(entries)
+        plan.map_or_else(|| Ok(Vec::new()), |plan| plan.entries(&self.directory))
     }
 
     pub(crate) fn reader(&self) -> Reader {
