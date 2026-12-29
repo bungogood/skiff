@@ -383,11 +383,11 @@ mod tests {
         overall_timeout: Duration::from_secs(3),
     };
 
-    fn accept(listener: &SnapshotListener, limits: SnapshotLimits) -> IncomingSnapshot {
+    fn accept(listener: &SnapshotListener, limits: SnapshotLimits) -> io::Result<IncomingSnapshot> {
         let deadline = Instant::now() + limits.overall_timeout;
         loop {
-            if let Some(incoming) = listener.try_request(limits).unwrap() {
-                return incoming;
+            if let Some(incoming) = listener.try_request(limits)? {
+                return Ok(incoming);
             }
             assert!(Instant::now() < deadline, "connection was not accepted");
             thread::sleep(Duration::from_millis(1));
@@ -402,7 +402,7 @@ mod tests {
         let data = vec![42; COPY_BYTES * 2 + 1];
         thread::scope(|scope| {
             let serve = scope.spawn(|| {
-                let incoming = accept(&listener, LIMITS);
+                let incoming = accept(&listener, LIMITS).unwrap();
                 assert_eq!(incoming.request(), REQUEST);
                 assert_eq!(incoming.peer_addr().ip(), address.ip());
                 incoming.send(data.len() as u64, data.as_slice()).unwrap();
@@ -424,6 +424,7 @@ mod tests {
             thread::scope(|scope| {
                 let serve = scope.spawn(|| {
                     accept(&listener, LIMITS)
+                        .unwrap()
                         .send(length, &b"abc"[..])
                         .unwrap_err()
                 });
@@ -525,7 +526,7 @@ mod tests {
             ..LIMITS
         };
         assert_eq!(
-            listener.try_request(limits).unwrap_err().kind(),
+            accept(&listener, limits).unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
     }
@@ -544,7 +545,7 @@ mod tests {
         request[..4].copy_from_slice(REQUEST_MAGIC);
         REQUEST.encode(&mut request[4..]);
         client.write_all(&request).unwrap();
-        let incoming = accept(&listener, limits);
+        let incoming = accept(&listener, limits).unwrap();
         socket2::SockRef::from(&incoming.connection.stream)
             .set_send_buffer_size(COPY_BYTES)
             .unwrap();
