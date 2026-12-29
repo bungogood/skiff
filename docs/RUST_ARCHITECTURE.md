@@ -29,8 +29,8 @@ ordinary persistence effect queue.
   This does not detect a rollback of the whole directory to an older copy.
 - The log keeps a hot tail and sparse disk positions rather than materializing
   the full WAL at startup. The reactor reuses its effect queue and applies
-  committed ranges in order, borrowing the hot tail or using a bounded replay
-  buffer for archived entries. A restarted application begins with empty state or a restored
+  committed ranges in order in bounded batches, borrowing the hot tail or
+  using a replay buffer for archived entries. A restarted application begins with empty state or a restored
   local snapshot. A new committed request can trigger replay of the remaining
   prefix. External side effects need their own replay and retry policy.
 
@@ -43,8 +43,9 @@ datagram; TCP adds a two-byte length. A command has a one-byte codec tag.
 LZ4 also carries the expanded length and is selected only if the whole payload
 is smaller than raw. Replication and the WAL use the same payload
 bytes. Encoding a wire frame and writing a WAL record are separate copies;
-decoding receive buffers can share frame storage. Apply borrows raw commands
-and expands compressed commands into reusable scratch.
+decoding shares frame storage. UDP detaches short append frames from the
+receive slab when their slot is at least four times as wide. Apply borrows
+raw commands and expands compressed commands into reusable scratch.
 
 Multicast sends the live stream once. Control and single-requester repair
 stay directed. Overlapping repair requests can share a multicast send.

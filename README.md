@@ -31,7 +31,7 @@ test. For an interactive demo, try the
 Use `skiff-node` from Git. Rust 1.101 is required.
 
 ```sh
-cargo add --git https://github.com/bungogood/skiff.git --rev 9d098ef9e6659e09c13e6e8d02c1fb281099d64e skiff-node
+cargo add --git https://github.com/bungogood/skiff.git --rev 9f02fa65af7a09a925a6cb5cffd489366e35bd7a skiff-node
 ```
 
 Your application encodes commands and implements `StateMachine` for

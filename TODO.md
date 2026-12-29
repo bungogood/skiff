@@ -14,9 +14,11 @@ Wire v13 requires freshly bootstrapped voter directories.
      enter Raft. Test reopen with a changed budget and differently configured
      peers; keep WAL credits, election timers, and socket tuning node-local.
 2. **Memory and control progress under load.**
-   - [ ] Stop small retained commands from pinning full UDP receive slots.
-     Measure retained allocation bytes, RSS, and CPU on small and MTU-sized
-     appends before choosing where to compact.
+   - [x] Stop small append frames from keeping full UDP receive slots alive.
+     Check retained RSS on local small and MTU-sized appends.
+   - [x] Bound each hot and archived application batch.
+   - [ ] Profile receive allocation bytes, RSS, and CPU on the Linux
+     workload, including packed appends and follower catch-up.
    - [ ] Give the reactor bounded work per turn. Exercise safe control
      progress under a full WAL queue, blocked application, and cold repair,
      while preserving term/vote persistence and append ACK barriers.

@@ -114,12 +114,9 @@ impl Node {
             return;
         }
         let after = self.log.apply_requested_index;
-        let end = if after < self.log.hot_base {
-            // Replay old committed history in bounded batches after restart.
-            self.log.commit_index.min(after.saturating_add(1024))
-        } else {
-            self.log.commit_index
-        };
+        // A large commit can expose hot entries too; neither path should
+        // issue one unbounded application callback batch.
+        let end = self.log.commit_index.min(after.saturating_add(1024));
         self.log.apply_requested_index = end;
         effects.push_back(Effect::Apply {
             after,

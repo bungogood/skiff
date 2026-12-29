@@ -98,49 +98,67 @@ fn compacted_recovery_validates_anchor_and_replays_only_retained_entries() {
 }
 
 #[test]
-fn archived_replay_yields_between_batches() {
-    let suffix: Vec<_> = (41..=1065)
-        .map(|index| Entry {
-            index,
-            term: 4,
-            command: Bytes::new(),
-        })
-        .collect();
-    let mut node = recover_retained(&suffix);
-    let effects = node.step(Event::Received {
-        from: 2,
-        message: Message::AppendEntries {
-            term: 4,
-            prev_log_index: 1065,
-            prev_log_term: 4,
-            leader_commit: 1065,
-            entry: None,
-        },
-    });
-    let mut scratch = Vec::new();
-    assert!(effects.contains(&Effect::Apply {
-        after: 40,
-        through: 1064
-    }));
-    assert_eq!(
-        node.application_entries(40, 1064, &mut scratch).unwrap(),
-        &suffix[..1024]
-    );
-    assert_eq!(
-        node.step(Event::ApplicationCompleted(1064)),
-        [] as [Effect; 0]
-    );
-    assert_eq!(
-        node.step(Event::ResumeApplication),
-        [Effect::Apply {
-            after: 1064,
-            through: 1065
-        }]
-    );
-    assert_eq!(
-        node.application_entries(1064, 1065, &mut scratch).unwrap(),
-        &suffix[1024..]
-    );
+fn applying_hot_or_archived_entries_yields_between_batches() {
+    for after in [0, 40] {
+        let boundary = after + 1024;
+        let end = boundary + 1;
+        let suffix: Vec<_> = (after + 1..=end)
+            .map(|index| Entry {
+                index,
+                term: 4,
+                command: Bytes::new(),
+            })
+            .collect();
+        let mut node = if after == 0 {
+            Node::recover(
+                1,
+                [2, 3],
+                RecoveredState {
+                    hard_state: HardState {
+                        current_term: 4,
+                        voted_for: None,
+                    },
+                    log: suffix.clone(),
+                },
+            )
+            .unwrap()
+        } else {
+            recover_retained(&suffix)
+        };
+        let effects = node.step(Event::Received {
+            from: 2,
+            message: Message::AppendEntries {
+                term: 4,
+                prev_log_index: end,
+                prev_log_term: 4,
+                leader_commit: end,
+                entry: None,
+            },
+        });
+        let mut scratch = Vec::new();
+        assert!(effects.contains(&Effect::Apply {
+            after,
+            through: boundary
+        }));
+        assert_eq!(
+            node.application_entries(after, boundary, &mut scratch)
+                .unwrap(),
+            &suffix[..1024]
+        );
+        assert_eq!(node.step(Event::ApplicationCompleted(boundary)), []);
+        assert_eq!(
+            node.step(Event::ResumeApplication),
+            [Effect::Apply {
+                after: boundary,
+                through: end
+            }]
+        );
+        assert_eq!(
+            node.application_entries(boundary, end, &mut scratch)
+                .unwrap(),
+            &suffix[1024..]
+        );
+    }
 }
 
 #[test]
