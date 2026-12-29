@@ -84,9 +84,60 @@ theorem obsolete_suffix_is_not_published [DecidableEq Entry]
     recover ⟨retained, some replacement, obsolete⟩ = retained := by
   simp [recover, different]
 
+/-- Image and WAL files can become durable and be reclaimed independently.
+The root selects both components from the same generation. -/
+structure SnapshotFiles (Snapshot Log : Type) where
+  newRoot : Bool
+  oldImage : Option Snapshot
+  oldLog : Option Log
+  newImage : Option Snapshot
+  newLog : Option Log
+
+def recoverSnapshot (disk : SnapshotFiles Snapshot Log) : Option (Snapshot × Log) :=
+  let (image, log) := if disk.newRoot then (disk.newImage, disk.newLog)
+    else (disk.oldImage, disk.oldLog)
+  match image, log with
+  | some image, some log => some (image, log)
+  | _, _ => none
+
+/-- Adapter obligations: sync new files before publishing their root; sync
+the root before returning or unlinking old files. Before the root sync a
+crash may expose either root. The model assumes successful syncs survive. -/
+inductive SelectSnapshot (oldImage newImage : Snapshot) (oldLog newLog : Log) :
+    Outcome → SnapshotFiles Snapshot Log → Prop where
+  | staging (imageDurable logDurable : Bool) :
+      SelectSnapshot oldImage newImage oldLog newLog .interrupted
+        ⟨false, some oldImage, some oldLog,
+          if imageDurable then some newImage else none,
+          if logDurable then some newLog else none⟩
+  | renamed (newRoot : Bool) :
+      SelectSnapshot oldImage newImage oldLog newLog .interrupted
+        ⟨newRoot, some oldImage, some oldLog, some newImage, some newLog⟩
+  | synced (outcome : Outcome) (imageRemoved logRemoved : Bool) :
+      SelectSnapshot oldImage newImage oldLog newLog outcome
+        ⟨true, if imageRemoved then none else some oldImage,
+          if logRemoved then none else some oldLog, some newImage, some newLog⟩
+
+theorem snapshot_recovery_selects_one_generation
+    (step : SelectSnapshot oldImage newImage oldLog newLog outcome disk) :
+    recoverSnapshot disk = some (oldImage, oldLog) ∨
+      recoverSnapshot disk = some (newImage, newLog) := by
+  cases step with
+  | staging => simp [recoverSnapshot]
+  | renamed newRoot => cases newRoot <;> simp [recoverSnapshot]
+  | synced => simp [recoverSnapshot]
+
+theorem returned_snapshot_survives_reclamation
+    (step : SelectSnapshot oldImage newImage oldLog newLog .returned disk) :
+    recoverSnapshot disk = some (newImage, newLog) := by
+  cases step
+  simp [recoverSnapshot]
+
 assert_no_sorry recovery_preserves_stable_prefix
 assert_no_sorry returned_publishes_batch
 assert_no_sorry recovery_preserves_returned_prefix
 assert_no_sorry obsolete_suffix_is_not_published
+assert_no_sorry snapshot_recovery_selects_one_generation
+assert_no_sorry returned_snapshot_survives_reclamation
 
 end Skiff.WalPublication
