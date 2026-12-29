@@ -56,7 +56,7 @@ pub(crate) fn multicast_data_kind(kind: u8) -> bool {
     kind == DATA_BATCH_CURRENT || kind == DATA_BATCH_INHERITED
 }
 
-pub(crate) fn multicast_data_frame(frame: &[u8]) -> bool {
+pub(crate) fn append_data_frame(frame: &[u8]) -> bool {
     frame_kind(frame).is_some_and(multicast_data_kind)
 }
 

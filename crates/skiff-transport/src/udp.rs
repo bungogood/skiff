@@ -11,12 +11,12 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{
-    Datagram, DatagramTransport, Error, ReceivedDatagram, directed_control_prefix,
-    validate_receive_limits,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, directed_control_prefix,
+    protocol::append_data_frame, validate_receive_limits,
 };
 
 #[cfg(target_os = "linux")]
@@ -233,12 +233,23 @@ fn received_frame(
     truncated: bool,
 ) -> ReceivedDatagram {
     let max_datagram_bytes = capacity - 1;
-    let mut bytes = buffer.split_to(capacity).freeze();
-    bytes.truncate(length.min(max_datagram_bytes));
+    let truncated = truncated || length > max_datagram_bytes;
+    let length = length.min(max_datagram_bytes);
+    // Small entries may stay in the log for a long time. Keep them from
+    // pinning the receive slab when their slot is at least four times as wide.
+    let bytes = if !truncated && length <= capacity / 4 && append_data_frame(&buffer[..length]) {
+        let bytes = Frame::copy_from_slice(&buffer[..length]);
+        buffer.advance(capacity);
+        bytes
+    } else {
+        let mut bytes = buffer.split_to(capacity).freeze();
+        bytes.truncate(length);
+        bytes
+    };
     ReceivedDatagram {
         source,
         bytes,
-        truncated: truncated || length > max_datagram_bytes,
+        truncated,
     }
 }
 
@@ -265,4 +276,39 @@ fn receive_from(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use skiff_core::{Entry, Message};
+
+    use super::*;
+    use crate::protocol::{MAX_DATAGRAM_BYTES, encode};
+
+    #[test]
+    fn small_appends_do_not_hold_large_receive_slots() {
+        let source = "127.0.0.1:9402".parse().unwrap();
+        let capacity = MAX_DATAGRAM_BYTES + 1;
+        for (command_len, copied) in [(24, true), (1200, false)] {
+            let frame = encode(&Message::AppendEntries {
+                term: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entry: Some(Entry {
+                    term: 1,
+                    index: 1,
+                    command: vec![42; command_len].into(),
+                }),
+            })
+            .unwrap();
+            let mut slab = BytesMut::zeroed(2 * capacity);
+            slab[..frame.len()].copy_from_slice(&frame);
+            let slot = slab.as_ptr();
+            let received = received_frame(&mut slab, capacity, frame.len(), source, false);
+            assert_eq!(received.bytes, frame);
+            assert_eq!(received.bytes.as_ptr() != slot, copied);
+            assert_eq!(slab.len(), capacity);
+        }
+    }
 }

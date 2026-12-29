@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram,
-    protocol::{MAX_DATAGRAM_BYTES, multicast_data_frame},
+    protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
     validate_receive_limits,
 };
 
@@ -264,7 +264,7 @@ impl DatagramTransport for DtlsUdp {
                         .as_mut()
                         .and_then(|group| group.cipher.as_mut())
                         .is_some_and(|cipher| cipher.open(&mut packet))
-                    && multicast_data_frame(&packet.bytes)
+                    && append_data_frame(&packet.bytes)
                     && packet.bytes.len() <= max_datagram_bytes
                     && received.len() < max_datagrams
                 {
@@ -384,7 +384,7 @@ impl Group {
     ) -> Result<usize, Error> {
         if batch
             .iter()
-            .any(|datagram| !multicast_data_frame(datagram.bytes))
+            .any(|datagram| !append_data_frame(datagram.bytes))
         {
             return Err(Error::InvalidInput(
                 "only append data may use the multicast channel",
