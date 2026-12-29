@@ -47,28 +47,7 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub fn lookup<T>(
-        &self,
-        directory: &Path,
-        index: LogIndex,
-        mut select: impl FnMut(Position, Record, &mut Vec<u8>) -> T,
-    ) -> Result<Option<T>, Error> {
-        if !(self.first..=self.last).contains(&index) {
-            return Ok(None);
-        }
-        let mut result = None;
-        self.visit_records(directory, index..index + 1, |position, record, buffer| {
-            result = Some(select(position, record, buffer));
-        })?;
-        Ok(result)
-    }
-
-    pub fn visit_records(
-        &self,
-        directory: &Path,
-        range: Range<LogIndex>,
-        mut visit: impl FnMut(Position, Record, &mut Vec<u8>),
-    ) -> Result<(), Error> {
+    pub(super) fn plan(&self, range: Range<LogIndex>) -> Result<Option<ReadPlan>, Error> {
         if range.start < self.first || range.start > range.end || range.end - 1 > self.last {
             return Err(Error::InvalidRange {
                 start: range.start,
@@ -77,21 +56,49 @@ impl Index {
             });
         }
         if range.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let (&first, &start) = self
             .positions
             .range(..=range.start)
             .next_back()
             .expect("first WAL segment is indexed");
+        Ok(Some(ReadPlan {
+            first,
+            start,
+            end: self.end,
+            range,
+        }))
+    }
+}
+
+pub(super) struct ReadPlan {
+    first: LogIndex,
+    start: Position,
+    end: Position,
+    range: Range<LogIndex>,
+}
+
+impl ReadPlan {
+    pub(super) fn visit(
+        self,
+        directory: &Path,
+        mut visit: impl FnMut(Position, Record, &mut Vec<u8>),
+    ) -> Result<(), Error> {
+        let Self {
+            first,
+            start,
+            end,
+            range,
+        } = self;
         let mut index = first;
         let mut position = start;
         let mut buffer = Vec::new();
-        while position.segment <= self.end.segment {
+        while position.segment <= end.segment {
             let path = segment::path(directory, position.segment);
             let mut file = File::open(&path)?;
-            let limit = if position.segment == self.end.segment {
-                self.end.offset
+            let limit = if position.segment == end.segment {
+                end.offset
             } else {
                 segment::read_header(&mut file, &path)?.write_offset
             };
@@ -133,15 +140,21 @@ impl Index {
 pub(crate) struct Reader {
     directory: PathBuf,
     index: Arc<RwLock<Index>>,
+    rewrites: Arc<RwLock<()>>,
     page: RefCell<(u64, Vec<HistoryEntry>)>,
     read_stats: Cell<HistoryReadStats>,
 }
 
 impl Reader {
-    pub(super) fn new(directory: PathBuf, index: Arc<RwLock<Index>>) -> Self {
+    pub(super) fn new(
+        directory: PathBuf,
+        index: Arc<RwLock<Index>>,
+        rewrites: Arc<RwLock<()>>,
+    ) -> Self {
         Self {
             directory,
             index,
+            rewrites,
             page: RefCell::default(),
             read_stats: Cell::default(),
         }
@@ -153,21 +166,24 @@ impl Reader {
         through: LogIndex,
         select: impl FnOnce(&HistoryEntry) -> T,
     ) -> Result<T, String> {
+        // Keep segment files stable without freezing the append index.
+        // Rewrites take the same locks in this order.
+        let _stable_files = self
+            .rewrites
+            .read()
+            .map_err(|_| Error::Poisoned.to_string())?;
         let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
         if index < indexed.first || index > through.min(indexed.last) {
             return Err(format!("missing WAL entry {index}"));
         }
         let mut cache = self.page.borrow_mut();
         let (revision, page) = &mut *cache;
-        if *revision != indexed.revision {
-            page.clear();
-            *revision = indexed.revision;
-        }
-        if let Some(entry) = page
-            .first()
-            .and_then(|first| index.checked_sub(first.entry.index))
-            .and_then(|offset| usize::try_from(offset).ok())
-            .and_then(|offset| page.get(offset))
+        if *revision == indexed.revision
+            && let Some(entry) = page
+                .first()
+                .and_then(|first| index.checked_sub(first.entry.index))
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| page.get(offset))
         {
             return Ok(select(entry));
         }
@@ -177,17 +193,21 @@ impl Reader {
             .max(1)
             .saturating_add(INDEX_STRIDE)
             .min(through.min(indexed.last).saturating_add(1));
+        let scan = indexed
+            .plan(start..end)
+            .map_err(|error| error.to_string())?
+            .expect("page contains the requested index");
+        *revision = indexed.revision;
+        drop(indexed);
         page.clear();
         let started = Instant::now();
-        let loaded =
-            indexed.visit_records(&self.directory, start..end, |position, record, buffer| {
-                let byte_end =
-                    position.bytes_before + Entry::replication_bytes_for(record.command_len);
-                page.push(HistoryEntry {
-                    entry: record.take_entry(buffer),
-                    byte_end,
-                });
+        let loaded = scan.visit(&self.directory, |position, record, buffer| {
+            let byte_end = position.bytes_before + Entry::replication_bytes_for(record.command_len);
+            page.push(HistoryEntry {
+                entry: record.take_entry(buffer),
+                byte_end,
             });
+        });
         let mut stats = self.read_stats.get();
         stats.pages_loaded = stats.pages_loaded.saturating_add(1);
         stats.load_nanoseconds = stats
@@ -213,6 +233,10 @@ impl LogHistory for Reader {
         through: LogIndex,
         byte_end: u64,
     ) -> Result<(LogIndex, LogIndex), String> {
+        let _stable_files = self
+            .rewrites
+            .read()
+            .map_err(|_| Error::Poisoned.to_string())?;
         let indexed = self.index.read().map_err(|_| Error::Poisoned.to_string())?;
         if after < indexed.first - 1 {
             return Err(format!(

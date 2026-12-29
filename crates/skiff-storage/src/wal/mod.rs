@@ -47,6 +47,7 @@ pub struct SegmentedWal {
     last_index: LogIndex,
     durable_index: LogIndex,
     index: Arc<RwLock<Index>>,
+    rewrites: Arc<RwLock<()>>,
     preparation: Option<JoinHandle<Result<PreparedSegment, Error>>>,
     write_buffer: Vec<u8>,
     append_marks: Vec<(LogIndex, Position)>,
@@ -136,6 +137,7 @@ impl SegmentedWal {
             last_index,
             durable_index: last_index,
             index: Arc::new(RwLock::new(index)),
+            rewrites: Arc::new(RwLock::new(())),
             preparation: None,
             write_buffer: Vec::new(),
             append_marks: Vec::new(),
@@ -180,17 +182,43 @@ impl SegmentedWal {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        self.index
+        let plan = self
+            .index
             .read()
             .map_err(|_| Error::Poisoned)?
-            .visit_records(&self.directory, range, |_, record, buffer| {
+            .plan(range)?;
+        if let Some(plan) = plan {
+            plan.visit(&self.directory, |_, record, buffer| {
                 entries.push(record.take_entry(buffer));
             })?;
+        }
         Ok(entries)
     }
 
     pub(crate) fn reader(&self) -> Reader {
-        Reader::new(self.directory.clone(), Arc::clone(&self.index))
+        Reader::new(
+            self.directory.clone(),
+            Arc::clone(&self.index),
+            Arc::clone(&self.rewrites),
+        )
+    }
+
+    fn lookup<T>(
+        &self,
+        index: LogIndex,
+        mut select: impl FnMut(Position, Record) -> T,
+    ) -> Result<Option<T>, Error> {
+        let indexed = self.index.read().map_err(|_| Error::Poisoned)?;
+        if !(indexed.first..=indexed.last).contains(&index) {
+            return Ok(None);
+        }
+        let plan = indexed.plan(index..index + 1)?.expect("single entry range");
+        drop(indexed);
+        let mut result = None;
+        plan.visit(&self.directory, |position, record, _| {
+            result = Some(select(position, record));
+        })?;
+        Ok(result)
     }
 
     #[must_use]
@@ -253,11 +281,9 @@ impl SegmentedWal {
             if position.index > self.durable_index {
                 return Err(Error::InvalidSnapshotPosition(position));
             }
-            let anchor = self.index.read().map_err(|_| Error::Poisoned)?.lookup(
-                &self.directory,
-                position.index,
-                |location, record, _| (location.segment, record.term),
-            )?;
+            let anchor = self.lookup(position.index, |location, record| {
+                (location.segment, record.term)
+            })?;
             let Some((id, term)) = anchor else {
                 return Err(Error::InvalidSnapshotPosition(position));
             };
@@ -324,16 +350,16 @@ impl SegmentedWal {
             next.snapshot = Some((position, SnapshotLog::Empty));
             Some(active)
         };
-        let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
         let first = if let Some(active) = &fresh {
             Position::segment_start(active.id, 0)
+        } else if let Some(first) = self.lookup(first_index, |location, _| location)? {
+            first
         } else {
-            // Resolve the first visible record before removing any sparse marks.
-            indexed
-                .lookup(&self.directory, first_index, |location, _, _| location)?
-                .unwrap_or(indexed.end)
+            self.index.read().map_err(|_| Error::Poisoned)?.end
         };
+        let stable_files = self.rewrites.write().map_err(|_| Error::Poisoned)?;
         select_image(&self.directory, &mut self.root, prepared, next)?;
+        let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
         if let Some(active) = fresh {
             self.active = active;
             self.batch_start = self.active.write_offset;
@@ -349,8 +375,9 @@ impl SegmentedWal {
         indexed.first = first_index;
         indexed.positions.insert(first_index, first);
         indexed.revision += 1;
-        segment::reclaim_prefix(&self.directory, &segments, next.first)?;
         drop(indexed);
+        segment::reclaim_prefix(&self.directory, &segments, next.first)?;
+        drop(stable_files);
         let images = snapshot::obsolete_images(&self.directory, position.index)?;
         snapshot::reclaim_images(&self.directory, images)?;
         Ok(())
@@ -422,12 +449,14 @@ impl SegmentedWal {
         {
             prepared.discard()?;
         }
-        let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
-        let cut = indexed
-            .lookup(&self.directory, entry.index, |position, _, _| position)?
+        let cut = self
+            .lookup(entry.index, |position, _| position)?
             .expect("replacement index is present");
+        let rewrites = Arc::clone(&self.rewrites);
+        let _stable_files = rewrites.write().map_err(|_| Error::Poisoned)?;
         let header = truncate::plan(&self.directory, cut.segment, cut.offset, entry.index - 1)?;
         let file = truncate::publish(&self.directory, header, &mut self.root)?;
+        let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
         self.active = ActiveSegment::new(file, header);
         self.batch_start = header.write_offset;
         self.batch_crc = 0;
@@ -816,6 +845,40 @@ mod tests {
             term,
             command: vec![u8::try_from(term).unwrap(); 32].into(),
         }
+    }
+
+    #[test]
+    fn a_cold_read_plan_survives_append_and_rotation() {
+        let dir = tempdir().unwrap();
+        let mut wal = SegmentedWal::open(dir.path(), config()).unwrap();
+        let initial = entry(1, 1);
+        wal.append_batch(std::slice::from_ref(&initial)).unwrap();
+        let rewrites = Arc::clone(&wal.rewrites);
+        let stable_files = rewrites.read().unwrap();
+        let plan = wal.index.read().unwrap().plan(1..2).unwrap().unwrap();
+        let initial_segment = wal.active.id;
+
+        let (done, appended) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let tail: Vec<_> = (2..=600).map(|index| entry(index, 1)).collect();
+                wal.append_batch(&tail).unwrap();
+                wal.sync().unwrap();
+                assert!(wal.active.id > initial_segment);
+                done.send(()).unwrap();
+            });
+            let finished = appended.recv_timeout(std::time::Duration::from_secs(5));
+            if finished.is_ok() {
+                let mut read = Vec::new();
+                plan.visit(dir.path(), |_, record, buffer| {
+                    read.push(record.take_entry(buffer));
+                })
+                .unwrap();
+                assert_eq!(read, [initial]);
+            }
+            drop(stable_files);
+            finished.unwrap();
+        });
     }
 
     fn publish_retained_fixture(

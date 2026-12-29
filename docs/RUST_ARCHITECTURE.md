@@ -32,11 +32,14 @@ ordinary persistence effect queue.
   snapshot. A truncation intent updates the root before reusing the suffix.
   This does not detect a rollback of the whole directory to an older copy.
 - The log keeps a hot tail and sparse disk positions rather than materializing
-  the full WAL at startup. The reactor reuses its effect queue and applies
-  committed ranges in order in bounded batches, borrowing the hot tail or
-  using a replay buffer for archived entries. A restarted application begins with empty state or a restored
-  local snapshot. A new committed request can trigger replay of the remaining
-  prefix. External side effects need their own replay and retry policy.
+   the full WAL at startup. Cold reads capture their scan bounds under the
+   index lock, then read under a file-stability lock shared with suffix
+   replacement and reclamation. Ordinary appends and rotation can continue
+   during the scan. The reactor applies committed ranges in order in bounded
+   batches, borrowing the hot tail or using a replay buffer for archived
+   entries. A restarted application begins with empty state or a restored
+   local snapshot. A new committed request can trigger replay of the remaining
+   prefix. External side effects need their own replay and retry policy.
 
 ## Transport
 

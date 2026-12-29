@@ -25,9 +25,11 @@ Wire v13 requires freshly bootstrapped voter directories.
    - [ ] Exercise control progress while application callbacks and cold
      repair are stalled. Bound remaining per-turn work in the effect and
      outbound paths.
-   - [ ] Remove filesystem I/O from the shared history-index lock and take
-     cold repair/replay off the Raft transition path. Stage segment preparation
-     outside snapshot activation and measure the remaining publication pause.
+   - [x] Remove filesystem I/O from the shared history-index lock. Check
+     that append and segment rotation can finish during a planned cold read.
+   - [ ] Take cold repair/replay off the Raft transition path.
+   - [ ] Stage segment preparation outside snapshot activation and measure
+     the remaining publication pause.
 3. **Bounded send work.**
    - [ ] Replace per-entry send effects and receiver regrouping with bounded
      range work. Keep planned, transport-accepted, received, and durable
