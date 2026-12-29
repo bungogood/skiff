@@ -22,8 +22,12 @@ struct Args {
     configs: Vec<PathBuf>,
     #[arg(long, default_value = "1000")]
     operations: NonZeroUsize,
+    /// Size of one ledger operation, including its index.
     #[arg(long, default_value = "256")]
     command_bytes: NonZeroUsize,
+    /// Pack this many ledger operations into each replicated command.
+    #[arg(long, default_value = "1")]
+    operations_per_command: NonZeroUsize,
 }
 
 fn main() -> Result<(), Error> {
@@ -34,12 +38,13 @@ fn main() -> Result<(), Error> {
         return Err("use at least eight command bytes".into());
     }
     let target_bytes = operations.checked_mul(width).ok_or("workload too large")?;
+    let per_command = args.operations_per_command.get().min(operations);
     let mut voters = Vec::new();
     let mut result = (|| {
         for path in &args.configs {
             voters.push(start(path, operations, width)?);
         }
-        measure(&mut voters, operations, width, target_bytes)
+        measure(&mut voters, operations, width, per_command, target_bytes)
     })();
     for voter in voters {
         result = result.and(voter.node.shutdown());
@@ -85,20 +90,26 @@ impl StateMachine for Ledger {
         if command.is_empty() {
             return Ok(());
         }
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ledger workload");
-        let (prefix, data) = command.split_at_checked(INDEX_BYTES).ok_or_else(invalid)?;
-        let index = u64::from_be_bytes(prefix.try_into().expect("fixed index"));
-        if *next == self.operations
-            || index != *next as u64
-            || command.len() != self.width
-            || !data.iter().all(|&byte| byte == pattern(index))
-        {
-            return Err(invalid());
+        let operations = command.chunks_exact(self.width);
+        let end = *next + operations.len();
+        if !operations.remainder().is_empty() || end > self.operations {
+            return Err(invalid_ledger());
         }
-        *next += 1;
-        self.applied.store(*next, Ordering::Release);
+        for (expected, operation) in (*next..end).zip(operations) {
+            let (prefix, data) = operation.split_at(INDEX_BYTES);
+            let index = u64::from_be_bytes(prefix.try_into().expect("fixed index"));
+            if index != expected as u64 || !data.iter().all(|&byte| byte == pattern(index)) {
+                return Err(invalid_ledger());
+            }
+        }
+        *next = end;
+        self.applied.store(end, Ordering::Release);
         Ok(())
     }
+}
+
+fn invalid_ledger() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid ledger workload")
 }
 
 fn pattern(index: u64) -> u8 {
@@ -126,13 +137,14 @@ fn measure(
     voters: &mut [LedgerVoter],
     operations: usize,
     width: usize,
+    per_command: usize,
     target_bytes: usize,
 ) -> Result<(), Error> {
     if voters
         .iter()
-        .any(|voter| width > voter.client.max_command_bytes())
+        .any(|voter| width * per_command > voter.client.max_command_bytes())
     {
-        return Err("command exceeds a voter's configured limit".into());
+        return Err("packed command exceeds a voter's configured byte limit".into());
     }
     let elected = leader(voters)?;
     if voters
@@ -142,14 +154,18 @@ fn measure(
         return Err("use fresh data directories for the benchmark".into());
     }
     let start = Instant::now();
-    let mut command = vec![0; width];
-    let mut samples = Vec::with_capacity(operations);
+    let mut command = vec![0; width * per_command];
+    let mut samples = Vec::with_capacity(operations.div_ceil(per_command));
     let leader = &mut voters[elected].client;
-    for index in 0..operations as u64 {
-        command[..INDEX_BYTES].copy_from_slice(&index.to_be_bytes());
-        command[INDEX_BYTES..].fill(pattern(index));
+    for first in (0..operations).step_by(per_command) {
+        let count = per_command.min(operations - first);
+        let payload = &mut command[..count * width];
+        for (index, operation) in (first as u64..).zip(payload.chunks_exact_mut(width)) {
+            operation[..INDEX_BYTES].copy_from_slice(&index.to_be_bytes());
+            operation[INDEX_BYTES..].fill(pattern(index));
+        }
         let sent = Instant::now();
-        leader.execute(&command, TIMEOUT)?;
+        leader.execute(payload, TIMEOUT)?;
         samples.push(sent.elapsed());
     }
     let clients_done = Instant::now();
@@ -164,11 +180,14 @@ fn measure(
     }
     let all_done = start.elapsed();
     samples.sort_unstable();
-    let percentile = |p: usize| samples[(operations * p).div_ceil(100) - 1];
+    let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
+    let user_bytes_per_second = target_bytes as u128 * 1_000_000_000 / all_done.as_nanos().max(1);
     println!(
-        "verified voters=3 clients=1 operations={operations} \
-         bytes_per_voter={target_bytes} client_elapsed={:?} \
-         all_applied_elapsed={all_done:?} p50={:?} p95={:?} p99={:?}",
+        "verified voters=3 clients=1 operations={operations} commands={} \
+         bytes_per_voter={target_bytes} user_bytes_per_second={user_bytes_per_second} \
+         client_elapsed={:?} all_applied_elapsed={all_done:?} \
+         command_p50={:?} command_p95={:?} command_p99={:?}",
+        samples.len(),
         clients_done.duration_since(start),
         percentile(50),
         percentile(95),

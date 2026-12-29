@@ -15,9 +15,14 @@ target/release/skiff-bench "$demo/node-1.toml" "$demo/node-2.toml" "$demo/node-3
 
 This is a single-client, closed-loop run over UDP unicast. Its commands are
 compressible. The ledger on each voter checks every operation ID and payload
-and rejects duplicates. The output reports p50/p95/p99 client latency, the
-total user bytes applied on each voter, and elapsed time through the last
-observed apply. It does not measure saturation, RESP overhead, or NIC rate.
+and rejects duplicates. The output reports p50/p95/p99 latency per blocking
+command and user bytes/s through the last voter to finish applying. It does
+not measure saturation, RESP overhead, or NIC rate.
+
+Use `--operations-per-command 5` with `--command-bytes 256` to pack up to five
+ledger operations into one replicated command. The packed bytes must fit the
+voter's command limit. This amortizes durability and replication across the
+operations while keeping one outstanding blocking call.
 
 ## Published measurements
 
