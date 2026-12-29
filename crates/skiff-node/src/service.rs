@@ -18,8 +18,7 @@ use crate::snapshot::{self, Checkpoint, SnapshotClient, SnapshotStateMachine, Sn
 use crate::telemetry::Telemetry;
 use crate::{disk, payload};
 
-type Reply<R> = SyncSender<Result<R, ClientError>>;
-type PendingReply<R> = (LogPosition, Reply<R>);
+type Reply<R> = (u64, Result<R, ClientError>);
 /// A setup or terminal error with its original cause where available.
 pub type VoterError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,14 +38,16 @@ pub trait StateMachine: Send + 'static {
 
 /// A bounded handle for submitting commands to one local voter.
 pub struct Client<R> {
-    requests: SyncSender<Request<R>>,
+    requests: SyncSender<Request>,
+    replies: Receiver<Reply<R>>,
+    request_id: u64,
     command_limit: usize,
     encoder: payload::CommandEncoder,
 }
 
-struct Request<R> {
+struct Request {
+    id: u64,
     command: Bytes,
-    reply: Reply<R>,
     timing: Timing,
 }
 
@@ -108,21 +109,29 @@ impl<R> Client<R> {
         if command.len() > self.command_limit {
             return Err(ClientError::CommandTooLarge);
         }
+        while self.replies.try_recv().is_ok() {}
+        self.request_id = self.request_id.wrapping_add(1);
+        let id = self.request_id;
         let command = self.encoder.encode(command);
-        let (reply, result) = mpsc::sync_channel(1);
         self.requests
             .try_send(Request {
+                id,
                 command,
-                reply,
                 timing,
             })
             .map_err(|error| match error {
                 TrySendError::Full(_) => ClientError::Busy,
                 TrySendError::Disconnected(_) => ClientError::Unavailable,
             })?;
-        result
-            .recv_timeout(timing.remaining(Instant::now()))
-            .map_err(|_| ClientError::OutcomeUnknown)?
+        loop {
+            let (reply_id, result) = self
+                .replies
+                .recv_timeout(timing.remaining(Instant::now()))
+                .map_err(|_| ClientError::OutcomeUnknown)?;
+            if reply_id == id {
+                return result;
+            }
+        }
     }
 }
 
@@ -216,6 +225,9 @@ impl Voter {
         let command_limit =
             payload::max_command_bytes(config.append_frame_bytes() - APPEND_OVERHEAD_BYTES);
         let (requests, receive) = mpsc::sync_channel(1);
+        // After the client drains stale replies, the worker may still answer
+        // one admitted and one queued request, as well as the new call.
+        let (reply, replies) = mpsc::sync_channel(3);
         let snapshots_enabled = snapshots.is_some();
         let (ready, startup) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -234,6 +246,7 @@ impl Voter {
                         machine,
                         state,
                         requests: receive,
+                        replies: reply,
                         applied: position,
                         decode_scratch: Vec::new(),
                         snapshots,
@@ -281,6 +294,8 @@ impl Voter {
         }
         let client = Client {
             requests,
+            replies,
+            request_id: 0,
             command_limit,
             encoder: payload::CommandEncoder::new(),
         };
@@ -340,12 +355,13 @@ impl Drop for Voter {
 struct ClientApplication<M: StateMachine> {
     machine: M,
     state: M::State,
-    requests: Receiver<Request<M::Reply>>,
+    requests: Receiver<Request>,
+    replies: SyncSender<Reply<M::Reply>>,
     applied: LogPosition,
     decode_scratch: Vec<u8>,
     snapshots: Option<Snapshots<M>>,
-    admission: Option<Reply<M::Reply>>,
-    pending: Option<PendingReply<M::Reply>>,
+    admission: Option<u64>,
+    pending: Option<(LogPosition, u64)>,
     telemetry: Telemetry,
 }
 
@@ -363,9 +379,11 @@ impl<M: StateMachine> Application for ClientApplication<M> {
             .pending
             .as_ref()
             .is_some_and(|(location, _)| location.index <= position.index)
-            && let Some((_, reply)) = self.pending.take()
+            && let Some((_, id)) = self.pending.take()
         {
-            let _ = reply.try_send(Err(ClientError::OutcomeUnknown));
+            let _ = self
+                .replies
+                .try_send((id, Err(ClientError::OutcomeUnknown)));
         }
         std::mem::replace(&mut self.state, state)
     }
@@ -377,13 +395,13 @@ impl<M: StateMachine> Application for ClientApplication<M> {
     }
 
     fn accepts(&mut self, command: &[u8]) -> bool {
-        payload::with_command(command, &mut self.decode_scratch, |_| ()).is_ok()
+        payload::command_bytes(command, &mut self.decode_scratch).is_some()
     }
 
     fn next_proposal(&mut self, node: &Node) -> Option<Bytes> {
         let Request {
+            id,
             command,
-            reply,
             timing,
         } = self.requests.try_recv().ok()?;
         // The sole client has already returned from its preceding call.
@@ -392,40 +410,42 @@ impl<M: StateMachine> Application for ClientApplication<M> {
             return None;
         }
         if node.role() == Role::Leader {
-            self.admission = Some(reply);
+            self.admission = Some(id);
             return Some(command);
         }
         self.telemetry.proposal_deferred("not_leader");
-        let _ = reply.try_send(Err(ClientError::NotLeader(node.leader_id())));
+        let _ = self
+            .replies
+            .try_send((id, Err(ClientError::NotLeader(node.leader_id()))));
         None
     }
 
     fn proposal_admission(&mut self, entry: Option<&Entry>) {
-        let reply = self.admission.take().expect("client proposal in progress");
+        let id = self.admission.take().expect("client proposal in progress");
         if let Some(entry) = entry {
-            self.pending = Some((entry.position(), reply));
+            self.pending = Some((entry.position(), id));
         } else {
-            let _ = reply.try_send(Err(ClientError::Busy));
+            let _ = self.replies.try_send((id, Err(ClientError::Busy)));
         }
     }
 
     fn apply(&mut self, entries: &[Entry]) -> Result<LogIndex, Self::Error> {
         let mut bytes = 0;
         for entry in entries {
-            let response =
-                payload::with_command(&entry.command, &mut self.decode_scratch, |command| {
-                    bytes += command.len() as u64;
-                    self.machine.apply(&mut self.state, command)
-                })
-                .map_err(io::Error::other)??;
+            let command = payload::command_bytes(&entry.command, &mut self.decode_scratch)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid command payload")
+                })?;
+            let response = self.machine.apply(&mut self.state, command)?;
+            bytes += command.len() as u64;
             // A higher term may replace the same index with a different request.
             if self
                 .pending
                 .as_ref()
                 .is_some_and(|(location, _)| *location == entry.position())
-                && let Some((_, reply)) = self.pending.take()
+                && let Some((_, id)) = self.pending.take()
             {
-                let _ = reply.try_send(Ok(response));
+                let _ = self.replies.try_send((id, Ok(response)));
             }
         }
         if let Some(last) = entries.last() {
@@ -433,5 +453,39 @@ impl<M: StateMachine> Application for ClientApplication<M> {
         }
         self.telemetry.commands_applied(entries.len() as u64, bytes);
         Ok(self.applied.index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_reply_cannot_complete_the_next_call() {
+        let (requests, receive) = mpsc::sync_channel(1);
+        let (reply, replies) = mpsc::sync_channel(3);
+        let mut client = Client {
+            requests,
+            replies,
+            request_id: 0,
+            command_limit: 16,
+            encoder: payload::CommandEncoder::new(),
+        };
+        assert!(matches!(
+            client.execute(b"first", Duration::ZERO),
+            Err(ClientError::OutcomeUnknown)
+        ));
+        let first = receive.try_recv().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let next = receive.recv().unwrap();
+                reply.send((first.id, Ok("old"))).unwrap();
+                reply.send((next.id, Ok("new"))).unwrap();
+            });
+            assert_eq!(
+                client.execute(b"next", Duration::from_secs(1)).unwrap(),
+                "new"
+            );
+        });
     }
 }

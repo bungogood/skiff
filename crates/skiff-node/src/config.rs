@@ -9,9 +9,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use skiff_core::NodeId;
 use skiff_transport::UDP_ENCRYPTION_OVERHEAD;
-use skiff_transport::protocol::{
-    APPEND_OVERHEAD_BYTES, MAX_DATAGRAM_BYTES, MIN_APPEND_FRAME_BYTES,
-};
+use skiff_transport::protocol::{MAX_DATAGRAM_BYTES, MIN_APPEND_FRAME_BYTES};
 
 use crate::runtime::max_wal_record_bytes;
 
@@ -486,11 +484,9 @@ impl NodeConfig {
 
     fn validate_payload(&self) -> Result<(), String> {
         let frame_bytes = self.performance.append_frame_bytes;
-        let min_frame_bytes =
-            MIN_APPEND_FRAME_BYTES.max(APPEND_OVERHEAD_BYTES + crate::payload::MIN_PAYLOAD_BYTES);
-        if !(min_frame_bytes..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
+        if !(MIN_APPEND_FRAME_BYTES..=MAX_DATAGRAM_BYTES).contains(&frame_bytes) {
             return Err(format!(
-                "performance.append_frame_bytes must be between {min_frame_bytes} and {MAX_DATAGRAM_BYTES}"
+                "performance.append_frame_bytes must be between {MIN_APPEND_FRAME_BYTES} and {MAX_DATAGRAM_BYTES}"
             ));
         }
         Ok(())

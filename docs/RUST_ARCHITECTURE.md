@@ -36,9 +36,10 @@ ordinary persistence effect queue.
 
 ## Transport
 
-V10 frames use CRC32C and bounded append batches. UDP delivers a frame per
-datagram; TCP adds a two-byte length. Each new command is one `SP1` entry:
-LZ4 when smaller, otherwise raw. Replication and the WAL use the same payload
+V11 frames use CRC32C and bounded append batches. UDP delivers a frame per
+datagram; TCP adds a two-byte length. A command has a one-byte codec tag.
+LZ4 also carries the expanded length and is selected only if the whole payload
+is smaller than raw. Replication and the WAL use the same payload
 bytes. Encoding a wire frame and writing a WAL record are separate copies;
 decoding receive buffers can share frame storage. Apply borrows raw commands
 and expands compressed commands into reusable scratch.
@@ -51,8 +52,8 @@ In a deterministic nine-voter test, four appends produced 32 unicast send
 effects or four multicast effects before runtime packing. That is a packet
 fanout comparison, not a throughput result.
 
-The WAL and wire formats are independent of the package version. Upgrade
-voters together; there is no mixed-wire-version negotiation. AF_XDP and
+The WAL and wire formats are independent of the package version. V11
+requires freshly bootstrapped voter storage. AF_XDP and
 DPDK are opt-in Linux receive paths; see [setup and evidence](KERNEL_BYPASS.md).
 
 ## Node configuration

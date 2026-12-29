@@ -24,7 +24,7 @@ pub const MIN_APPEND_FRAME_BYTES: usize = BATCH_OVERHEAD + INDEX_BYTES + LENGTH_
 
 const MAGIC: &[u8; 2] = b"SK";
 
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 const TAG_BYTES: usize = MAGIC.len() + size_of_val(&VERSION) + size_of::<u8>();
 const INDEX_BYTES: usize = size_of::<u64>();
 const CRC_BYTES: usize = size_of::<u32>();

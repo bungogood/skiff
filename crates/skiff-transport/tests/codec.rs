@@ -79,7 +79,7 @@ fn wire_magic_must_match() {
         retry_index: 3,
     };
     let frame = encode(&ack).unwrap();
-    assert_eq!(&frame[..3], b"SK\x0a");
+    assert_eq!(&frame[..3], b"SK\x0b");
     for magic in [b"XK", b"SX"] {
         let packet = edit(frame.clone(), |bytes| {
             bytes[..2].copy_from_slice(magic);

@@ -1,112 +1,77 @@
-use crate::runtime::RuntimeError;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use lz4_flex::block::{
     CompressTable, compress_into_with_table, decompress_into, get_maximum_output_size,
 };
 
-const MAGIC: &[u8; 3] = b"SP1";
 const RAW: u8 = 0;
 const LZ4: u8 = 1;
-const HEADER_BYTES: usize = 8;
-const LENGTH_BYTES: usize = 2;
-pub(crate) const MIN_PAYLOAD_BYTES: usize = HEADER_BYTES + LENGTH_BYTES;
+const RAW_HEADER_BYTES: usize = 1;
+const LZ4_HEADER_BYTES: usize = 1 + size_of::<u16>();
 const MAX_EXPANDED_BYTES: usize = 8 * 1024;
 
 pub(crate) struct CommandEncoder {
-    raw: BytesMut,
-    compressed: BytesMut,
+    scratch: Vec<u8>,
     table: CompressTable,
 }
 
 impl CommandEncoder {
     pub(crate) fn new() -> Self {
         Self {
-            raw: BytesMut::new(),
-            compressed: BytesMut::new(),
+            scratch: Vec::new(),
             table: CompressTable::small(),
         }
     }
 
-    /// Copy the caller's command once into a raw candidate. Compress directly
-    /// into a second candidate and reuse the allocation that loses.
+    /// Compress directly from the caller's slice, then copy only the winning
+    /// representation into an owned buffer.
     pub(crate) fn encode(&mut self, command: &[u8]) -> Bytes {
-        let expanded = LENGTH_BYTES + command.len();
-        self.raw.clear();
-        self.raw.reserve(HEADER_BYTES + expanded);
-        self.raw.extend_from_slice(&command_header(RAW, expanded));
-        self.raw
-            .put_u16(u16::try_from(command.len()).expect("bounded command"));
-        self.raw.extend_from_slice(command);
-
-        self.compressed
-            .resize(HEADER_BYTES + get_maximum_output_size(expanded), 0);
-        let size = compress_into_with_table(
-            &self.raw[HEADER_BYTES..],
-            &mut self.compressed[HEADER_BYTES..],
-            &mut self.table,
-        )
-        .expect("scratch fits the command");
-        if size < expanded {
-            self.compressed[..HEADER_BYTES].copy_from_slice(&command_header(LZ4, expanded));
-            self.compressed.truncate(HEADER_BYTES + size);
-            std::mem::take(&mut self.compressed).freeze()
-        } else {
-            std::mem::take(&mut self.raw).freeze()
+        if command.len() >= LZ4_HEADER_BYTES {
+            let needed = get_maximum_output_size(command.len());
+            self.scratch.resize(self.scratch.len().max(needed), 0);
+            let size = compress_into_with_table(command, &mut self.scratch, &mut self.table)
+                .expect("scratch fits the command");
+            if LZ4_HEADER_BYTES + size < RAW_HEADER_BYTES + command.len() {
+                let mut block = BytesMut::with_capacity(LZ4_HEADER_BYTES + size);
+                block.put_u8(LZ4);
+                block.put_u16(u16::try_from(command.len()).expect("bounded command"));
+                block.extend_from_slice(&self.scratch[..size]);
+                return block.freeze();
+            }
         }
+        let mut block = BytesMut::with_capacity(RAW_HEADER_BYTES + command.len());
+        block.put_u8(RAW);
+        block.extend_from_slice(command);
+        block.freeze()
     }
 }
 
 pub(crate) const fn max_command_bytes(max_payload: usize) -> usize {
-    let limit = max_payload.saturating_sub(HEADER_BYTES + LENGTH_BYTES);
-    if limit < MAX_EXPANDED_BYTES - LENGTH_BYTES {
+    let limit = max_payload.saturating_sub(RAW_HEADER_BYTES);
+    if limit < MAX_EXPANDED_BYTES {
         limit
     } else {
-        MAX_EXPANDED_BYTES - LENGTH_BYTES
+        MAX_EXPANDED_BYTES
     }
 }
 
 /// Borrow a raw command or expand one compressed block into reusable scratch.
-pub(crate) fn with_command<R>(
-    block: &[u8],
-    scratch: &mut Vec<u8>,
-    apply: impl FnOnce(&[u8]) -> R,
-) -> Result<R, RuntimeError> {
-    let invalid = || RuntimeError::new("invalid single-command payload block");
-    let [b'S', b'P', b'1', codec, 0, 1, size_hi, size_lo, body @ ..] = block else {
-        return Err(invalid());
-    };
-    let size = usize::from(u16::from_be_bytes([*size_hi, *size_lo]));
-    if !(LENGTH_BYTES..=MAX_EXPANDED_BYTES).contains(&size) {
-        return Err(invalid());
-    }
-    let mut body = match *codec {
-        RAW if body.len() == size => body,
-        LZ4 if !body.is_empty() && body.len() < size => {
-            scratch.resize(size, 0);
-            if decompress_into(body, scratch).map_err(|_| invalid())? != size {
-                return Err(invalid());
+pub(crate) fn command_bytes<'a>(block: &'a [u8], scratch: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+    match block {
+        [RAW, body @ ..] if body.len() <= MAX_EXPANDED_BYTES => Some(body),
+        [LZ4, size_hi, size_lo, body @ ..] => {
+            let size = usize::from(u16::from_be_bytes([*size_hi, *size_lo]));
+            if size > MAX_EXPANDED_BYTES
+                || body.is_empty()
+                || block.len() >= RAW_HEADER_BYTES + size
+            {
+                return None;
             }
-            scratch.as_slice()
+            scratch.resize(scratch.len().max(size), 0);
+            let command = &mut scratch[..size];
+            (decompress_into(body, command).ok()? == size).then_some(command)
         }
-        _ => return Err(invalid()),
-    };
-    if body.len() != size || usize::from(body.try_get_u16().map_err(|_| invalid())?) != body.len() {
-        return Err(invalid());
+        _ => None,
     }
-    Ok(apply(body))
-}
-
-fn command_header(codec: u8, expanded: usize) -> [u8; HEADER_BYTES] {
-    let mut header = [0; HEADER_BYTES];
-    header[..MAGIC.len()].copy_from_slice(MAGIC);
-    header[3] = codec;
-    header[5] = 1;
-    header[6..].copy_from_slice(
-        &u16::try_from(expanded)
-            .expect("bounded block")
-            .to_be_bytes(),
-    );
-    header
 }
 
 #[cfg(test)]
@@ -119,10 +84,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_raw_blocks_with_invalid_command_boundaries() {
+    fn rejects_missing_or_invalid_payload_headers() {
         let mut scratch = Vec::new();
-        assert!(with_command(b"SP1\0\0\x01\0\x03\0\x02x", &mut scratch, |_| ()).is_err());
-        assert!(with_command(b"SP1\0\0\x01\0\x03\0\0x", &mut scratch, |_| ()).is_err());
+        for block in [&b""[..], b"\x01", b"\x01\xff\xffx", b"\x01\0\x03x"] {
+            assert!(command_bytes(block, &mut scratch).is_none());
+        }
+        assert_eq!(command_bytes(&[RAW], &mut scratch), Some(&[][..]));
     }
 
     #[test]
@@ -130,36 +97,27 @@ mod tests {
         let mut encoder = CommandEncoder::new();
         let mut scratch = Vec::new();
         let raw = encoder.encode(b"raw");
-        assert_eq!(raw[3], RAW);
-        with_command(&raw, &mut scratch, |command| {
-            assert_eq!(command, b"raw");
-            assert_eq!(
-                command.as_ptr(),
-                raw[HEADER_BYTES + LENGTH_BYTES..].as_ptr()
-            );
-        })
-        .unwrap();
+        assert_eq!(raw[0], RAW);
+        let command = command_bytes(&raw, &mut scratch).unwrap();
+        assert_eq!(command, b"raw");
+        assert_eq!(command.as_ptr(), raw[RAW_HEADER_BYTES..].as_ptr());
         assert_eq!(scratch.capacity(), 0);
 
         let original = [b'z'; 256];
         let compressed = encoder.encode(&original);
-        assert_eq!(compressed[3], LZ4);
-        with_command(&compressed, &mut scratch, |command| {
-            assert_eq!(command, original);
-        })
-        .unwrap();
+        assert_eq!(compressed[0], LZ4);
+        assert!(compressed.len() < RAW_HEADER_BYTES + original.len());
+        assert_eq!(command_bytes(&compressed, &mut scratch).unwrap(), original);
         let storage = scratch.as_ptr();
-        with_command(&compressed, &mut scratch, |command| {
-            assert_eq!(command, original);
-            assert_eq!(command.as_ptr(), storage.wrapping_add(LENGTH_BYTES));
-        })
-        .unwrap();
+        let command = command_bytes(&compressed, &mut scratch).unwrap();
+        assert_eq!(command, original);
+        assert_eq!(command.as_ptr(), storage);
     }
 
     #[test]
     fn embedded_commands_reject_legacy_multi_command_blocks() {
         let legacy = Bytes::from_static(b"SP1\0\0\x02\0\x06\0\x01a\0\x01b");
-        assert!(with_command(&legacy, &mut Vec::new(), |_| ()).is_err());
+        assert!(command_bytes(&legacy, &mut Vec::new()).is_none());
     }
 
     #[test]
@@ -208,10 +166,10 @@ mod tests {
                 panic!("expected one append");
             };
             assert_eq!(entry.command, block);
-            with_command(&entry.command, &mut scratch, |decoded| {
-                assert_eq!(decoded, command);
-            })
-            .unwrap();
+            assert_eq!(
+                command_bytes(&entry.command, &mut scratch).unwrap(),
+                command
+            );
         }
     }
 }

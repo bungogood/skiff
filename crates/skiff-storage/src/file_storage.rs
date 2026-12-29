@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(crate) const MANIFEST_FILE_NAME: &str = "storage.manifest";
-const MANIFEST: &[u8] = b"SKIFFSTORAGE\x04";
+const MANIFEST: &[u8] = b"SKIFFSTORAGE\x05";
 
 /// How to open a voter directory bound to a configured Raft identity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

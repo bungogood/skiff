@@ -74,6 +74,12 @@ impl std::error::Error for RuntimeError {
     }
 }
 
+impl From<protocol::Error> for RuntimeError {
+    fn from(error: protocol::Error) -> Self {
+        Self::caused_by("message encoding", error)
+    }
+}
+
 pub(crate) trait Application {
     type Error: std::error::Error + Send + Sync + 'static;
     type SnapshotState: Send + 'static;
@@ -729,15 +735,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         // Only the recipient buffers survive an effect batch, including a turn
         // that contains multiple decoded messages or synchronous completions.
         let mut packets = std::mem::take(&mut self.append_packets);
-        let result = self.packetize_effects(receive_reply, &mut packets);
-        if result.is_err() {
-            self.effects.clear();
-            packets.pending = None;
-            packets.targets.clear();
-            packets.next_targets.clear();
-        }
+        self.packetize_effects(receive_reply, &mut packets)?;
         self.append_packets = packets;
-        result
+        Ok(())
     }
 
     fn packetize_effects(
@@ -848,7 +848,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 term: offer.term,
                 position: offer.position,
             },
-            OutboundKind::Control,
         )
     }
 
@@ -898,18 +897,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn flush_append_reply(&mut self, reply: &mut Option<AppendReply>) -> Result<(), RuntimeError> {
         if let Some((recipient, message)) = reply.take() {
-            self.queue_control(recipient, &message, OutboundKind::Control)?;
+            self.queue_control(recipient, &message)?;
         }
         Ok(())
     }
 
-    fn queue_control(
-        &mut self,
-        recipient: NodeId,
-        message: &Message,
-        kind: OutboundKind,
-    ) -> Result<(), RuntimeError> {
-        self.enqueue_packet(self.peer_address(recipient)?, encode(message)?, kind, None)
+    fn queue_control(&mut self, recipient: NodeId, message: &Message) -> Result<(), RuntimeError> {
+        self.enqueue_packet(
+            self.peer_address(recipient)?,
+            protocol::encode(message)?,
+            OutboundKind::Control,
+            None,
+        )
     }
 
     fn queue_unicast(
@@ -919,7 +918,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         packets: &mut AppendPackets,
     ) -> Result<(), RuntimeError> {
         let Message::AppendEntries { entry, .. } = &message else {
-            return self.queue_control(recipient, &message, OutboundKind::Control);
+            return self.queue_control(recipient, &message);
         };
         packets.next_targets.push(Destination::Peer(recipient));
         while let Some(Effect::Send { message: next, .. }) = self.effects.front() {
@@ -934,7 +933,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if entry.is_none() {
             self.route_packet(
                 &packets.next_targets,
-                encode(&message)?,
+                protocol::encode(&message)?,
                 OutboundKind::Heartbeat,
                 None,
             )?;
@@ -960,7 +959,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(());
         }
         self.finish_append_packet(packets)?;
-        packets.pending = Some((kind, start_append_packet(message, self.append_frame_bytes)?));
+        packets.pending = Some((
+            kind,
+            AppendBatch::with_frame_limit(message, self.append_frame_bytes)?,
+        ));
         std::mem::swap(&mut packets.targets, &mut packets.next_targets);
         Ok(())
     }
@@ -1207,16 +1209,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let jitter = Duration::from_millis(u64::try_from(jitter_ms).unwrap_or(u64::MAX));
         self.election_deadline = now + self.election_min + jitter;
     }
-}
-
-fn encode(message: &Message) -> Result<Frame, RuntimeError> {
-    protocol::encode(message)
-        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
-}
-
-fn start_append_packet(message: Message, frame_limit: usize) -> Result<AppendBatch, RuntimeError> {
-    AppendBatch::with_frame_limit(message, frame_limit)
-        .map_err(|error| RuntimeError::new(format!("message encoding failed: {error}")))
 }
 
 #[cfg(test)]
