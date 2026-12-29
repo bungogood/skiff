@@ -10,11 +10,10 @@ use crc32c::crc32c;
 use skiff_core::HardState;
 
 use crate::Error;
-use crate::fs::{acquire_lock, sync_directory};
+use crate::fs::{lock_directory, sync_directory};
 
 const FILE_NAME: &str = "hard-state";
 const PREP_FILE_NAME: &str = "hard-state.prep";
-const LOCK_FILE_NAME: &str = "hard-state.lock";
 const MAGIC: &[u8; 8] = b"SKIFFHST";
 const VERSION: u32 = 1;
 const SLOT_BYTES: usize = 4096;
@@ -43,24 +42,19 @@ impl HardStateStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when another hard-state writer owns the directory,
+    /// Returns an error when another storage writer owns the directory,
     /// storage operations fail, or neither generation has a valid checksum.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, Error> {
         let directory = directory.as_ref();
         fs::create_dir_all(directory)?;
-        Self::open_locked(directory, Self::lock(directory)?, true)
-    }
-
-    pub(crate) fn lock(directory: &Path) -> Result<File, Error> {
-        acquire_lock(directory, LOCK_FILE_NAME)
+        Self::open_locked(directory, lock_directory(directory)?, true)
     }
 
     pub(crate) fn open_locked(
         directory: &Path,
-        lock_file: File,
+        lock_file: Arc<File>,
         create: bool,
     ) -> Result<Self, Error> {
-        sync_directory(directory)?;
         let path = directory.join(FILE_NAME);
         let open = || OpenOptions::new().read(true).write(true).open(&path);
         let (mut file, existing) = match open() {
@@ -94,7 +88,7 @@ impl HardStateStore {
             file.sync_data()?;
         }
         Ok(Self {
-            lock_file: Arc::new(lock_file),
+            lock_file,
             file,
             path,
             generation,

@@ -20,7 +20,8 @@ incomplete new batch can fall back to the previous verified checkpoint. This
 assumes bytes from successful syncs survive.
 
 The storage manifest binds a voter directory to its voter, peer, and
-application IDs. `wal.root` selects the WAL segment range and an optional
+application IDs. The WAL, hard state, and snapshot stager share one exclusive
+directory lock. `wal.root` selects the WAL segment range and an optional
 snapshot image. Staging an image does not change recovery. The WAL writer
 can select it with full retention, compact through a matching anchor, or
 replace a divergent suffix with a new empty segment. It reclaims old files

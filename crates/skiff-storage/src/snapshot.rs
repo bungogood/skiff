@@ -405,7 +405,7 @@ mod tests {
         drop(storage);
         let mut storage = FileStorage::open(directory, CONFIG)?;
         assert_eq!(read_payload(&storage)?, Some((FIRST, chunk.repeat(3))));
-        assert_eq!(storage.entry(3)?, Some(third));
+        assert_eq!(storage.entries(3..4)?, [third]);
         let stager = storage.snapshot_stager()?;
         assert_eq!(
             storage.select_snapshot(stager.stage(NEXT, |_| Ok(()))?, SnapshotLog::Full)?,

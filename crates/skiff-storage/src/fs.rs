@@ -1,12 +1,13 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::Error;
 
-pub(crate) fn acquire_lock(directory: &Path, name: &str) -> Result<File, Error> {
-    let path = directory.join(name);
+pub(crate) fn lock_directory(directory: &Path) -> Result<Arc<File>, Error> {
+    let path = directory.join("hard-state.lock");
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -15,7 +16,10 @@ pub(crate) fn acquire_lock(directory: &Path, name: &str) -> Result<File, Error> 
         .open(path)?;
     #[cfg(unix)]
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => {
+            sync_directory(directory)?;
+            Ok(Arc::new(file))
+        }
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::Locked),
         Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }

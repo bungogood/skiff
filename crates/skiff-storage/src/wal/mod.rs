@@ -15,9 +15,9 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 use crc32c::crc32c_append;
-use skiff_core::{Entry, HardState, LogIndex, LogPosition, RecoveryScan, Term};
+use skiff_core::{Entry, HardState, LogIndex, LogPosition, RecoveryScan};
 
-use crate::fs::{acquire_lock, sync_directory, sync_with_timing};
+use crate::fs::{lock_directory, sync_with_timing};
 use crate::{Config, Error, PreparedSnapshot, snapshot};
 
 use format::{Record, SEGMENT_HEADER_BYTES, SegmentHeader, encode_record, record_len};
@@ -28,18 +28,18 @@ use segment::{ActiveSegment, PreparedSegment};
 pub(crate) type ScannedLog = (RecoveryScan, Option<Entry>);
 
 /// Which WAL entries remain visible after a snapshot is selected.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotLog {
     /// Keep all entries for replay and follower repair.
-    Full,
+    Full = 0,
     /// Keep entries after a matching durable anchor.
-    Suffix,
-    /// Replace all entries with the snapshot anchor.
-    Empty,
+    Suffix = 1,
+    /// Start a new WAL with no physical record for the snapshot anchor.
+    Empty = 2,
 }
 
 pub struct SegmentedWal {
-    _lock_file: File,
+    _lock_file: Arc<File>,
     directory: PathBuf,
     config: Config,
     active: ActiveSegment,
@@ -64,21 +64,22 @@ impl SegmentedWal {
     /// Returns an error when configuration is invalid, storage operations fail,
     /// or an existing segment fails format, checksum, or continuity validation.
     pub fn open(directory: impl AsRef<Path>, config: Config) -> Result<Self, Error> {
-        Ok(Self::open_scanned(directory.as_ref(), config, None, false, |_, _| Ok(()))?.0)
+        let directory = directory.as_ref();
+        fs::create_dir_all(directory)?;
+        let lock = lock_directory(directory)?;
+        Ok(Self::open_scanned(directory, config, lock, None, false, |_, _| Ok(()))?.0)
     }
 
     pub(crate) fn open_scanned<T>(
         directory: &Path,
         config: Config,
+        lock_file: Arc<File>,
         hard_state: Option<HardState>,
         require_root: bool,
         validate: impl FnOnce(&Self, Option<ScannedLog>) -> Result<T, Error>,
     ) -> Result<(Self, T), Error> {
         let config = config.validate()?;
         let directory = directory.to_path_buf();
-        fs::create_dir_all(&directory)?;
-        let lock_file = acquire_lock(&directory, "writer.lock")?;
-        sync_directory(&directory)?;
         let discovered = segment::committed(&directory)?;
         if require_root && discovered.is_empty() {
             return Err(Error::MissingWalSegments { directory });
@@ -192,36 +193,6 @@ impl SegmentedWal {
         Reader::new(self.directory.clone(), Arc::clone(&self.index))
     }
 
-    pub(crate) fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Error> {
-        self.lookup(index, Record::take_entry)
-    }
-
-    pub(crate) fn term(&self, index: LogIndex) -> Result<Option<Term>, Error> {
-        match index {
-            0 => Ok(Some(0)),
-            index if index == self.retained_floor().index => Ok(Some(self.retained_floor().term)),
-            index => self.lookup(index, |record, _| record.term),
-        }
-    }
-
-    fn lookup<T>(
-        &self,
-        index: LogIndex,
-        mut select: impl FnMut(Record, &mut Vec<u8>) -> T,
-    ) -> Result<Option<T>, Error> {
-        if index <= self.retained_floor().index || index > self.last_index {
-            return Ok(None);
-        }
-        if self.poisoned {
-            return Err(Error::Poisoned);
-        }
-        self.index.read().map_err(|_| Error::Poisoned)?.lookup(
-            &self.directory,
-            index,
-            |_, record, buffer| select(record, buffer),
-        )
-    }
-
     #[must_use]
     pub fn last_index(&self) -> LogIndex {
         self.last_index
@@ -240,11 +211,7 @@ impl SegmentedWal {
         if self.poisoned {
             return Err(std::io::Error::other(Error::Poisoned));
         }
-        Ok(self.root.snapshot)
-    }
-
-    pub(crate) fn retained_floor(&self) -> LogPosition {
-        self.root.floor().unwrap_or_default()
+        Ok(self.root.snapshot_position())
     }
 
     pub(crate) fn select_snapshot(
@@ -256,14 +223,17 @@ impl SegmentedWal {
             return Err(Error::Poisoned);
         }
         let position = prepared.position();
-        let previous = self.root.snapshot;
+        let previous = self.root.snapshot_position();
+        let floor = self.root.floor();
         if previous == Some(position)
-            && (log == SnapshotLog::Full || log == SnapshotLog::Suffix && self.root.retained)
+            && (log == SnapshotLog::Full || log == SnapshotLog::Suffix && floor.is_some())
         {
             return Ok(position);
         }
-        if log == SnapshotLog::Full && self.root.retained {
-            return Err(Error::CompactedLog(self.retained_floor()));
+        if log == SnapshotLog::Full
+            && let Some(floor) = floor
+        {
+            return Err(Error::CompactedLog(floor));
         }
         if position.index == 0
             || position.index == LogIndex::MAX
@@ -298,7 +268,7 @@ impl SegmentedWal {
         };
         let result = if log == SnapshotLog::Full {
             let next = Root {
-                snapshot: Some(position),
+                snapshot: Some((position, log)),
                 ..self.root
             };
             select_image(&self.directory, &mut self.root, prepared, next).map(|()| {
@@ -323,14 +293,10 @@ impl SegmentedWal {
         let position = prepared.position();
         let first_index = position.index + 1;
         let segments = segment::committed(&self.directory)?;
-        let mut next = Root {
-            snapshot: Some(position),
-            retained: true,
-            anchorless: anchor_segment.is_none(),
-            ..self.root
-        };
+        let mut next = Root { ..self.root };
         let fresh = if let Some(id) = anchor_segment {
             next.first = id;
+            next.snapshot = Some((position, SnapshotLog::Suffix));
             None
         } else {
             let id = segments
@@ -355,6 +321,7 @@ impl SegmentedWal {
             )?;
             next.first = id;
             next.active = id;
+            next.snapshot = Some((position, SnapshotLog::Empty));
             Some(active)
         };
         let mut indexed = self.index.write().map_err(|_| Error::Poisoned)?;
@@ -438,7 +405,7 @@ impl SegmentedWal {
             || entry.index > self.durable_index
             || self
                 .root
-                .snapshot
+                .snapshot_position()
                 .is_some_and(|snapshot| entry.index <= snapshot.index)
         {
             return Err(Error::InvalidSuffixReplacement(entry.index));
@@ -637,7 +604,7 @@ fn select_image(
     next: Root,
 ) -> Result<(), Error> {
     // An already selected image stays reachable while retaining less of its WAL.
-    if current.snapshot != next.snapshot {
+    if current.snapshot_position() != next.snapshot_position() {
         prepared.make_reachable(directory)?;
     }
     next.publish(directory)?;
@@ -654,10 +621,11 @@ fn recover_index(
 ) -> Result<(ActiveSegment, Index, Option<ScannedLog>), Error> {
     let floor = root.floor().unwrap_or_default();
     let mut scan = hard_state.map(|state| match root.snapshot {
-        Some(position) if root.retained => RecoveryScan::from_snapshot(state, position, 0),
-        Some(position) => RecoveryScan::new(state).with_checkpoint(position),
+        Some((position, SnapshotLog::Full)) => RecoveryScan::new(state).with_checkpoint(position),
+        Some((position, _)) => RecoveryScan::from_snapshot(state, position, 0),
         None => RecoveryScan::new(state),
     });
+    let anchor = root.snapshot.filter(|(_, log)| *log != SnapshotLog::Empty);
     let mut index = Index {
         positions: BTreeMap::new(),
         first: floor.index + 1,
@@ -680,7 +648,7 @@ fn recover_index(
             return Err(Error::corruption(path, 0, "segment IDs are not contiguous"));
         }
         let active = ordinal + 1 == paths.len();
-        let straddles_floor = ordinal == 0 && root.retained && !root.anchorless;
+        let straddles_floor = ordinal == 0 && matches!(anchor, Some((_, SnapshotLog::Suffix)));
         let base = index.end.bytes_before;
         let mut retry = false;
         let (header, candidate, record) = segment::recover(path, active, |file, header| {
@@ -698,7 +666,7 @@ fn recover_index(
             };
             let record =
                 segment::read_prefix(file, path, header, &mut buffer, |offset, record| {
-                    candidate.record(path, offset, record, root.snapshot, &mut index)
+                    candidate.record(path, offset, record, anchor.map(|(pos, _)| pos), &mut index)
                 })?;
             Ok((header, candidate, record))
         })?;
@@ -727,7 +695,7 @@ fn recover_index(
         index.last = header.durable_index;
         index.end = candidate.end;
         if active {
-            if root.snapshot.is_some() && !root.anchorless && !anchor_found {
+            if anchor.is_some() && !anchor_found {
                 return Err(Error::corruption(
                     directory,
                     0,
@@ -890,7 +858,7 @@ mod tests {
         let root = Root::read(directory, true).unwrap().unwrap();
         Root {
             first: first_segment,
-            retained: true,
+            snapshot: Some((floor, SnapshotLog::Suffix)),
             ..root
         }
         .publish(directory)
@@ -910,8 +878,7 @@ mod tests {
         assert_eq!(node.log(), []);
         let (restored, ()) = storage.restore_snapshot(|_| Ok(())).unwrap().unwrap();
         assert_eq!(restored, entries[1].position());
-        assert_eq!(storage.term(2).unwrap(), Some(1));
-        assert!(storage.entry(2).unwrap().is_none());
+        assert_eq!(node.retained_floor(), restored);
         assert_eq!(storage.entries(3..3).unwrap(), [] as [Entry; 0]);
         assert!(matches!(
             storage.entries(2..3),
@@ -1033,8 +1000,10 @@ mod tests {
         assert!(!segment::path(path, 0).exists());
         assert!(!segment::path(path, 1).exists());
         assert!(segment::path(path, 2).exists());
-        assert_eq!(storage.term(8).unwrap(), Some(2));
-        assert!(storage.entry(2).unwrap().is_none());
+        assert!(matches!(
+            storage.entries(2..3),
+            Err(Error::InvalidRange { .. })
+        ));
         assert_eq!(storage.sync_log().unwrap(), 8);
         let suffix = [entry(9, 2), entry(10, 2)];
         storage.append_log(&suffix).unwrap();
@@ -1060,6 +1029,7 @@ mod tests {
         assert!(!old_segment.exists());
         assert!(!old_image.exists());
         assert_eq!(node.commit_index(), 8);
+        assert_eq!(node.retained_floor(), position);
         assert_eq!(node.durable_index(), 10);
         assert_eq!(storage.entries(9..11).unwrap(), suffix);
         let same_vote = HardState {
@@ -1173,6 +1143,7 @@ mod tests {
         let (wal, scanned) = SegmentedWal::open_scanned(
             dir.path(),
             config(),
+            lock_directory(dir.path()).unwrap(),
             Some(hard_state),
             false,
             |_, scanned| Ok(scanned),

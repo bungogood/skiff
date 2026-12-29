@@ -47,9 +47,6 @@ fn facade_persists_and_recovers_both_stores() {
     assert_eq!(storage.hard_state(), state);
     assert_eq!(storage.durable_index(), 2);
     assert_eq!(storage.entries(1..3).unwrap(), [entry(1), entry(2)]);
-    assert_eq!(storage.entry(2).unwrap(), Some(entry(2)));
-    assert_eq!(storage.term(0).unwrap(), Some(0));
-    assert_eq!(storage.term(2).unwrap(), Some(2));
 }
 
 #[test]

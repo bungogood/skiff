@@ -114,7 +114,7 @@ pub(super) fn resume(
 fn validate_boundary(directory: &Path, header: SegmentHeader, root: Root) -> Result<(), Error> {
     if !(root.first..=root.active).contains(&header.id)
         || root
-            .snapshot
+            .snapshot_position()
             .is_some_and(|snapshot| header.durable_index < snapshot.index)
     {
         return Err(Error::corruption(

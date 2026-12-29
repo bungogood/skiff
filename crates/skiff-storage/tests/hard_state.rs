@@ -145,19 +145,26 @@ fn rejects_a_store_when_both_generations_are_corrupt() {
 }
 
 #[test]
-fn rejects_a_second_hard_state_writer_but_can_share_the_wal_directory() {
+fn hard_state_and_wal_hold_the_same_exclusive_lock() {
     let directory = TempDir::new().unwrap();
-    let _wal = SegmentedWal::open(
-        directory.path(),
-        Config {
-            segment_bytes: 16 * 1024,
-            ..Config::default()
-        },
-    )
-    .unwrap();
-    let _store = HardStateStore::open(directory.path()).unwrap();
-
-    let Err(Error::Locked) = HardStateStore::open(directory.path()) else {
-        panic!("expected the hard-state lock to reject a second writer");
+    let config = Config {
+        segment_bytes: 16 * 1024,
+        ..Config::default()
     };
+    {
+        let _wal = SegmentedWal::open(directory.path(), config).unwrap();
+        assert!(matches!(
+            HardStateStore::open(directory.path()),
+            Err(Error::Locked)
+        ));
+    }
+    let _store = HardStateStore::open(directory.path()).unwrap();
+    assert!(matches!(
+        HardStateStore::open(directory.path()),
+        Err(Error::Locked)
+    ));
+    assert!(matches!(
+        SegmentedWal::open(directory.path(), config),
+        Err(Error::Locked)
+    ));
 }

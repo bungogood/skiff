@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use skiff_core::{Entry, HardState, LogIndex, LogPosition, Node, NodeId, Term};
+use skiff_core::{Entry, HardState, LogIndex, LogPosition, Node, NodeId};
 
 use crate::fs::{publish_file, sync_directory};
 use crate::wal::ScannedLog;
@@ -40,24 +40,6 @@ impl FileStorage {
     #[must_use]
     pub fn durable_index(&self) -> LogIndex {
         self.wal.durable_index()
-    }
-
-    /// Read one retained entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the entry cannot be read.
-    pub fn entry(&self, index: LogIndex) -> Result<Option<Entry>, Error> {
-        self.wal.entry(index)
-    }
-
-    /// Read the term of a retained entry or snapshot anchor.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the log cannot be read.
-    pub fn term(&self, index: LogIndex) -> Result<Option<Term>, Error> {
-        self.wal.term(index)
     }
 
     /// Read an explicit half-open range of retained entries.
@@ -229,9 +211,9 @@ impl FileStorage {
                 })?;
             }
         }
-        let lock = HardStateStore::lock(directory)?;
+        let lock = crate::fs::lock_directory(directory)?;
         let initialized = check_manifest(directory, manifest, mode)?;
-        let hard_state = HardStateStore::open_locked(directory, lock, !initialized)?;
+        let hard_state = HardStateStore::open_locked(directory, Arc::clone(&lock), !initialized)?;
         if bootstrap && hard_state.state() != HardState::default() {
             return Err(Error::corruption(
                 directory,
@@ -243,6 +225,7 @@ impl FileStorage {
         let (wal, validated) = SegmentedWal::open_scanned(
             directory,
             config,
+            lock,
             scan_state,
             initialized,
             |wal, scanned| {
