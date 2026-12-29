@@ -12,8 +12,10 @@ use skiff_transport::{
     Datagram, DatagramTransport, Frame, PendingDatagram, SimulatedNetwork, SimulatedTransport,
 };
 
-use super::persistence::{max_wal_record_bytes, record_bytes};
-use super::{Application, Runtime, RuntimeConfig, RuntimeError, Writer, WriterLimits};
+use super::persistence::{Persistence, max_wal_record_bytes, record_bytes};
+use super::{
+    Application, RECEIVE_BATCH, Runtime, RuntimeConfig, RuntimeError, Writer, WriterLimits,
+};
 use crate::telemetry::Telemetry;
 
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
@@ -995,7 +997,7 @@ fn log_sync_failure_prevents_dependent_append_messages() {
     assert_eq!(runtime.node.log().len(), 1);
 }
 
-fn send_to_simulated_follower(
+fn send_simulated_frame(
     network: &SimulatedNetwork,
     leader: &mut SimulatedTransport,
     follower: SocketAddr,
@@ -1075,7 +1077,7 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     assert!(batch.try_push(&append(3)));
     let (frame, count) = batch.finish();
     assert_eq!(count, 3);
-    send_to_simulated_follower(&network, &mut leader, follower, &frame);
+    send_simulated_frame(&network, &mut leader, follower, &frame);
 
     runtime.receive().unwrap();
     started.recv_timeout(timeout).unwrap();
@@ -1092,11 +1094,21 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     );
 
     let next = protocol::encode(&append(4)).unwrap();
-    send_to_simulated_follower(&network, &mut leader, follower, &next);
+    for _ in 0..=RECEIVE_BATCH {
+        send_simulated_frame(&network, &mut leader, follower, &next);
+    }
     runtime.receive().unwrap();
-    assert_eq!(runtime.inbound.len(), 1);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.deferred_appends.len(), RECEIVE_BATCH);
     assert_eq!(runtime.node.log().len(), 2);
     assert_eq!(runtime.node.durable_index(), 0);
+
+    let generation = runtime.election_generation;
+    let heartbeat = protocol::encode(&append(0)).unwrap();
+    send_simulated_frame(&network, &mut leader, follower, &heartbeat);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.election_generation, generation + 1);
+    assert_eq!(runtime.inbound_appends.len(), 1);
 
     release.send(()).unwrap();
     while runtime.node.durable_index() < 2 {
@@ -1179,17 +1191,17 @@ fn blocked_writer_allows_replication_but_bounds_proposals_and_blocks_commit() {
                 && appended_entry(&protocol::decode(datagram.bytes).unwrap())
                     .is_some_and(|entry| entry.index == 1)
         }));
-        runtime
-            .deliver(Event::Received {
-                from: 2,
-                message: Message::AppendResponse {
-                    term: 1,
-                    accepted: true,
-                    match_index: 1,
-                    retry_index: 2,
-                },
-            })
-            .unwrap();
+        let mut peer = network.bind(runtime.peers[&2]).unwrap();
+        let ack = protocol::encode(&Message::AppendResponse {
+            term: 1,
+            accepted: true,
+            match_index: 1,
+            retry_index: 2,
+        })
+        .unwrap();
+        let local = "127.0.0.1:19201".parse().unwrap();
+        send_simulated_frame(&network, &mut peer, local, &ack);
+        runtime.receive().unwrap();
         assert_eq!(runtime.node.peer_match_index(2), Some(1));
         assert_eq!(runtime.node.commit_index(), 0);
         assert_eq!(runtime.node.applied_index(), 0);
@@ -1219,6 +1231,85 @@ fn blocked_writer_allows_replication_but_bounds_proposals_and_blocks_commit() {
             }
         }
     }
+}
+
+#[test]
+fn a_vote_waits_behind_a_full_append_queue_without_reserving_record_bytes() {
+    let network = SimulatedNetwork::default();
+    let inline = failing_runtime(&network, false);
+    let (sync_started, started) = mpsc::channel();
+    let (release, sync_release) = mpsc::channel();
+    let storage = FailingStorage {
+        first_sync: Some((sync_started, sync_release)),
+        ..inline.storage
+    };
+    let follower = "127.0.0.1:19201".parse().unwrap();
+    let mut peer = network.bind(inline.peers[&2]).unwrap();
+    let mut runtime = Runtime::new(
+        inline.node,
+        inline.transport,
+        Writer::spawn(
+            storage,
+            WriterLimits {
+                queue_bytes: max_wal_record_bytes(),
+                group_bytes: max_wal_record_bytes(),
+            },
+            Duration::ZERO,
+        )
+        .unwrap(),
+        inline.peers,
+        runtime_config(),
+        Telemetry::default(),
+    )
+    .unwrap();
+    let timeout = Duration::from_secs(5);
+    let append = protocol::encode(&Message::AppendEntries {
+        term: 1,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        leader_commit: 0,
+        entry: Some(Entry {
+            index: 1,
+            term: 1,
+            command: Bytes::from_static(b"pending"),
+        }),
+    })
+    .unwrap();
+    send_simulated_frame(&network, &mut peer, follower, &append);
+    runtime.receive().unwrap();
+    assert!(runtime.poll_storage(timeout).unwrap());
+    runtime.storage.flush().unwrap();
+    started.recv_timeout(timeout).unwrap();
+    assert_eq!(runtime.storage.blocked_reason(), Some("byte_credit"));
+
+    let request = protocol::encode(&Message::RequestVote {
+        term: 2,
+        last_log_index: 1,
+        last_log_term: 1,
+    })
+    .unwrap();
+    send_simulated_frame(&network, &mut peer, follower, &request);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.storage.blocked_reason(), Some("barrier"));
+    assert_eq!(runtime.node.hard_state().current_term, 1);
+    let granted = || {
+        network.pending().into_iter().any(|packet| {
+            protocol::decode(packet.bytes).unwrap()
+                == Message::VoteResponse {
+                    term: 2,
+                    granted: true,
+                }
+        })
+    };
+    assert!(!granted());
+
+    release.send(()).unwrap();
+    assert!(runtime.poll_storage(timeout).unwrap());
+    assert_eq!(runtime.node.durable_index(), 1);
+    assert!(!granted());
+    assert!(runtime.poll_storage(timeout).unwrap());
+    assert_eq!(runtime.node.hard_state().voted_for, Some(2));
+    assert!(granted());
 }
 
 #[derive(Debug, Eq, PartialEq)]

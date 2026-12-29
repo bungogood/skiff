@@ -18,6 +18,10 @@ ordinary persistence effect queue.
   guide repair; only ACKs for the matched, durable term and log revision advance
   quorum progress. Suffix replacement is a durable barrier. A revision or
   process change invalidates earlier completions or saved matches.
+- Append credits do not gate control messages. With no append credit, the
+  reactor saves up to one batch of deferred data frames and lets Raft repair
+  overflow. One term/vote write can queue behind pending appends; its reply
+  still waits for persistence. An in-flight barrier gates further delivery.
 - A leader sends queued entries while its own WAL sync runs.
   Commit still requires a current-term entry,
   a durable quorum, and the leader's own synced prefix.

@@ -23,6 +23,7 @@ pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_b
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
+const WAL_COMPLETIONS_PER_TURN: usize = 64;
 const MAX_OUTBOUND_BYTES: usize = 1024 * 1024;
 const SEND_BATCH: usize = 64;
 const CONTROL_RESERVE: usize = Outbound::queued_bytes(SEND_BATCH * MAX_DATAGRAM_BYTES, SEND_BATCH);
@@ -221,6 +222,7 @@ pub(crate) struct Runtime<
     snapshots: Option<Transfer<A::SnapshotState>>,
     commit_sample: Option<CommitSample>,
     inbound: VecDeque<ReceivedDatagram>,
+    deferred_appends: VecDeque<ReceivedDatagram>,
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
     effects: VecDeque<Effect>,
@@ -326,6 +328,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             snapshots: None,
             commit_sample: None,
             inbound: VecDeque::new(),
+            deferred_appends: VecDeque::new(),
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
             effects: VecDeque::new(),
@@ -374,7 +377,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn turn(&mut self, stop: &AtomicBool, next_snapshot: &mut Instant) -> Result<(), RuntimeError> {
         let replay_pending = self.node.applied_index() < self.node.commit_index();
-        while self.poll_storage(Duration::ZERO)? {}
+        for _ in 0..WAL_COMPLETIONS_PER_TURN {
+            if !self.poll_storage(Duration::ZERO)? {
+                break;
+            }
+        }
         self.poll_snapshots()?;
         self.flush_outbound()?;
         let receive_needs_poll = self.receive()?;
@@ -389,7 +396,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if now >= self.heartbeat_deadline {
                 self.deliver(Event::HeartbeatTimeout)?;
             }
-        } else if now >= self.election_deadline && self.storage.ready() {
+        } else if now >= self.election_deadline && self.storage.control_ready() {
             self.deliver(Event::ElectionTimeout)?;
         }
         if replay_pending && !stop.load(Ordering::Relaxed) {
@@ -400,7 +407,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             *next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
         }
         if self.node.applied_index() < self.node.commit_index()
-            || receive_needs_poll && self.storage.ready()
+            || receive_needs_poll && self.storage.control_ready()
         {
             return Ok(());
         }
@@ -435,11 +442,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn receive(&mut self) -> Result<bool, RuntimeError> {
-        let polled_socket =
-            self.inbound.is_empty() && (self.inbound_appends.is_empty() || !self.storage.ready());
-        // Keep one raw batch in userspace even if the writer is full or
-        // has paused a decoded packet partway through. Only delivery into
-        // the Raft core is allowed to consume writer credit.
+        let polled_socket = self.storage.control_ready()
+            && self.inbound.is_empty()
+            && (!self.storage.ready()
+                || self.inbound_appends.is_empty() && self.deferred_appends.is_empty());
         if polled_socket {
             self.poll_inbound()?;
         }
@@ -448,20 +454,26 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_gap = false;
         let mut processed = 0;
         let mut reply = None;
-        while self.storage.ready() && processed < RECEIVE_WORK {
-            if self.node.resume_append_into(&mut self.effects) {
+        while self.storage.control_ready() && processed < RECEIVE_WORK {
+            let append_ready = self.storage.ready();
+            if append_ready && self.node.resume_append_into(&mut self.effects) {
                 processed += 1;
                 saw_append = true;
                 self.queue_effects(Some(&mut reply))?;
                 continue;
             }
-            if let Some(message) = self.inbound_appends.pop_front() {
+            if append_ready && let Some(message) = self.inbound_appends.pop_front() {
                 processed += 1;
                 saw_append = true;
                 self.receive_message(self.inbound_append_source, message, &mut reply)?;
                 continue;
             }
-            let Some(datagram) = self.inbound.pop_front() else {
+            let deferred = if append_ready {
+                self.deferred_appends.pop_front()
+            } else {
+                None
+            };
+            let Some(datagram) = deferred.or_else(|| self.inbound.pop_front()) else {
                 break;
             };
             processed += 1;
@@ -473,23 +485,22 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.rejected_input("unknown_source", 1);
                 continue;
             };
-            let message = match protocol::decode_packet_into(
-                datagram.bytes,
-                Some(self.append_frame_bytes),
-                &mut self.inbound_appends,
-            ) {
-                Ok(message) => message,
-                Err(error) => {
-                    let reason = if matches!(error, protocol::Error::FrameBudgetMismatch { .. }) {
-                        "cluster_frame_budget_mismatch"
-                    } else {
-                        "malformed_frame"
-                    };
-                    self.telemetry.rejected_input(reason, 1);
-                    continue;
+            if !append_ready && protocol::append_data_frame(&datagram.bytes) {
+                // Keep one batch for later without hiding control traffic
+                // behind an unlimited append backlog. Raft repairs overflow.
+                if self.deferred_appends.len() < RECEIVE_BATCH {
+                    self.deferred_appends.push_back(datagram);
+                } else {
+                    self.telemetry.rejected_input("append_backpressure", 1);
                 }
+                continue;
+            }
+            let Some(message) = self.decode_inbound(datagram.bytes, append_ready) else {
+                continue;
             };
-            self.inbound_append_source = from;
+            if append_ready {
+                self.inbound_append_source = from;
+            }
             if let Message::AppendEntries { .. } = message {
                 saw_append = true;
             }
@@ -511,9 +522,30 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self.flush_outbound()?;
         // A turn that drained a saved tail did not check the socket. Poll
         // again before waiting on storage, which UDP arrivals cannot wake.
-        let drained_saved_work =
-            !polled_socket && self.inbound.is_empty() && self.inbound_appends.is_empty();
+        let drained_saved_work = !polled_socket && self.inbound.is_empty();
         Ok(full || processed == RECEIVE_WORK || drained_saved_work)
+    }
+
+    fn decode_inbound(&mut self, frame: Frame, append_ready: bool) -> Option<Message> {
+        // A control frame must not clear the saved tail of an earlier batch.
+        let mut no_tail = VecDeque::new();
+        let tail = if append_ready {
+            &mut self.inbound_appends
+        } else {
+            &mut no_tail
+        };
+        match protocol::decode_packet_into(frame, Some(self.append_frame_bytes), tail) {
+            Ok(message) => Some(message),
+            Err(error) => {
+                let reason = if matches!(error, protocol::Error::FrameBudgetMismatch { .. }) {
+                    "cluster_frame_budget_mismatch"
+                } else {
+                    "malformed_frame"
+                };
+                self.telemetry.rejected_input(reason, 1);
+                None
+            }
+        }
     }
 
     fn poll_inbound(&mut self) -> Result<(), RuntimeError> {
@@ -720,6 +752,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let previous = self.application.install_snapshot(offer.position, state);
         transfer.release(previous);
         self.inbound.clear();
+        self.deferred_appends.clear();
         self.inbound_appends.clear();
         self.outbound.clear();
         self.outbound_bytes = 0;

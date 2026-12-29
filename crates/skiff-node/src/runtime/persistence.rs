@@ -143,6 +143,10 @@ pub(crate) trait Persistence {
         true
     }
 
+    fn control_ready(&self) -> bool {
+        self.ready()
+    }
+
     fn blocked_reason(&self) -> Option<&'static str> {
         (!self.ready()).then_some("other")
     }
@@ -508,7 +512,9 @@ fn run_writer<S: Storage>(
 
 impl Persistence for Writer {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
-        if let Some(reason) = self.blocked_reason() {
+        if let Some(reason) = self.blocked_reason()
+            && (self.barrier || !matches!(write, Write::HardState(_)))
+        {
             return Err(RuntimeError::new(format!(
                 "storage writer blocked: {reason}"
             )));
@@ -603,6 +609,10 @@ impl Persistence for Writer {
 
     fn ready(&self) -> bool {
         self.blocked_reason().is_none()
+    }
+
+    fn control_ready(&self) -> bool {
+        !self.barrier
     }
 
     fn blocked_reason(&self) -> Option<&'static str> {

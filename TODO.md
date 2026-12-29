@@ -17,11 +17,14 @@ Wire v13 requires freshly bootstrapped voter directories.
    - [x] Stop small append frames from keeping full UDP receive slots alive.
      Check retained RSS on local small and MTU-sized appends.
    - [x] Bound each hot and archived application batch.
+   - [x] Bound WAL completion work per reactor turn. Under exhausted append
+     credit, preserve a bounded append backlog and exercise heartbeats, ACKs,
+     and an ordered term/vote write without granting an early reply.
    - [ ] Profile receive allocation bytes, RSS, and CPU on the Linux
      workload, including packed appends and follower catch-up.
-   - [ ] Give the reactor bounded work per turn. Exercise safe control
-     progress under a full WAL queue, blocked application, and cold repair,
-     while preserving term/vote persistence and append ACK barriers.
+   - [ ] Exercise control progress while application callbacks and cold
+     repair are stalled. Bound remaining per-turn work in the effect and
+     outbound paths.
    - [ ] Remove filesystem I/O from the shared history-index lock and take
      cold repair/replay off the Raft transition path. Stage segment preparation
      outside snapshot activation and measure the remaining publication pause.
