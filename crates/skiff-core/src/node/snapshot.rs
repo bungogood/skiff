@@ -7,7 +7,6 @@ use super::{Node, log::Anchor};
 pub struct SnapshotPlan {
     node: NodeId,
     term: Term,
-    previous_revision: LogRevision,
     anchor: Anchor,
     keep_suffix: bool,
     leader: Option<NodeId>,
@@ -47,18 +46,7 @@ impl Node {
         {
             return None;
         }
-        Some(SnapshotPlan {
-            node: self.id,
-            term: self.hard_state.current_term,
-            previous_revision: self.log.revision,
-            anchor: Anchor {
-                position,
-                byte_end: self.log.byte_end(position.index),
-            },
-            keep_suffix: true,
-            leader: None,
-            revision: self.log.revision,
-        })
+        self.snapshot_plan(position, true, None)
     }
 
     /// Check freshness again after transfer and detached application decode.
@@ -76,7 +64,17 @@ impl Node {
         {
             return None;
         }
+        self.log.revision.next()?;
         let keep_suffix = self.log.term_at(position.index) == Some(position.term);
+        self.snapshot_plan(position, keep_suffix, Some(leader))
+    }
+
+    fn snapshot_plan(
+        &self,
+        position: LogPosition,
+        keep_suffix: bool,
+        leader: Option<NodeId>,
+    ) -> Option<SnapshotPlan> {
         let byte_end = if keep_suffix {
             self.log.byte_end(position.index)
         } else {
@@ -87,12 +85,11 @@ impl Node {
         }
         Some(SnapshotPlan {
             node: self.id,
-            term,
-            previous_revision: self.log.revision,
+            term: self.hard_state.current_term,
             anchor: Anchor { position, byte_end },
             keep_suffix,
-            leader: Some(leader),
-            revision: self.log.revision.next()?,
+            leader,
+            revision: self.log.revision,
         })
     }
 
@@ -107,7 +104,7 @@ impl Node {
     pub fn activate_snapshot(&mut self, plan: SnapshotPlan) {
         let index = plan.anchor.position.index;
         assert_eq!(
-            (plan.node, plan.term, plan.previous_revision),
+            (plan.node, plan.term, plan.revision),
             (self.id, self.hard_state.current_term, self.log.revision),
             "snapshot plan belongs to another log revision"
         );
@@ -124,16 +121,11 @@ impl Node {
             log.hot_base = index;
             log.hot_base_bytes = plan.anchor.byte_end;
         } else if index > log.hot_base {
-            let discard =
-                usize::try_from(index - log.hot_base).expect("snapshot falls in hot tail");
-            log.entries.drain(..discard);
-            log.byte_ends.drain(..discard);
-            log.hot_base = index;
-            log.hot_base_bytes = plan.anchor.byte_end;
+            log.discard_hot_prefix(index);
         }
         log.anchor = plan.anchor;
         if let Some(leader) = plan.leader {
-            log.revision = plan.revision;
+            log.revision = plan.revision.next().expect("install reserved a revision");
             log.commit_index = index;
             log.apply_requested_index = index;
             log.applied_index = index;

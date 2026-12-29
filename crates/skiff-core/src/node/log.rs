@@ -173,11 +173,16 @@ impl LogState {
                 .expect("hot log index fits usize");
         let discard = by_bytes.max(by_count).min(self.entries.len() - 1);
         if discard > 0 {
-            self.hot_base += discard as LogIndex;
-            self.hot_base_bytes = self.byte_ends[discard - 1];
-            self.entries.drain(..discard);
-            self.byte_ends.drain(..discard);
+            self.discard_hot_prefix(self.hot_base + discard as LogIndex);
         }
+    }
+
+    pub(super) fn discard_hot_prefix(&mut self, through: LogIndex) {
+        let discard = usize::try_from(through - self.hot_base).expect("hot log index fits usize");
+        self.hot_base = through;
+        self.hot_base_bytes = self.byte_ends[discard - 1];
+        self.entries.drain(..discard);
+        self.byte_ends.drain(..discard);
     }
 }
 
