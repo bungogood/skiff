@@ -8,7 +8,10 @@ use std::thread;
 use std::time::Duration;
 
 use clap::Parser;
-use opentelemetry::{KeyValue, metrics::MeterProvider as _};
+use opentelemetry::{
+    KeyValue,
+    metrics::{Counter, Gauge, MeterProvider as _},
+};
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig as _};
 use opentelemetry_sdk::{
     Resource,
@@ -20,6 +23,7 @@ mod kv;
 use kv::{Command, Reply, State};
 
 const APPLICATION_ID: &str = "redis-kv-v2";
+type KvMetrics = (Counter<u64>, Gauge<u64>);
 
 #[derive(Parser)]
 #[command(about = "Serve a Redis-style key-value store on one Skiff voter")]
@@ -35,31 +39,13 @@ struct Args {
 
 fn main() -> Result<(), VoterError> {
     let args = Args::parse();
-    let mut config = NodeConfig::from_toml_file(&args.config)?;
+    let config = NodeConfig::from_toml_file(&args.config)?;
     if args.init {
         return Voter::bootstrap(&config, APPLICATION_ID);
     }
     let listener = TcpListener::bind(args.listen.ok_or("listen address is required")?)?;
+    let (config, provider, metrics) = setup_metrics(config, listener.local_addr()?)?;
     let mut state = State::new();
-    let provider = metrics_provider(listener.local_addr()?)?;
-    let metrics = if let Some(provider) = &provider {
-        config = config.with_meter_provider(provider);
-        let meter = provider.meter("distributed-kv");
-        Some((
-            meter
-                .u64_counter("skiff.kv.applied.operations")
-                .with_description("Committed KV operations applied on this voter, including replay")
-                .with_unit("{operation}")
-                .build(),
-            meter
-                .u64_gauge("skiff.kv.keys")
-                .with_description("Keys in this voter's applied KV state")
-                .with_unit("{key}")
-                .build(),
-        ))
-    } else {
-        None
-    };
     let (voter, mut client) = Voter::start(config, APPLICATION_ID, move |bytes| {
         let command = Command::decode(bytes)?;
         let reply = command.apply(&mut state);
@@ -80,11 +66,14 @@ fn main() -> Result<(), VoterError> {
     result
 }
 
-fn metrics_provider(listen: SocketAddr) -> Result<Option<SdkMeterProvider>, VoterError> {
+fn setup_metrics(
+    config: NodeConfig,
+    listen: SocketAddr,
+) -> Result<(NodeConfig, Option<SdkMeterProvider>, Option<KvMetrics>), VoterError> {
     if env::var_os("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT").is_none()
         && env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_none()
     {
-        return Ok(None);
+        return Ok((config, None, None));
     }
     let exporter = MetricExporter::builder()
         .with_http()
@@ -94,11 +83,25 @@ fn metrics_provider(listen: SocketAddr) -> Result<Option<SdkMeterProvider>, Vote
         .with_service_name("distributed-kv")
         .with_attribute(KeyValue::new("service.instance.id", listen.to_string()))
         .build();
-    Ok(Some(
-        SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter).build())
-            .with_resource(resource)
-            .build(),
+    let provider = SdkMeterProvider::builder()
+        .with_reader(PeriodicReader::builder(exporter).build())
+        .with_resource(resource)
+        .build();
+    let meter = provider.meter("distributed-kv");
+    let operations = meter
+        .u64_counter("skiff.kv.applied.operations")
+        .with_description("Committed KV operations applied on this voter, including replay")
+        .with_unit("{operation}")
+        .build();
+    let keys = meter
+        .u64_gauge("skiff.kv.keys")
+        .with_description("Keys in this voter's applied state")
+        .with_unit("{key}")
+        .build();
+    Ok((
+        config.with_meter_provider(&provider),
+        Some(provider),
+        Some((operations, keys)),
     ))
 }
 
