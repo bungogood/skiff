@@ -26,7 +26,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         mut receive_reply: Option<&mut Option<AppendReply>>,
     ) -> Result<(), RuntimeError> {
         while let Some(effect) = self.effects.pop_front() {
-            let write = match effect {
+            match effect {
                 Effect::HistoryReadFailed(error) => {
                     return Err(RuntimeError::new(format!(
                         "durable log read failed: {error}"
@@ -39,30 +39,29 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                             RuntimeError::new("follower prefix check needs a WAL reader")
                         })?
                         .request_prefix(first, through)?;
-                    continue;
                 }
-                Effect::Persist(write) => write,
+                Effect::Persist(write) => {
+                    if write.is_barrier()
+                        && let Some(reply) = receive_reply.as_deref_mut()
+                    {
+                        self.flush_append_reply(reply)?;
+                    }
+                    if let Some(completion) = self.storage.submit(write)? {
+                        self.step(completion.report(&self.telemetry));
+                    }
+                }
                 Effect::Send { recipient, message } => {
-                    let message = if let Some(reply) = receive_reply.as_deref_mut() {
-                        let Some(message) = self.defer_append_reply(reply, recipient, message)?
-                        else {
-                            continue;
-                        };
-                        message
+                    if let Some(reply) = receive_reply.as_deref_mut() {
+                        self.queue_receive_reply(reply, recipient, message)?;
                     } else {
-                        message
-                    };
-                    self.queue_control(recipient, &message)?;
-                    continue;
+                        self.queue_control(recipient, &message)?;
+                    }
                 }
                 Effect::SnapshotRequired {
                     recipient,
                     term,
                     position,
-                } => {
-                    self.offer_snapshot(recipient, Offer { term, position })?;
-                    continue;
-                }
+                } => self.offer_snapshot(recipient, Offer { term, position })?,
                 Effect::ReceiveSnapshot {
                     leader,
                     term,
@@ -71,31 +70,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     if let Some(transfer) = &mut self.snapshots {
                         transfer.fetch(leader, Offer { term, position });
                     }
-                    continue;
                 }
                 Effect::SendAppend(append) => {
                     if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
                     }
                     self.queue_append_range(append)?;
-                    continue;
                 }
                 Effect::ResetTimer(timer) => {
                     self.timers.reset(timer, self.node.id(), Instant::now());
-                    continue;
                 }
-                Effect::Apply { after, through } => {
-                    self.apply_range(after, through)?;
-                    continue;
-                }
-            };
-            if write.is_barrier()
-                && let Some(reply) = receive_reply.as_deref_mut()
-            {
-                self.flush_append_reply(reply)?;
-            }
-            if let Some(completion) = self.storage.submit(write)? {
-                self.step(completion.report(&self.telemetry));
+                Effect::Apply { after, through } => self.apply_range(after, through)?,
             }
         }
         Ok(())

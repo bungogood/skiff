@@ -391,19 +391,16 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         } else {
             None
         };
-        let charge = |runtime: &Self| {
-            let old_bytes = replace.map_or(0, |index| runtime.outbound.frames[index].frame.len());
-            let next_bytes = (runtime.outbound.bytes - old_bytes).saturating_add(frame.len());
-            let frames = runtime.outbound.frames.len() + usize::from(replace.is_none());
-            (next_bytes, Outbound::queued_bytes(next_bytes, frames))
-        };
-        let (mut next_bytes, mut queued_bytes) = charge(self);
+        let old_bytes = replace.map_or(0, |index| self.outbound.frames[index].frame.len());
+        let added_charge = Outbound::queued_bytes(frame.len(), usize::from(replace.is_none()));
         // Large effects may cross the limit even on a writable socket.
-        if queued_bytes > max_bytes && replace.is_none() {
+        if replace.is_none() && self.outbound.charge().saturating_add(added_charge) > max_bytes {
             self.flush_outbound()?;
-            (next_bytes, queued_bytes) = charge(self);
         }
-        if queued_bytes > max_bytes && (replace.is_none() || next_bytes > self.outbound.bytes) {
+        // A replacement that doesn't grow the queue always fits in its old slot.
+        if added_charge > old_bytes
+            && (self.outbound.charge() - old_bytes).saturating_add(added_charge) > max_bytes
+        {
             self.telemetry.outbound_queue_drop();
             // Keep the live watermark moving so the dropped packet is repairable.
             if kind == OutboundKind::MulticastLive
@@ -414,24 +411,26 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             return Ok(());
         }
 
+        self.outbound.bytes = self.outbound.bytes - old_bytes + frame.len();
+        let queued_at = self.telemetry.enabled().then(Instant::now);
+        if let Some(index) = replace {
+            self.outbound.frames[index].frame = frame;
+            self.outbound.frames[index].queued_at = queued_at;
+            return Ok(());
+        }
         let outbound = Outbound {
             destination,
             frame,
             kind,
-            queued_at: self.telemetry.enabled().then(Instant::now),
+            queued_at,
             append_range,
         };
-        if let Some(index) = replace {
-            let existing = &mut self.outbound.frames[index];
-            existing.frame = outbound.frame;
-            existing.queued_at = outbound.queued_at;
-        } else if urgent {
+        if urgent {
             self.outbound.frames.insert(self.outbound.urgent, outbound);
             self.outbound.urgent += 1;
         } else {
             self.outbound.frames.push_back(outbound);
         }
-        self.outbound.bytes = next_bytes;
         Ok(())
     }
 }

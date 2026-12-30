@@ -42,6 +42,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_gap = false;
         let mut processed = 0;
         let mut reply = None;
+        let mut unchecked_tail = VecDeque::new();
         while self.storage.control_ready() && processed < RECEIVE_WORK {
             let append_ready = self.storage.ready();
             if append_ready && self.node.resume_append_into(&mut self.effects) {
@@ -69,24 +70,22 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.rejected_input("unknown_source", 1);
                 continue;
             };
-            let mut preempts = false;
-            if !append_ready && let Some(term) = protocol::append_data_term(&datagram.bytes) {
-                if term <= self.node.hard_state().current_term {
-                    // Keep only one batch of data waiting for append credit.
-                    if self.inbound.deferred_appends.len() < RECEIVE_BATCH {
-                        self.inbound.deferred_appends.push_back(datagram);
-                    } else {
-                        self.telemetry.rejected_input("append_backpressure", 1);
-                    }
-                    continue;
+            let blocked_append_term = if append_ready {
+                None
+            } else {
+                protocol::append_data_term(&datagram.bytes)
+            };
+            if blocked_append_term.is_some_and(|term| term <= self.node.hard_state().current_term) {
+                // Keep only one batch of data waiting for append credit.
+                if self.inbound.deferred_appends.len() < RECEIVE_BATCH {
+                    self.inbound.deferred_appends.push_back(datagram);
+                } else {
+                    self.telemetry.rejected_input("append_backpressure", 1);
                 }
-                // Its first effect can only advance hard state. Treat that
-                // as control work; append admission still waits for the WAL.
-                preempts = true;
+                continue;
             }
-            let mut next_term_tail = VecDeque::new();
             let Some(message) =
-                self.decode_inbound(datagram.bytes, append_ready, &mut next_term_tail)
+                self.decode_inbound(datagram.bytes, append_ready, &mut unchecked_tail)
             else {
                 continue;
             };
@@ -99,10 +98,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            if self.receive_message(from, message, &mut reply)? && preempts {
-                // Only a validated new-term batch can displace saved data.
+            if self.receive_message(from, message, &mut reply)? && blocked_append_term.is_some() {
+                // The term write has priority. Its validated tail can replace
+                // stale data but still waits for append credit.
                 self.inbound.deferred_appends.clear();
-                self.inbound.appends = next_term_tail;
+                std::mem::swap(&mut self.inbound.appends, &mut unchecked_tail);
+                unchecked_tail.clear();
                 self.inbound.append_source = from;
             }
         }
@@ -180,12 +181,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(true)
     }
 
-    pub(super) fn defer_append_reply(
+    pub(super) fn queue_receive_reply(
         &mut self,
         reply: &mut Option<AppendReply>,
         recipient: NodeId,
         message: Message,
-    ) -> Result<Option<Message>, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let Message::AppendResponse {
             term,
             accepted,
@@ -194,15 +195,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         } = &message
         else {
             self.flush_append_reply(reply)?;
-            return Ok(Some(message));
+            return self.queue_control(recipient, &message);
         };
-        if let Some((peer, previous @ Message::AppendResponse { .. })) = reply
+        if let Some((peer, previous)) = reply
             && *peer == recipient
         {
             // Replays can produce one reply per entry. Keep identical replies
             // once and retain the highest already-durable success in this term.
             if *previous == message {
-                return Ok(None);
+                return Ok(());
             }
             if let Message::AppendResponse {
                 term: previous_term,
@@ -216,12 +217,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 if match_index > previous_match {
                     *previous = message;
                 }
-                return Ok(None);
+                return Ok(());
             }
         }
         self.flush_append_reply(reply)?;
         *reply = Some((recipient, message));
-        Ok(None)
+        Ok(())
     }
 
     pub(super) fn flush_append_reply(

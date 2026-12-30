@@ -144,16 +144,17 @@ pub fn encode_with_frame_limit(message: &Message, frame_limit: usize) -> Result<
             entry,
         } => match entry {
             Some(entry) => {
-                validate_append(*prev_log_index, entry, frame_limit)?;
-                return Ok(finish_frame(
-                    start_append_frame(
-                        *term,
-                        [*prev_log_index, *prev_log_term, *leader_commit],
-                        entry,
-                        0,
-                    ),
+                return encode_append_prefix(
+                    *term,
+                    LogPosition {
+                        index: *prev_log_index,
+                        term: *prev_log_term,
+                    },
+                    *leader_commit,
+                    core::slice::from_ref(entry),
                     frame_limit,
-                ));
+                )
+                .map(|(frame, _)| frame);
             }
             None => (
                 HEARTBEAT,
@@ -206,16 +207,6 @@ fn validate_frame_limit(frame_limit: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_append(previous: u64, entry: &Entry, frame_limit: usize) -> Result<(), Error> {
-    if previous.checked_add(1) != Some(entry.index) {
-        return Err(Error::InvalidEntries);
-    }
-    if entry.command.len() > frame_limit - APPEND_OVERHEAD_BYTES {
-        return Err(Error::InvalidLength);
-    }
-    Ok(())
-}
-
 fn encode_header(bytes: &mut Vec<u8>, kind: u8, term: u64) {
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&[VERSION, kind]);
@@ -227,27 +218,6 @@ fn finish_frame(mut bytes: Vec<u8>, frame_limit: usize) -> Frame {
     let checksum = crc32c(&bytes);
     bytes.put_u32(checksum);
     bytes.into()
-}
-
-fn start_append_frame(term: u64, previous: [u64; 3], first: &Entry, reserve: usize) -> Vec<u8> {
-    let inherited = first.term != term;
-    let kind = if inherited {
-        DATA_BATCH_INHERITED
-    } else {
-        DATA_BATCH_CURRENT
-    };
-    let mut bytes =
-        Vec::with_capacity(reserve.max(append_overhead(inherited) + first.command.len()));
-    encode_header(&mut bytes, kind, term);
-    for field in previous {
-        bytes.put_u64(field);
-    }
-    bytes.put_u16(1);
-    if inherited {
-        bytes.put_u64(first.term);
-    }
-    put_command(&mut bytes, &first.command);
-    bytes
 }
 
 /// Encode as many consecutive entries as fit in one `AppendEntries` frame.
@@ -265,13 +235,20 @@ pub fn encode_append_prefix(
 ) -> Result<(Frame, usize), Error> {
     validate_frame_limit(frame_limit)?;
     let (first, rest) = entries.split_first().ok_or(Error::InvalidFields)?;
-    validate_append(previous.index, first, frame_limit)?;
-    let mut used = append_overhead(first.term != term) + first.command.len();
+    if previous.index.checked_add(1) != Some(first.index) {
+        return Err(Error::InvalidEntries);
+    }
+    let max_command_bytes = frame_limit - APPEND_OVERHEAD_BYTES;
+    if first.command.len() > max_command_bytes {
+        return Err(Error::InvalidLength);
+    }
+    let inherited = first.term != term;
+    let mut used = append_overhead(inherited) + first.command.len();
     let mut count = 1_u16;
     for entry in rest.iter().take(usize::from(MAX_BATCH_ENTRIES - 1)) {
         if entry.term != first.term
             || first.index.checked_add(u64::from(count)) != Some(entry.index)
-            || entry.command.len() > frame_limit - APPEND_OVERHEAD_BYTES
+            || entry.command.len() > max_command_bytes
             || used + LENGTH_BYTES + entry.command.len() > frame_limit
         {
             break;
@@ -279,26 +256,25 @@ pub fn encode_append_prefix(
         used += LENGTH_BYTES + entry.command.len();
         count += 1;
     }
-    let capacity = if count == 1 { 0 } else { used };
-    let mut bytes = start_append_frame(
-        term,
-        [previous.index, previous.term, leader_commit],
-        first,
-        capacity,
-    );
-    if count > 1 {
-        let count_offset = BATCH_OVERHEAD - TRAILER_BYTES - LENGTH_BYTES;
-        bytes[count_offset..count_offset + LENGTH_BYTES].copy_from_slice(&count.to_be_bytes());
-        for entry in &entries[1..usize::from(count)] {
-            put_command(&mut bytes, &entry.command);
-        }
+    let kind = if inherited {
+        DATA_BATCH_INHERITED
+    } else {
+        DATA_BATCH_CURRENT
+    };
+    let mut bytes = Vec::with_capacity(used);
+    encode_header(&mut bytes, kind, term);
+    bytes.put_u64(previous.index);
+    bytes.put_u64(previous.term);
+    bytes.put_u64(leader_commit);
+    bytes.put_u16(count);
+    if inherited {
+        bytes.put_u64(first.term);
+    }
+    for entry in &entries[..usize::from(count)] {
+        bytes.put_u16(u16::try_from(entry.command.len()).map_err(|_| Error::InvalidLength)?);
+        bytes.extend_from_slice(&entry.command);
     }
     Ok((finish_frame(bytes, frame_limit), usize::from(count)))
-}
-
-fn put_command(bytes: &mut Vec<u8>, command: &[u8]) {
-    bytes.put_u16(u16::try_from(command.len()).expect("command fits the MTU"));
-    bytes.extend_from_slice(command);
 }
 
 /// Checks a frame carrying exactly one message.
