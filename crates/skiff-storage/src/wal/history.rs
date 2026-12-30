@@ -80,12 +80,17 @@ pub(super) struct ReadPlan {
 }
 
 impl ReadPlan {
-    pub(super) fn entries(self, directory: &Path) -> Result<Vec<Entry>, Error> {
+    pub(super) fn entries(self, directory: &Path) -> Result<(u64, Vec<Entry>), Error> {
         let mut entries = Vec::new();
-        self.visit(directory, |_, record, buffer| {
+        let mut first_byte_end = 0;
+        self.visit(directory, |position, record, buffer| {
+            if entries.is_empty() {
+                first_byte_end =
+                    position.bytes_before + Entry::replication_bytes_for(record.command_len);
+            }
             entries.push(record.take_entry(buffer));
         })?;
-        Ok(entries)
+        Ok((first_byte_end, entries))
     }
 
     pub(super) fn visit(
@@ -168,14 +173,14 @@ impl Reader {
         }
     }
 
-    pub(crate) fn entries(&self, range: Range<LogIndex>) -> Result<Vec<Entry>, Error> {
+    pub(crate) fn entries(&self, range: Range<LogIndex>) -> Result<(u64, Vec<Entry>), Error> {
         let _stable_files = self.rewrites.read().map_err(|_| Error::Poisoned)?;
         let plan = self
             .index
             .read()
             .map_err(|_| Error::Poisoned)?
             .plan(range)?;
-        plan.map_or_else(|| Ok(Vec::new()), |plan| plan.entries(&self.directory))
+        plan.map_or_else(|| Ok((0, Vec::new())), |plan| plan.entries(&self.directory))
     }
 
     fn with_entry<T>(

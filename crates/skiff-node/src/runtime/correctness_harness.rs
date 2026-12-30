@@ -1082,7 +1082,7 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
         started.send(range.clone()).unwrap();
         resume.recv_timeout(timeout).unwrap();
         let batch = read(range)?;
-        assert_eq!(batch, entries[..1024]);
+        assert_eq!(batch.1, entries[..1024]);
         Ok::<_, skiff_storage::Error>(batch)
     })
     .unwrap();
@@ -1135,6 +1135,121 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
     assert_eq!(runtime.application.applied_index(), 1024);
     runtime.deliver(Event::ResumeApplication).unwrap();
     assert_eq!(runtime.application.applied_index(), 1025);
+}
+
+#[test]
+fn cold_follower_prefix_checks_allow_votes_and_fence_suffix_replacement() {
+    let (_directory, storage, node, log) = recovered_disk_voter(8);
+    let mut read = storage.retained_reader();
+    let (started, reading) = mpsc::channel();
+    let mut started = Some(started);
+    let (release, resume) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let network = SimulatedNetwork::default();
+    let local = "127.0.0.1:19201".parse().unwrap();
+    let peer_address = "127.0.0.1:19202".parse().unwrap();
+    let mut peer = network.bind(peer_address).unwrap();
+    let mut runtime = Runtime::new(
+        node.with_cold_append_reads(1500.try_into().unwrap()),
+        network.bind(local).unwrap(),
+        storage,
+        BTreeMap::from([(2, peer_address), (3, "127.0.0.1:19203".parse().unwrap())]),
+        runtime_config(),
+        Telemetry::default(),
+    )
+    .unwrap()
+    .with_history_reads(move |range| {
+        assert_eq!(range, 1..3);
+        if let Some(started) = started.take() {
+            started.send(()).unwrap();
+            resume.recv_timeout(timeout).unwrap();
+        }
+        read(range)
+    })
+    .unwrap();
+
+    let append = |entry: Entry| Message::AppendEntries {
+        term: entry.term,
+        prev_log_index: 1,
+        prev_log_term: 1,
+        leader_commit: 0,
+        entry: Some(entry),
+    };
+    let mut receive = |runtime: &mut Runtime<_, _>, message| {
+        send_simulated_frame(
+            &network,
+            &mut peer,
+            local,
+            &protocol::encode(&message).unwrap(),
+        );
+        runtime.receive().unwrap();
+    };
+    receive(&mut runtime, append(log[1].clone()));
+    reading.recv_timeout(timeout).unwrap();
+    assert_eq!(network.pending(), [] as [PendingDatagram; 0]);
+
+    for message in [
+        Message::AppendEntries {
+            term: 1,
+            prev_log_index: 8,
+            prev_log_term: 1,
+            leader_commit: 0,
+            entry: None,
+        },
+        Message::RequestVote {
+            term: 2,
+            last_log_index: 8,
+            last_log_term: 1,
+        },
+    ] {
+        receive(&mut runtime, message);
+    }
+    assert_eq!(runtime.storage.hard_state().voted_for, Some(2));
+    let replies = network.pending();
+    let ack = |term, match_index| Message::AppendResponse {
+        term,
+        accepted: true,
+        match_index,
+        retry_index: match_index + 1,
+    };
+    let decode = |packet: &PendingDatagram| protocol::decode(packet.bytes.clone()).unwrap();
+    assert!(replies.iter().map(decode).eq([
+        ack(1, 8),
+        Message::VoteResponse {
+            term: 2,
+            granted: true
+        }
+    ]));
+
+    release.send(()).unwrap();
+    finish_prefix_read(&mut runtime);
+    assert_eq!(network.pending(), replies);
+    assert_eq!(runtime.storage.durable_index(), 8);
+
+    let replacement = Entry {
+        index: 2,
+        term: 2,
+        command: Bytes::from_static(b"replacement"),
+    };
+    receive(&mut runtime, append(replacement.clone()));
+    assert_eq!(network.pending(), replies);
+    finish_prefix_read(&mut runtime);
+    assert_eq!(
+        runtime.storage.entries(1..3).unwrap(),
+        [log[0].clone(), replacement]
+    );
+    assert_eq!(runtime.node.durable_index(), 2);
+    assert_eq!(runtime.node.take_history_read_stats().pages_loaded, 0);
+    assert_eq!(network.pending().last().map(decode), Some(ack(2, 2)));
+}
+
+fn finish_prefix_read(runtime: &mut Runtime<SimulatedTransport, FileStorage>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runtime.node.prefix_read_pending() {
+        runtime.poll_history().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
 }
 
 #[test]

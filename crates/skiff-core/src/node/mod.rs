@@ -21,7 +21,7 @@ use crate::{
 };
 use election::PendingHardState;
 use log::LogState;
-use replication::{FollowerProgress, LiveStream, PeerProgress, PendingReplacement};
+use replication::{FollowerProgress, LiveStream, PeerProgress, PendingPrefix, PendingReplacement};
 
 pub use recovery::{RecoveryError, RecoveryScan};
 pub use snapshot::SnapshotPlan;
@@ -47,6 +47,7 @@ pub struct Node {
     role: RoleState,
     log: LogState,
     pending_write: Option<PendingWrite>,
+    pending_prefix: Option<PendingPrefix>,
     replication_window: NonZeroU32,
     replication_window_bytes: u64,
     uncommitted_bytes: u64,
@@ -78,7 +79,7 @@ impl Node {
         self
     }
 
-    /// Emit asynchronous reads for leader repair of archived WAL entries.
+    /// Emit asynchronous reads for leader repair and follower prefix checks.
     /// `max_entry_bytes` must bound the replication charge of every entry.
     #[must_use]
     pub fn with_cold_append_reads(mut self, max_entry_bytes: NonZeroU64) -> Self {

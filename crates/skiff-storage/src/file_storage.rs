@@ -53,9 +53,11 @@ impl FileStorage {
 
     /// Create a range reader that can run on another thread while the WAL
     /// writer appends. Ranges must still be retained when the read begins.
+    /// Returns the first entry's cumulative replication byte end (zero for
+    /// an empty range), followed by the entries.
     pub fn retained_reader(
         &self,
-    ) -> impl FnMut(Range<LogIndex>) -> Result<Vec<Entry>, Error> + Send + use<> {
+    ) -> impl FnMut(Range<LogIndex>) -> Result<(u64, Vec<Entry>), Error> + Send + use<> {
         let reader = self.wal.reader();
         let lock = Arc::clone(self.hard_state.lock_handle());
         move |range| {

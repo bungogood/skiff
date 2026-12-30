@@ -32,6 +32,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         "durable log read failed: {error}"
                     )));
                 }
+                Effect::CheckAppendPrefix { first, through } => {
+                    self.history
+                        .as_ref()
+                        .ok_or_else(|| {
+                            RuntimeError::new("follower prefix check needs a WAL reader")
+                        })?
+                        .request_prefix(first, through)?;
+                    continue;
+                }
                 Effect::Persist(write) => write,
                 Effect::Send { recipient, message } => {
                     let message = if let Some(reply) = receive_reply.as_deref_mut() {

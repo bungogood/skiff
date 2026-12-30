@@ -22,22 +22,23 @@ pub(super) struct HistoryReads {
 pub(super) enum ReadKind {
     Replay,
     Repair(AppendRange),
+    Prefix,
 }
 
 pub(super) struct ReadResult {
     pub(super) kind: ReadKind,
-    pub(super) entries: Result<Vec<Entry>, String>,
+    pub(super) entries: Result<(u64, Vec<Entry>), String>,
     pub(super) duration: Duration,
 }
 
 impl HistoryReads {
     pub(super) fn spawn<E: std::fmt::Display>(
-        mut read: impl FnMut(Range<LogIndex>) -> Result<Vec<Entry>, E> + Send + 'static,
+        mut read: impl FnMut(Range<LogIndex>) -> Result<(u64, Vec<Entry>), E> + Send + 'static,
     ) -> std::io::Result<Self> {
-        // At most one read of each kind is submitted. Both completions can
+        // At most one read of each kind is submitted. All completions can
         // fit even when the reactor stops polling during shutdown.
-        let (requests, incoming) = mpsc::sync_channel(2);
-        let (outgoing, results) = mpsc::sync_channel(2);
+        let (requests, incoming) = mpsc::sync_channel(3);
+        let (outgoing, results) = mpsc::sync_channel(3);
         let worker = thread::Builder::new()
             .name("skiff-history".into())
             .spawn(move || {
@@ -64,6 +65,14 @@ impl HistoryReads {
             repair_pending: None,
             repairs: VecDeque::new(),
         })
+    }
+
+    pub(super) fn request_prefix(
+        &self,
+        first: LogIndex,
+        through: LogIndex,
+    ) -> Result<(), RuntimeError> {
+        self.submit(ReadKind::Prefix, first, through)
     }
 
     pub(super) fn request_replay(
@@ -138,14 +147,12 @@ impl HistoryReads {
     }
 
     pub(super) fn poll(&mut self) -> Result<Option<ReadResult>, RuntimeError> {
-        if !self.in_flight() {
-            return Ok(None);
-        }
         match self.results.try_recv() {
             Ok(result) => {
                 match result.kind {
                     ReadKind::Replay => self.replay_pending = false,
                     ReadKind::Repair(_) => self.repair_pending = None,
+                    ReadKind::Prefix => {}
                 }
                 Ok(Some(result))
             }

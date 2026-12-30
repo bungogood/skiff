@@ -11,7 +11,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     pub(super) fn poll_snapshots(&mut self) -> Result<(), RuntimeError> {
         // Keep the requested application range stable until it completes.
         // In particular, don't wait for reclamation while its reader is busy.
-        if self.history.as_ref().is_some_and(HistoryReads::in_flight) {
+        if self.node.prefix_read_pending()
+            || self.history.as_ref().is_some_and(HistoryReads::in_flight)
+        {
             return Ok(());
         }
         if let Some(snapshots) = &mut self.snapshots

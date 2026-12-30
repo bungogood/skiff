@@ -156,17 +156,18 @@ impl LogState {
         .map(|entry| Cow::Owned(entry.entry))
     }
 
-    pub(super) fn truncate(&mut self, keep: LogIndex) {
+    pub(super) fn truncate(&mut self, keep: Anchor) {
+        let index = keep.position.index;
         assert!(
-            keep >= self.anchor.position.index,
+            index >= self.anchor.position.index,
             "cannot truncate the anchor"
         );
-        if keep < self.hot_base {
-            self.hot_base_term = self.term_at(keep).unwrap_or(0);
-            self.hot_base_bytes = self.byte_end(keep);
-            self.hot_base = keep;
+        if index < self.hot_base {
+            self.hot_base_term = keep.position.term;
+            self.hot_base_bytes = keep.byte_end;
+            self.hot_base = index;
         }
-        let keep = usize::try_from(keep - self.hot_base).expect("hot log index fits usize");
+        let keep = usize::try_from(index - self.hot_base).expect("hot log index fits usize");
         self.entries.truncate(keep);
         self.byte_ends.truncate(keep);
     }

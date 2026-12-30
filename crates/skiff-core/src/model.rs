@@ -253,6 +253,11 @@ impl Write {
 pub enum Effect {
     /// Stop processing effects and fail the node after a durable log read error.
     HistoryReadFailed(alloc::string::String),
+    /// Read the archived part of a follower's `AppendEntries` prefix check.
+    CheckAppendPrefix {
+        first: LogIndex,
+        through: LogIndex,
+    },
     Persist(Write),
     Send {
         recipient: NodeId,

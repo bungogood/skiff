@@ -34,9 +34,10 @@ Wire v13 requires freshly bootstrapped voter directories.
    - [x] Read archived application batches on a worker. Verify a durable
      vote can proceed during a stalled replay read.
    - [x] Move leader-side archived AppendEntries reads onto the history worker.
-   - [ ] Remove the remaining synchronous history lookups from follower
-     prefix checks and snapshot planning. Establish that the Rust reactor
-     implements the modeled nonwaiting queue interface.
+   - [x] Move archived follower prefix checks to the history worker. Verify
+     that a heartbeat and durable vote proceed during a stalled read.
+   - [ ] Move snapshot planning off the reactor. Establish that the Rust
+     reactor implements the modeled nonwaiting queue interface.
    - [ ] Stage segment preparation outside snapshot activation and measure
      the remaining publication pause.
 3. **Bounded send work.**

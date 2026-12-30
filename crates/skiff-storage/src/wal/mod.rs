@@ -186,7 +186,10 @@ impl SegmentedWal {
             .read()
             .map_err(|_| Error::Poisoned)?
             .plan(range)?;
-        plan.map_or_else(|| Ok(Vec::new()), |plan| plan.entries(&self.directory))
+        plan.map_or_else(
+            || Ok(Vec::new()),
+            |plan| plan.entries(&self.directory).map(|(_, entries)| entries),
+        )
     }
 
     pub(crate) fn reader(&self) -> Reader {

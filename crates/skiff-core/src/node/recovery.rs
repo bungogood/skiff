@@ -209,6 +209,7 @@ impl Node {
             role: RoleState::Follower(None),
             log: LogState::default(),
             pending_write: None,
+            pending_prefix: None,
             replication_window: Self::DEFAULT_REPLICATION_WINDOW,
             replication_window_bytes: u64::MAX,
             uncommitted_bytes: u64::MAX,

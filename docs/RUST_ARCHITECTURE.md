@@ -52,6 +52,11 @@ ordinary persistence effect queue.
   overloaded repair queue relies on normal Raft retry. A read completion
   carries no follower match credit. `skiff.wal.repair.read.duration`
   records the disk read time.
+- For an archived follower prefix check, Raft retains one pending append
+  and sends only index bounds to the history worker. Other archived checks
+  rely on normal Raft retry while that read runs. The completion must still
+  match the follower's leader, term, revision, and retained floor. The
+  checked predecessor's byte position is reused if the suffix is replaced.
 
 ## Transport
 

@@ -277,7 +277,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     pub(crate) fn with_history_reads<E: fmt::Display>(
         mut self,
-        read: impl FnMut(std::ops::Range<LogIndex>) -> Result<Vec<Entry>, E> + Send + 'static,
+        read: impl FnMut(std::ops::Range<LogIndex>) -> Result<(u64, Vec<Entry>), E> + Send + 'static,
     ) -> std::io::Result<Self> {
         self.history = Some(HistoryReads::spawn(read)?);
         Ok(self)
@@ -483,28 +483,41 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Some(history) = &mut self.history else {
             return Ok(());
         };
+        if !history.in_flight() && !self.node.prefix_read_pending() {
+            return Ok(());
+        }
         let Some(result) = history.poll()? else {
             return Ok(());
         };
-        if let ReadKind::Repair(repair) = result.kind {
-            self.telemetry.repair_read(result.duration);
-            if !self.node.accepts_append(repair) {
-                return Ok(());
+        match result.kind {
+            ReadKind::Repair(repair) => {
+                self.telemetry.repair_read(result.duration);
+                if !self.node.accepts_append(repair) {
+                    return Ok(());
+                }
+                let (_, entries) = result.entries.map_err(|error| {
+                    RuntimeError::new(format!("cold replication read failed: {error}"))
+                })?;
+                self.send_cold_append(repair, &entries)
             }
-            let entries = result.entries.map_err(|error| {
-                RuntimeError::new(format!("cold replication read failed: {error}"))
-            })?;
-            return self.send_cold_append(repair, &entries);
+            ReadKind::Prefix => {
+                self.node
+                    .complete_prefix_read(result.entries, &mut self.effects);
+                self.queue_effects(None)?;
+                self.flush_outbound()
+            }
+            ReadKind::Replay => {
+                self.telemetry.replay_read(result.duration);
+                let (_, entries) = result.entries.map_err(|error| {
+                    RuntimeError::new(format!("committed log read failed: {error}"))
+                })?;
+                let completed = self
+                    .application
+                    .apply(&entries)
+                    .map_err(|error| RuntimeError::caused_by("application", error))?;
+                self.deliver(Event::ApplicationCompleted(completed))
+            }
         }
-        self.telemetry.replay_read(result.duration);
-        let entries = result
-            .entries
-            .map_err(|error| RuntimeError::new(format!("committed log read failed: {error}")))?;
-        let completed = self
-            .application
-            .apply(&entries)
-            .map_err(|error| RuntimeError::caused_by("application", error))?;
-        self.deliver(Event::ApplicationCompleted(completed))
     }
 
     fn apply_range(&mut self, after: LogIndex, through: LogIndex) -> Result<(), RuntimeError> {

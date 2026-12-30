@@ -1,19 +1,20 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
+    string::String,
     vec::Vec,
 };
 use bytes::Bytes;
 
 use crate::{
-    AppendRange, AppendRoute, Effect, Entry, HardState, LogIndex, LogRevision, Message, NodeId,
-    ProposalError, Term, Timer, Write,
+    AppendRange, AppendRoute, Effect, Entry, HardState, LogIndex, LogPosition, LogRevision,
+    Message, NodeId, ProposalError, Term, Timer, Write,
 };
 
 use super::{
     LogState, Node, PendingWrite, RoleState,
     append_ack::{AppendAck, MatchedAppend, append_ack},
     election::AfterHardStatePersisted,
-    log::MAX_APPEND_RANGE_ENTRIES,
+    log::{Anchor, MAX_APPEND_RANGE_ENTRIES},
     receipt::{advance_received, retry_after},
 };
 
@@ -366,8 +367,18 @@ impl FollowerProgress {
 #[derive(Debug)]
 pub(super) struct PendingReplacement {
     entry: Entry,
+    previous: Anchor,
     leader_commit: LogIndex,
     revision: LogRevision,
+}
+
+#[derive(Debug)]
+pub(super) struct PendingPrefix {
+    leader: NodeId,
+    revision: LogRevision,
+    message: Message,
+    first: LogIndex,
+    through: LogIndex,
 }
 
 impl Node {
@@ -414,10 +425,68 @@ impl Node {
         self.accept_append(leader, message, effects);
     }
 
+    /// Whether an archived follower prefix read is outstanding.
+    #[must_use]
+    pub fn prefix_read_pending(&self) -> bool {
+        self.pending_prefix.is_some()
+    }
+
+    fn accepts_prefix_read(&self, read: &PendingPrefix) -> bool {
+        let Message::AppendEntries { term, .. } = read.message else {
+            unreachable!("prefix reads are planned for appends");
+        };
+        self.pending_write.is_none()
+            && matches!(&self.role, RoleState::Follower(Some(progress))
+                if progress.matched.leader == read.leader)
+            && term == self.hard_state.current_term
+            && read.revision == self.log.revision
+            && read.first > self.log.anchor.position.index
+    }
+
+    /// Complete the single outstanding prefix read with the first entry's
+    /// cumulative byte end and the requested entries. Ignore stale results.
+    pub fn complete_prefix_read(
+        &mut self,
+        result: Result<(u64, Vec<Entry>), String>,
+        effects: &mut VecDeque<Effect>,
+    ) {
+        let Some(read) = self.pending_prefix.take() else {
+            return;
+        };
+        if !self.accepts_prefix_read(&read) {
+            return;
+        }
+        let (first_byte_end, entries) = match result {
+            Ok(batch) => batch,
+            Err(error) => {
+                effects.push_back(Effect::HistoryReadFailed(error));
+                return;
+            }
+        };
+        if !entries
+            .iter()
+            .map(|entry| entry.index)
+            .eq(read.first..=read.through)
+        {
+            effects.push_back(Effect::HistoryReadFailed(
+                "incomplete follower prefix read".into(),
+            ));
+            return;
+        }
+        let start = effects.len();
+        self.check_append(
+            read.leader,
+            read.message,
+            Some((first_byte_end, &entries)),
+            effects,
+        );
+        self.check_history(start, effects);
+    }
+
     pub(super) fn accept_append(
         &mut self,
         leader: NodeId,
-        message: Message,
+        mut message: Message,
         effects: &mut VecDeque<Effect>,
     ) {
         let Message::AppendEntries {
@@ -425,7 +494,7 @@ impl Node {
             prev_log_index,
             prev_log_term,
             leader_commit,
-            entry,
+            ref mut entry,
         } = message
         else {
             return;
@@ -451,7 +520,7 @@ impl Node {
             );
         }
         if prev_log_index > last {
-            if let Some(entry) = entry
+            if let Some(entry) = entry.take()
                 && prev_log_index.checked_add(1) == Some(entry.index)
             {
                 self.observe_ahead(
@@ -465,7 +534,60 @@ impl Node {
             }
             return self.reject_append(leader, last + 1, effects);
         }
-        if self.log.term_at(prev_log_index) != Some(prev_log_term) {
+        let floor = self.log.anchor.position.index;
+        let base = self.log.hot_base;
+        let cold_previous = prev_log_index > floor && prev_log_index < base;
+        let cold_entry = entry.as_ref().is_some_and(|entry| {
+            entry.index <= base && prev_log_index.checked_add(1) == Some(entry.index)
+        });
+        if self.log.cold_entry_bytes.is_some() && (cold_previous || cold_entry) {
+            effects.push_back(Effect::ResetTimer(Timer::Election));
+            if self.pending_prefix.is_none() {
+                let first = if cold_previous {
+                    prev_log_index
+                } else {
+                    prev_log_index + 1
+                };
+                let through = prev_log_index + u64::from(cold_entry);
+                self.pending_prefix = Some(PendingPrefix {
+                    leader,
+                    revision: self.log.revision,
+                    message,
+                    first,
+                    through,
+                });
+                effects.push_back(Effect::CheckAppendPrefix { first, through });
+            }
+            return;
+        }
+        self.check_append(leader, message, None, effects);
+    }
+
+    fn check_append(
+        &mut self,
+        leader: NodeId,
+        message: Message,
+        archived: Option<(u64, &[Entry])>,
+        effects: &mut VecDeque<Effect>,
+    ) {
+        let Message::AppendEntries {
+            prev_log_index,
+            prev_log_term,
+            leader_commit,
+            entry,
+            ..
+        } = message
+        else {
+            unreachable!("only appends need prefix checks");
+        };
+        let last = self.last_log_index();
+        let archived_entry = |index| {
+            archived.and_then(|(_, entries)| entries.iter().find(|entry| entry.index == index))
+        };
+        let previous = archived_entry(prev_log_index)
+            .map(|entry| entry.term)
+            .or_else(|| self.log.term_at(prev_log_index));
+        if previous != Some(prev_log_term) {
             return self.reject_append(leader, prev_log_index.max(1), effects);
         }
         if entry
@@ -474,8 +596,10 @@ impl Node {
         {
             return self.reject_append(leader, last + 1, effects);
         }
-        if let Some(incoming) = &entry
-            && let Some(retained) = self.log.entry_at(incoming.index)
+        if let Some(incoming) = entry.as_ref()
+            && let Some(retained) = archived_entry(incoming.index)
+                .map(alloc::borrow::Cow::Borrowed)
+                .or_else(|| self.log.entry_at(incoming.index))
             && retained.as_ref() != incoming
         {
             if !super::log::can_replace_suffix(
@@ -491,8 +615,18 @@ impl Node {
             let Some(revision) = self.log.revision.next() else {
                 return self.reject_append(leader, incoming.index, effects);
             };
+            let byte_end = archived
+                .filter(|(_, entries)| entries[0].index == prev_log_index)
+                .map_or_else(|| self.log.byte_end(prev_log_index), |(end, _)| end);
             self.pending_write = Some(PendingWrite::ReplaceSuffix(PendingReplacement {
                 entry: incoming.clone(),
+                previous: Anchor {
+                    position: LogPosition {
+                        index: prev_log_index,
+                        term: prev_log_term,
+                    },
+                    byte_end,
+                },
                 leader_commit,
                 revision,
             }));
@@ -628,7 +762,7 @@ impl Node {
             unreachable!("matched pending replacement");
         };
         let index = pending.entry.index;
-        self.log.truncate(index - 1);
+        self.log.truncate(pending.previous);
         self.log.push(pending.entry);
         self.log.revision = revision;
         self.log.replication_index = index;
