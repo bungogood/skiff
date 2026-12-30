@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 use skiff_core::{Event, Message, NodeId};
 use skiff_transport::protocol;
-use skiff_transport::{DatagramTransport, Error as TransportError, Frame, ReceivedDatagram};
+use skiff_transport::{DatagramTransport, Frame, ReceivedDatagram};
 
 use super::{Application, Persistence, Runtime, RuntimeError};
 
@@ -133,20 +133,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_inbound(&mut self) -> Result<usize, RuntimeError> {
-        match self
+        let oversized = self
             .transport
             .try_receive(RECEIVE_BATCH, &mut self.inbound.datagrams)
-        {
-            Ok(progress) => {
-                if progress.oversized != 0 {
-                    self.telemetry
-                        .rejected_input("truncated_frame", progress.oversized as u64);
-                }
-                Ok(progress.oversized)
-            }
-            Err(TransportError::WouldBlock) => Ok(0),
-            Err(error) => Err(RuntimeError::new(format!("receive failed: {error}"))),
+            .map_err(|error| RuntimeError::caused_by("receive", error))?;
+        if oversized != 0 {
+            self.telemetry
+                .rejected_input("truncated_frame", oversized as u64);
         }
+        Ok(oversized)
     }
 
     fn receive_message(

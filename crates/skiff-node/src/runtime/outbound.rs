@@ -45,17 +45,11 @@ impl Outbound {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Destination {
-    Peer(NodeId),
-    Group,
-}
-
 #[derive(Default)]
 pub(super) struct AppendPackets {
     pending: Option<(OutboundKind, AppendBatch)>,
-    targets: Vec<Destination>,
-    next_targets: Vec<Destination>,
+    targets: Vec<SocketAddr>,
+    next_targets: Vec<SocketAddr>,
 }
 
 #[derive(Default)]
@@ -162,7 +156,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let Message::AppendEntries { entry, .. } = &message else {
             return Err(RuntimeError::new("append route requires AppendEntries"));
         };
-        packets.next_targets.push(Destination::Peer(recipient));
+        packets.next_targets.push(self.peer_address(recipient)?);
         while let Some(Effect::SendAppend {
             route: AppendRoute::Peer(recipient),
             message: next,
@@ -171,7 +165,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if next != &message {
                 break;
             }
-            packets.next_targets.push(Destination::Peer(*recipient));
+            packets.next_targets.push(self.peer_address(*recipient)?);
             self.effects.pop_front();
         }
         if entry.is_none() {
@@ -219,11 +213,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     ) -> Result<(), RuntimeError> {
         let (target, kind) = match route {
             AppendRoute::Peer(peer) => return self.queue_unicast(peer, message, packets),
-            AppendRoute::MulticastLive => (Destination::Group, OutboundKind::MulticastLive),
-            AppendRoute::GapRepair(peer) => (
-                peer.map_or(Destination::Group, Destination::Peer),
-                OutboundKind::GapRepair,
-            ),
+            AppendRoute::MulticastLive => (self.group_address()?, OutboundKind::MulticastLive),
+            AppendRoute::GapRepair(Some(peer)) => {
+                (self.peer_address(peer)?, OutboundKind::GapRepair)
+            }
+            AppendRoute::GapRepair(None) => (self.group_address()?, OutboundKind::GapRepair),
         };
         packets.next_targets.push(target);
         self.queue_append(message, kind, packets)
@@ -296,21 +290,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn route_packet(
         &mut self,
-        targets: &[Destination],
+        targets: &[SocketAddr],
         frame: Frame,
         kind: OutboundKind,
         range: Option<AppendRange>,
     ) -> Result<(), RuntimeError> {
         // Share the encoding across peers, moving it into the final slot.
         let (&last, others) = targets.split_last().expect("packet has a destination");
-        let address = |runtime: &Self, target| match target {
-            Destination::Peer(peer) => runtime.peer_address(peer),
-            Destination::Group => Ok(runtime.multicast_group.expect("validated multicast group")),
-        };
         for &target in others {
-            self.enqueue_packet(address(self, target)?, frame.clone(), kind, range)?;
+            self.enqueue_packet(target, frame.clone(), kind, range)?;
         }
-        self.enqueue_packet(address(self, last)?, frame, kind, range)
+        self.enqueue_packet(last, frame, kind, range)
     }
 
     fn peer_address(&self, recipient: NodeId) -> Result<SocketAddr, RuntimeError> {
@@ -318,6 +308,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             .get(&recipient)
             .copied()
             .ok_or_else(|| RuntimeError::new(format!("effect targeted unknown peer {recipient}")))
+    }
+
+    fn group_address(&self) -> Result<SocketAddr, RuntimeError> {
+        self.multicast_group
+            .ok_or_else(|| RuntimeError::new("outbound multicast has no group"))
     }
 
     pub(super) fn flush_outbound(&mut self) -> Result<(), RuntimeError> {

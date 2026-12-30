@@ -94,13 +94,6 @@ pub struct ReceivedDatagram {
     pub bytes: Frame,
 }
 
-/// Diagnostics from one receive poll. Only complete frames enter the batch.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ReceiveProgress {
-    /// Datagrams discarded because they exceeded the receive ceiling.
-    pub oversized: usize,
-}
-
 /// A nonblocking transport for complete Skiff frames.
 ///
 /// A stream adapter handles its own framing. The interface does not guarantee
@@ -117,19 +110,18 @@ pub trait DatagramTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error>;
 
     /// Receives up to `max_datagrams` without blocking, replacing the contents
-    /// of the caller's reusable batch. The wire format fixes the frame-size
-    /// ceiling. Oversized datagrams count toward the limit but never enter
-    /// the batch.
+    /// of the caller's reusable batch. Returns the number of oversized
+    /// datagrams discarded, which count toward the limit. An idle poll
+    /// returns zero and leaves the batch empty.
     ///
     /// # Errors
     ///
-    /// Returns an I/O or configuration error, or [`Error::WouldBlock`] when no
-    /// datagram is available and no oversized datagram was discarded.
+    /// Returns an I/O or configuration error.
     fn try_receive(
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<ReceiveProgress, Error>;
+    ) -> Result<usize, Error>;
 }
 
 impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
@@ -141,7 +133,7 @@ impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<ReceiveProgress, Error> {
+    ) -> Result<usize, Error> {
         (**self).try_receive(max_datagrams, received)
     }
 }

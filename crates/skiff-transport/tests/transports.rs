@@ -18,11 +18,13 @@ fn tcp_retains_frames_across_partial_reads_and_reconnects() {
     let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
     let mut batch = VecDeque::new();
     stream.write_all(b"SK").unwrap();
-    assert!(receiver.try_receive(4, &mut batch).is_err());
+    receiver.try_receive(4, &mut batch).unwrap();
+    assert_eq!(batch, []);
     stream.write_all(b"TC").unwrap();
     stream.write_all(&source.port().to_be_bytes()).unwrap();
     stream.write_all(b"\0\x05ab").unwrap();
-    assert!(receiver.try_receive(4, &mut batch).is_err());
+    receiver.try_receive(4, &mut batch).unwrap();
+    assert_eq!(batch, []);
     stream.write_all(b"cde\0\x01f").unwrap();
     let [first, second] = wait_for_tcp(&mut receiver, 2).try_into().unwrap();
     assert_eq!(
@@ -89,10 +91,11 @@ fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut batch = VecDeque::new();
     loop {
-        let _ = sender.try_receive(4, &mut batch);
-        if receiver.try_receive(4, &mut batch).is_ok() {
-            assert_eq!(batch[0].source, address);
-            assert_eq!(batch[0].bytes, frame);
+        sender.try_receive(4, &mut batch).unwrap();
+        receiver.try_receive(4, &mut batch).unwrap();
+        if let Some(received) = batch.front() {
+            assert_eq!(received.source, address);
+            assert_eq!(received.bytes, frame);
             break;
         }
         assert!(
@@ -108,11 +111,11 @@ fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<ReceivedDatagr
     let mut frames = Vec::new();
     let mut batch = VecDeque::new();
     while frames.len() < count {
-        match receiver.try_receive(count, &mut batch) {
-            Ok(_) => frames.extend(batch.drain(..)),
-            Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
-            Err(error) => panic!("TCP receive failed: {error}"),
+        receiver.try_receive(count, &mut batch).unwrap();
+        if batch.is_empty() {
+            thread::sleep(Duration::from_millis(1));
         }
+        frames.extend(batch.drain(..));
         assert!(Instant::now() < deadline, "TCP frames did not arrive");
     }
     frames
@@ -145,15 +148,9 @@ fn simulated_network_drops_oversized_datagrams_before_delivery() {
     network.deliver(pending[0].id).unwrap();
 
     let mut datagrams = VecDeque::new();
-    assert_eq!(
-        receiver.try_receive(1, &mut datagrams).unwrap().oversized,
-        1
-    );
+    assert_eq!(receiver.try_receive(1, &mut datagrams).unwrap(), 1);
     assert_eq!(datagrams, []);
-    assert_eq!(
-        receiver.try_receive(1, &mut datagrams).unwrap().oversized,
-        0
-    );
+    assert_eq!(receiver.try_receive(1, &mut datagrams).unwrap(), 0);
     assert_eq!(datagrams[0].bytes.as_ref(), b"first");
     assert_eq!(datagrams[0].source, sender_address);
 }
@@ -266,16 +263,16 @@ fn portable_udp_sends_and_receives_datagrams() {
     let started = Instant::now();
     let mut datagrams = VecDeque::new();
     loop {
-        match receiver.try_receive(1, &mut datagrams) {
-            Ok(_) => {
-                assert_eq!(datagrams[0].bytes.as_ref(), b"portable");
-                break;
-            }
-            Err(Error::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
-                thread::yield_now();
-            }
-            result => panic!("unexpected receive result: {result:?}"),
+        receiver.try_receive(1, &mut datagrams).unwrap();
+        if let Some(datagram) = datagrams.front() {
+            assert_eq!(datagram.bytes.as_ref(), b"portable");
+            break;
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "UDP frame did not arrive"
+        );
+        thread::yield_now();
     }
 }
 
@@ -361,17 +358,17 @@ fn udp_batches_keep_order_and_count_oversized_datagrams_across_polls() {
         let mut oversized = 0;
         let limit = [7, 35][receiver_index];
         while received.len() + oversized < 40 {
-            match receiver.try_receive(limit, &mut batch) {
-                Ok(progress) => {
-                    assert!(batch.len() + progress.oversized <= limit);
-                    oversized += progress.oversized;
-                    received.extend(batch.drain(..));
-                }
-                Err(Error::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
-                    thread::yield_now();
-                }
-                result => panic!("unexpected receive result: {result:?}"),
+            let discarded = receiver.try_receive(limit, &mut batch).unwrap();
+            assert!(batch.len() + discarded <= limit);
+            if batch.is_empty() && discarded == 0 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "UDP frames did not arrive"
+                );
+                thread::yield_now();
             }
+            oversized += discarded;
+            received.extend(batch.drain(..));
         }
         let expected = frames.iter().skip(receiver_index).step_by(2);
         assert_eq!(
@@ -386,9 +383,8 @@ fn udp_batches_keep_order_and_count_oversized_datagrams_across_polls() {
         for datagram in received {
             assert_eq!(datagram.source, source);
         }
-        let Err(Error::WouldBlock) = receiver.try_receive(limit, &mut batch) else {
-            panic!("expected the receive queue to be empty");
-        };
+        assert_eq!(receiver.try_receive(limit, &mut batch).unwrap(), 0);
+        assert_eq!(batch, []);
     }
 }
 

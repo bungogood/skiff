@@ -15,7 +15,7 @@ use bytes::{Buf, BytesMut};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceiveProgress, ReceivedDatagram, SendProgress,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
     directed_control_prefix,
     protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
     validate_receive_batch,
@@ -179,7 +179,7 @@ impl DatagramTransport for UdpTransport {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<ReceiveProgress, Error> {
+    ) -> Result<usize, Error> {
         received.clear();
         validate_receive_batch(max_datagrams)?;
         let oversized = receive_from(
@@ -194,11 +194,7 @@ impl DatagramTransport for UdpTransport {
         } else {
             oversized
         };
-        if received.is_empty() && oversized == 0 {
-            Err(Error::WouldBlock)
-        } else {
-            Ok(ReceiveProgress { oversized })
-        }
+        Ok(oversized)
     }
 }
 

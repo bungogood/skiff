@@ -14,7 +14,7 @@ use super::{
     security::{self, UDP_ENCRYPTION_OVERHEAD, UdpCipher},
 };
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceiveProgress, ReceivedDatagram, SendProgress,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
     protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
     validate_receive_batch,
 };
@@ -238,7 +238,7 @@ impl DatagramTransport for DtlsUdp {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<ReceiveProgress, Error> {
+    ) -> Result<usize, Error> {
         received.clear();
         validate_receive_batch(max_datagrams)?;
         let now = Instant::now();
@@ -246,8 +246,8 @@ impl DatagramTransport for DtlsUdp {
         if let Some(cipher) = self.group.as_mut().and_then(|group| group.cipher.as_mut()) {
             cipher.observe_clock(security::clock()?);
         }
-        let progress = self.udp.try_receive(max_datagrams, &mut self.inbound)?;
-        let frame_limit = max_datagrams - progress.oversized;
+        let oversized = self.udp.try_receive(max_datagrams, &mut self.inbound)?;
+        let frame_limit = max_datagrams - oversized;
         for mut packet in self.inbound.drain(..) {
             if packet.bytes.starts_with(&security::MAGIC) {
                 if packet.bytes.get(4) == Some(&1)
@@ -311,11 +311,7 @@ impl DatagramTransport for DtlsUdp {
                 peer.reset(now);
             }
         }
-        if received.is_empty() && progress.oversized == 0 {
-            Err(Error::WouldBlock)
-        } else {
-            Ok(progress)
-        }
+        Ok(oversized)
     }
 }
 
@@ -577,11 +573,8 @@ mod tests {
 
     fn receive(node: &mut DtlsUdp) -> Vec<ReceivedDatagram> {
         let mut received = VecDeque::new();
-        match node.try_receive(32, &mut received) {
-            Ok(_) => received.into(),
-            Err(Error::WouldBlock) => Vec::new(),
-            Err(error) => panic!("receive failed: {error}"),
-        }
+        node.try_receive(32, &mut received).unwrap();
+        received.into()
     }
 
     #[test]

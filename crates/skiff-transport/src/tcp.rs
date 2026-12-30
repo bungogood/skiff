@@ -12,7 +12,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tls::Tls;
 
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceiveProgress, ReceivedDatagram, SendProgress,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
     protocol::MAX_DATAGRAM_BYTES, validate_receive_batch,
 };
 
@@ -187,7 +187,7 @@ impl DatagramTransport for TcpTransport {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<ReceiveProgress, Error> {
+    ) -> Result<usize, Error> {
         received.clear();
         validate_receive_batch(max_datagrams)?;
         let now = Instant::now();
@@ -217,11 +217,7 @@ impl DatagramTransport for TcpTransport {
                 Err(_) => idle = 0,
             }
         }
-        if received.is_empty() {
-            Err(Error::WouldBlock)
-        } else {
-            Ok(ReceiveProgress::default())
-        }
+        Ok(0)
     }
 }
 

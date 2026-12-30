@@ -12,7 +12,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use skiff_transport::protocol::MAX_DATAGRAM_BYTES;
-use skiff_transport::{Datagram, DatagramTransport, Error, Frame, TcpTransport};
+use skiff_transport::{Datagram, DatagramTransport, Frame, TcpTransport};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -174,15 +174,12 @@ fn tls_rejects_a_ca_valid_certificate_for_the_wrong_endpoint() {
 
 fn receive(transport: &mut TcpTransport, peer: SocketAddr) -> Vec<Frame> {
     let mut frames = VecDeque::new();
-    match transport.try_receive(4, &mut frames) {
-        Ok(_) => frames
-            .into_iter()
-            .map(|frame| {
-                assert_eq!(frame.source, peer);
-                frame.bytes
-            })
-            .collect(),
-        Err(Error::WouldBlock) => Vec::new(),
-        Err(error) => panic!("TCP receive failed: {error}"),
-    }
+    transport.try_receive(4, &mut frames).unwrap();
+    frames
+        .into_iter()
+        .map(|frame| {
+            assert_eq!(frame.source, peer);
+            frame.bytes
+        })
+        .collect()
 }

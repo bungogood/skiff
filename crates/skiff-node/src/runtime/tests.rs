@@ -7,8 +7,8 @@ use skiff_core::{AppendRoute, Effect, Entry, Event, HardState, Message, Node, Wr
 use skiff_storage::MemoryStorage;
 use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
-    Datagram, DatagramTransport, Error as TransportError, Frame, ReceiveProgress, ReceivedDatagram,
-    SendProgress, SimulatedNetwork, UdpTransport,
+    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, SendProgress,
+    SimulatedNetwork, UdpTransport,
 };
 
 use super::{
@@ -54,9 +54,9 @@ impl DatagramTransport for PartialThenBlockedTransport {
         &mut self,
         _max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<ReceiveProgress, TransportError> {
+    ) -> Result<usize, TransportError> {
         received.clear();
-        Err(TransportError::WouldBlock)
+        Ok(0)
     }
 }
 
@@ -148,11 +148,9 @@ fn executes_persistence_and_send_effects_through_shared_interfaces() {
         }
     );
 
-    let Err(skiff_transport::Error::WouldBlock) =
-        runtime.transport.try_receive(1, &mut VecDeque::new())
-    else {
-        panic!("expected the empty transport to block");
-    };
+    let mut received = VecDeque::new();
+    assert_eq!(runtime.transport.try_receive(1, &mut received).unwrap(), 0);
+    assert_eq!(received, []);
 }
 
 #[test]
