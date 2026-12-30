@@ -1315,32 +1315,10 @@ fn cold_repair_leaves_control_live_and_discards_a_result_after_step_down() {
 #[test]
 fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     let network = SimulatedNetwork::default();
-    let inline = failing_runtime(&network, false);
-    let (sync_started, started) = mpsc::channel();
-    let (release, sync_release) = mpsc::channel();
-    let storage = FailingStorage {
-        first_sync: Some((sync_started, sync_release)),
-        ..inline.storage
-    };
+    let (mut runtime, started, release) =
+        runtime_with_stalled_sync(&network, max_wal_record_bytes() + record_bytes(96));
     let follower = "127.0.0.1:19201".parse().unwrap();
-    let mut leader = network.bind(inline.peers[&2]).unwrap();
-    let mut runtime = Runtime::new(
-        inline.node,
-        inline.transport,
-        Writer::spawn(
-            storage,
-            WriterLimits {
-                queue_bytes: max_wal_record_bytes() + record_bytes(96),
-                group_bytes: max_wal_record_bytes(),
-            },
-            Duration::ZERO,
-        )
-        .unwrap(),
-        inline.peers,
-        runtime_config(),
-        Telemetry::default(),
-    )
-    .unwrap();
+    let mut leader = network.bind(runtime.peers[&2]).unwrap();
     let timeout = Duration::from_secs(5);
     let append = |index: LogIndex| Message::AppendEntries {
         term: 1,
@@ -1522,25 +1500,28 @@ fn blocked_writer_allows_replication_but_bounds_proposals_and_blocks_commit() {
     }
 }
 
-#[test]
-fn a_vote_waits_behind_a_full_append_queue_without_reserving_record_bytes() {
-    let network = SimulatedNetwork::default();
-    let inline = failing_runtime(&network, false);
+fn runtime_with_stalled_sync(
+    network: &SimulatedNetwork,
+    queue_bytes: usize,
+) -> (
+    Runtime<SimulatedTransport, Writer>,
+    Receiver<()>,
+    Sender<()>,
+) {
+    let inline = failing_runtime(network, false);
     let (sync_started, started) = mpsc::channel();
     let (release, sync_release) = mpsc::channel();
     let storage = FailingStorage {
         first_sync: Some((sync_started, sync_release)),
         ..inline.storage
     };
-    let follower = "127.0.0.1:19201".parse().unwrap();
-    let mut peer = network.bind(inline.peers[&2]).unwrap();
-    let mut runtime = Runtime::new(
+    let runtime = Runtime::new(
         inline.node,
         inline.transport,
         Writer::spawn(
             storage,
             WriterLimits {
-                queue_bytes: max_wal_record_bytes(),
+                queue_bytes,
                 group_bytes: max_wal_record_bytes(),
             },
             Duration::ZERO,
@@ -1551,6 +1532,16 @@ fn a_vote_waits_behind_a_full_append_queue_without_reserving_record_bytes() {
         Telemetry::default(),
     )
     .unwrap();
+    (runtime, started, release)
+}
+
+#[test]
+fn a_vote_waits_behind_a_full_append_queue_without_reserving_record_bytes() {
+    let network = SimulatedNetwork::default();
+    let (mut runtime, started, release) =
+        runtime_with_stalled_sync(&network, max_wal_record_bytes());
+    let follower = "127.0.0.1:19201".parse().unwrap();
+    let mut peer = network.bind(runtime.peers[&2]).unwrap();
     let timeout = Duration::from_secs(5);
     let append = protocol::encode(&Message::AppendEntries {
         term: 1,
@@ -1599,6 +1590,87 @@ fn a_vote_waits_behind_a_full_append_queue_without_reserving_record_bytes() {
     assert!(runtime.poll_storage(timeout).unwrap());
     assert_eq!(runtime.node.hard_state().voted_for, Some(2));
     assert!(granted());
+}
+
+#[test]
+fn a_new_term_append_replaces_a_full_backlog_without_acknowledging_early() {
+    let network = SimulatedNetwork::default();
+    let (mut runtime, started, release) =
+        runtime_with_stalled_sync(&network, max_wal_record_bytes());
+    let follower = "127.0.0.1:19201".parse().unwrap();
+    let mut peer = network.bind(runtime.peers[&2]).unwrap();
+    let timeout = Duration::from_secs(5);
+    let old = [1, 2].map(|index| Entry {
+        index,
+        term: 1,
+        command: Bytes::from_static(b"old term"),
+    });
+    let frame = encode_initial_appends(0, &old);
+    send_simulated_frame(&network, &mut peer, follower, &frame);
+    runtime.receive().unwrap();
+    assert!(runtime.poll_storage(timeout).unwrap()); // Term 1 is durable; entry 1 is staged.
+    runtime.storage.flush().unwrap();
+    started.recv_timeout(timeout).unwrap();
+    for _ in 0..RECEIVE_BATCH {
+        send_simulated_frame(&network, &mut peer, follower, &frame);
+    }
+    runtime.receive().unwrap();
+    assert_eq!(runtime.storage.blocked_reason(), Some("byte_credit"));
+    assert_eq!(runtime.inbound.deferred_appends.len(), RECEIVE_BATCH);
+    assert_eq!(runtime.inbound.appends.len(), 1);
+
+    let new = [2, 3].map(|index| Entry {
+        index,
+        term: 2,
+        command: Bytes::from_static(b"new term"),
+    });
+    let (frame, count) =
+        protocol::encode_append_prefix(2, old[0].position(), 0, &new, protocol::MAX_DATAGRAM_BYTES)
+            .unwrap();
+    assert_eq!(count, 2);
+    let mut corrupt = frame.to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    send_simulated_frame(&network, &mut peer, follower, &corrupt.into());
+    runtime.receive().unwrap();
+    assert_eq!(runtime.storage.blocked_reason(), Some("byte_credit"));
+    assert_eq!(runtime.inbound.deferred_appends.len(), RECEIVE_BATCH);
+
+    send_simulated_frame(&network, &mut peer, follower, &frame);
+    runtime.receive().unwrap();
+    assert_eq!(runtime.storage.blocked_reason(), Some("barrier"));
+    assert_eq!(runtime.node.hard_state().current_term, 1);
+    assert_eq!(runtime.node.log(), &old[..1]);
+    assert_eq!(runtime.inbound.deferred_appends, []);
+    assert_eq!(appended_entry(&runtime.inbound.appends[0]), Some(&new[1]));
+
+    let acknowledged = || {
+        network.pending().into_iter().any(|packet| {
+            matches!(
+                protocol::decode(packet.bytes).unwrap(),
+                Message::AppendResponse {
+                    term: 2,
+                    accepted: true,
+                    match_index: 3,
+                    ..
+                }
+            )
+        })
+    };
+    assert!(!acknowledged());
+    release.send(()).unwrap();
+    assert!(runtime.poll_storage(timeout).unwrap()); // Entry 1 syncs before the term write.
+    assert_eq!(runtime.node.hard_state().current_term, 1);
+    assert!(runtime.poll_storage(timeout).unwrap());
+    assert_eq!(runtime.node.hard_state().current_term, 2);
+    assert_eq!(runtime.node.durable_index(), 1);
+    assert!(!acknowledged());
+    for index in 2..=3 {
+        assert!(runtime.poll_storage(timeout).unwrap());
+        assert_eq!(runtime.node.durable_index(), index);
+        runtime.receive().unwrap();
+    }
+    assert_eq!(&runtime.node.log()[1..], &new);
+    assert!(acknowledged());
 }
 
 #[derive(Debug, Eq, PartialEq)]

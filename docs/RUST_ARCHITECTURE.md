@@ -22,6 +22,9 @@ ordinary persistence effect queue.
   reactor saves up to one batch of deferred data frames and lets Raft repair
   overflow. One term/vote write can queue behind pending appends; its reply
   still waits for persistence. An in-flight barrier gates further delivery.
+  A validated higher-term data append can queue that term write even when
+  the deferred backlog is full. Its entries wait for the ordered durable
+  term update.
 - A leader sends queued entries while its own WAL sync runs.
   Commit still requires a current-term entry,
   a durable quorum, and the leader's own synced prefix.

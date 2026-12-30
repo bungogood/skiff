@@ -69,17 +69,25 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.telemetry.rejected_input("unknown_source", 1);
                 continue;
             };
-            if !append_ready && protocol::append_data_frame(&datagram.bytes) {
-                // Keep one batch for later without hiding control traffic
-                // behind an unlimited append backlog. Raft repairs overflow.
-                if self.inbound.deferred_appends.len() < RECEIVE_BATCH {
-                    self.inbound.deferred_appends.push_back(datagram);
-                } else {
-                    self.telemetry.rejected_input("append_backpressure", 1);
+            let mut preempts = false;
+            if !append_ready && let Some(term) = protocol::append_data_term(&datagram.bytes) {
+                if term <= self.node.hard_state().current_term {
+                    // Keep only one batch of data waiting for append credit.
+                    if self.inbound.deferred_appends.len() < RECEIVE_BATCH {
+                        self.inbound.deferred_appends.push_back(datagram);
+                    } else {
+                        self.telemetry.rejected_input("append_backpressure", 1);
+                    }
+                    continue;
                 }
-                continue;
+                // Its first effect can only advance hard state. Treat that
+                // as control work; append admission still waits for the WAL.
+                preempts = true;
             }
-            let Some(message) = self.decode_inbound(datagram.bytes, append_ready) else {
+            let mut next_term_tail = VecDeque::new();
+            let Some(message) =
+                self.decode_inbound(datagram.bytes, append_ready, &mut next_term_tail)
+            else {
                 continue;
             };
             if append_ready {
@@ -91,7 +99,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            self.receive_message(from, message, &mut reply)?;
+            if self.receive_message(from, message, &mut reply)? && preempts {
+                // Only a validated new-term batch can displace saved data.
+                self.inbound.deferred_appends.clear();
+                self.inbound.appends = next_term_tail;
+                self.inbound.append_source = from;
+            }
         }
         self.storage.flush()?;
         if saw_append {
@@ -110,13 +123,17 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(full || processed == RECEIVE_WORK || drained_saved_work)
     }
 
-    fn decode_inbound(&mut self, frame: Frame, append_ready: bool) -> Option<Message> {
-        // A control frame must not clear the saved tail of an earlier batch.
-        let mut no_tail = VecDeque::new();
+    fn decode_inbound(
+        &mut self,
+        frame: Frame,
+        append_ready: bool,
+        unconfirmed_tail: &mut VecDeque<Message>,
+    ) -> Option<Message> {
+        // Under backpressure, keep the saved tail until a new term is admitted.
         let tail = if append_ready {
             &mut self.inbound.appends
         } else {
-            &mut no_tail
+            unconfirmed_tail
         };
         match protocol::decode_packet_into(frame, Some(self.append_frame_bytes), tail) {
             Ok(message) => Some(message),
@@ -149,17 +166,18 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         from: NodeId,
         message: Message,
         reply: &mut Option<AppendReply>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         if let Message::AppendEntries {
             entry: Some(entry), ..
         } = &message
             && !self.application.accepts(&entry.command)
         {
             self.telemetry.rejected_input("invalid_append_payload", 1);
-            return Ok(());
+            return Ok(false);
         }
         self.step(Event::Received { from, message });
-        self.queue_effects(Some(reply))
+        self.queue_effects(Some(reply))?;
+        Ok(true)
     }
 
     pub(super) fn defer_append_reply(

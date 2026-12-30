@@ -56,10 +56,15 @@ pub(crate) fn multicast_data_kind(kind: u8) -> bool {
     kind == DATA_BATCH_CURRENT || kind == DATA_BATCH_INHERITED
 }
 
-/// Classifies the wire tag for scheduling. The frame still needs full decoding.
+/// Peeks at an append batch's term for scheduling only. The caller must
+/// decode and validate the full frame before acting on the term.
 #[must_use]
-pub fn append_data_frame(frame: &[u8]) -> bool {
-    frame_kind(frame).is_some_and(multicast_data_kind)
+pub fn append_data_term(frame: &[u8]) -> Option<Term> {
+    if !multicast_data_kind(frame_kind(frame)?) {
+        return None;
+    }
+    let term = frame.get(TAG_BYTES..TAG_BYTES + INDEX_BYTES)?;
+    Some(Term::from_be_bytes(term.try_into().ok()?))
 }
 
 pub(crate) fn snapshot_offer_frame(frame: &[u8]) -> bool {

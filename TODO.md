@@ -20,6 +20,9 @@ Wire v13 requires freshly bootstrapped voter directories.
    - [x] Bound WAL completion work per reactor turn. Under exhausted append
      credit, preserve a bounded append backlog and exercise heartbeats, ACKs,
      and an ordered term/vote write without granting an early reply.
+   - [x] Give a validated higher-term append priority over the stalled
+     append backlog. Check that a corrupt frame cannot displace the backlog
+     and that the replacement still waits for durability before its ACK.
    - [ ] Profile receive allocation bytes, RSS, and CPU on the Linux
      workload, including packed appends and follower catch-up.
    - [x] Exercise heartbeat and term progress during a stalled cold leader

@@ -17,7 +17,7 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use crate::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
     directed_control_prefix,
-    protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
+    protocol::{MAX_DATAGRAM_BYTES, append_data_term},
     validate_receive_batch,
 };
 
@@ -249,7 +249,8 @@ fn received_frame(
     }
     // Small entries may stay in the log for a long time. Keep them from
     // pinning the receive slab when their slot is at least four times as wide.
-    let bytes = if length <= RECEIVE_SLOT_BYTES / 4 && append_data_frame(&buffer[..length]) {
+    let bytes = if length <= RECEIVE_SLOT_BYTES / 4 && append_data_term(&buffer[..length]).is_some()
+    {
         let bytes = Frame::copy_from_slice(&buffer[..length]);
         buffer.advance(RECEIVE_SLOT_BYTES);
         bytes
