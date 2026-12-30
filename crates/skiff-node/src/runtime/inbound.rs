@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use skiff_core::{Event, Message, NodeId};
-use skiff_transport::protocol;
+use skiff_transport::protocol::{self, AppendMessages};
 use skiff_transport::{DatagramTransport, Frame, ReceivedDatagram};
 
 use super::{Application, Persistence, Runtime, RuntimeError};
@@ -14,15 +14,14 @@ pub(super) type AppendReply = (NodeId, Message);
 pub(super) struct Inbound {
     pub(super) datagrams: VecDeque<ReceivedDatagram>,
     pub(super) deferred_appends: VecDeque<ReceivedDatagram>,
-    pub(super) appends: VecDeque<Message>,
-    append_source: NodeId,
+    pub(super) appends: Option<(NodeId, AppendMessages)>,
 }
 
 impl Inbound {
     pub(super) fn clear(&mut self) {
         self.datagrams.clear();
         self.deferred_appends.clear();
-        self.appends.clear();
+        self.appends = None;
     }
 }
 
@@ -31,7 +30,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let polled_socket = self.storage.control_ready()
             && self.inbound.datagrams.is_empty()
             && (!self.storage.ready()
-                || self.inbound.appends.is_empty() && self.inbound.deferred_appends.is_empty());
+                || self.inbound.appends.is_none() && self.inbound.deferred_appends.is_empty());
         let oversized = if polled_socket {
             self.poll_inbound()?
         } else {
@@ -42,7 +41,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         let mut saw_gap = false;
         let mut processed = 0;
         let mut reply = None;
-        let mut unchecked_tail = VecDeque::new();
         while self.storage.control_ready() && processed < RECEIVE_WORK {
             let append_ready = self.storage.ready();
             if append_ready && self.node.resume_append_into(&mut self.effects) {
@@ -51,10 +49,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.queue_effects(Some(&mut reply))?;
                 continue;
             }
-            if append_ready && let Some(message) = self.inbound.appends.pop_front() {
+            if append_ready && let Some((from, tail)) = &mut self.inbound.appends {
+                let from = *from;
+                let message = tail.next().expect("saved tail is nonempty");
+                if tail.is_empty() {
+                    self.inbound.appends = None;
+                }
                 processed += 1;
                 saw_append = true;
-                self.receive_message(self.inbound.append_source, message, &mut reply)?;
+                self.receive_message(from, message, &mut reply)?;
                 continue;
             }
             let deferred = if append_ready {
@@ -84,27 +87,24 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 continue;
             }
-            let Some(message) =
-                self.decode_inbound(datagram.bytes, append_ready, &mut unchecked_tail)
-            else {
+            let Some((message, tail)) = self.decode_inbound(datagram.bytes) else {
                 continue;
             };
-            if append_ready {
-                self.inbound.append_source = from;
-            }
             if let Message::AppendEntries { .. } = message {
                 saw_append = true;
             }
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            if self.receive_message(from, message, &mut reply)? && blocked_append_term.is_some() {
+            let admitted = self.receive_message(from, message, &mut reply)?;
+            let preempts = admitted && blocked_append_term.is_some();
+            if preempts {
                 // The term write has priority. Its validated tail can replace
                 // stale data but still waits for append credit.
                 self.inbound.deferred_appends.clear();
-                std::mem::swap(&mut self.inbound.appends, &mut unchecked_tail);
-                unchecked_tail.clear();
-                self.inbound.append_source = from;
+            }
+            if append_ready || preempts {
+                self.inbound.appends = tail.map(|tail| (from, tail));
             }
         }
         self.storage.flush()?;
@@ -124,20 +124,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(full || processed == RECEIVE_WORK || drained_saved_work)
     }
 
-    fn decode_inbound(
-        &mut self,
-        frame: Frame,
-        append_ready: bool,
-        unconfirmed_tail: &mut VecDeque<Message>,
-    ) -> Option<Message> {
-        // Under backpressure, keep the saved tail until a new term is admitted.
-        let tail = if append_ready {
-            &mut self.inbound.appends
-        } else {
-            unconfirmed_tail
-        };
-        match protocol::decode_packet_into(frame, Some(self.append_frame_bytes), tail) {
-            Ok(message) => Some(message),
+    fn decode_inbound(&self, frame: Frame) -> Option<(Message, Option<AppendMessages>)> {
+        match protocol::decode_frame(frame, Some(self.append_frame_bytes)) {
+            Ok(decoded) => Some(decoded),
             Err(error) => {
                 let reason = if matches!(error, protocol::Error::FrameBudgetMismatch { .. }) {
                     "cluster_frame_budget_mismatch"

@@ -68,6 +68,10 @@ Multicast sends new entries and can share a repair for overlapping follower
 gaps; a single reported gap is repaired directly. The receiver processes
 all of these as ordinary AppendEntries.
 
+The receiver validates the whole frame before passing its first entry to
+Raft. A paused batch retains a cursor over the frame, and each command
+shares that allocation as it is admitted.
+
 Receive polls limit the number of frames, not their size. The transport
 enforces the fixed wire ceiling of 1,452 bytes, and the decoder separately
 checks the cluster's configured budget. Oversized UDP datagrams are dropped

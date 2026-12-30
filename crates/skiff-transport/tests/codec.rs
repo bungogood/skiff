@@ -3,8 +3,8 @@ use crc32c::crc32c;
 use skiff_core::{Entry, LogPosition, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
-    APPEND_OVERHEAD_BYTES, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode, decode_packet,
-    decode_packet_into, encode, encode_append_prefix,
+    APPEND_OVERHEAD_BYTES, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode, decode_frame,
+    decode_packet, encode, encode_append_prefix,
 };
 
 const CHECKSUM_BYTES: usize = 4;
@@ -322,21 +322,16 @@ fn append_batch_keeps_every_command_and_rejects_invalid_lengths() {
         rewrite_checksum(bytes);
     });
     assert_eq!(decode_packet(malformed), Err(Error::InvalidLength));
-    let mut reuse = std::collections::VecDeque::with_capacity(8);
-    let capacity = reuse.capacity();
     let late_error = edit(frame.clone(), |bytes| {
         bytes[50..52].copy_from_slice(&u16::MAX.to_be_bytes());
         rewrite_checksum(bytes);
     });
-    assert_eq!(
-        decode_packet_into(late_error, Some(MAX_DATAGRAM_BYTES), &mut reuse),
+    assert!(matches!(
+        decode_frame(late_error, Some(MAX_DATAGRAM_BYTES)),
         Err(Error::InvalidLength)
-    );
-    assert!(reuse.is_empty());
-    let first = decode_packet_into(frame, Some(MAX_DATAGRAM_BYTES), &mut reuse).unwrap();
-    assert_eq!(reuse.capacity(), capacity);
-    let rest = reuse.into_iter();
-    assert!(std::iter::once(first).chain(rest).eq(messages));
+    ));
+    let (first, rest) = decode_frame(frame, Some(MAX_DATAGRAM_BYTES)).unwrap();
+    assert!(std::iter::once(first).chain(rest.unwrap()).eq(messages));
 }
 
 #[test]

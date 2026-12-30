@@ -5,8 +5,6 @@
 //! with a shared entry term and length-prefixed commands. The trailer binds
 //! every message to the cluster's frame budget.
 
-use std::collections::VecDeque;
-
 use bytes::{Buf, BufMut};
 use crc32c::crc32c;
 use skiff_core::{Entry, LogIndex, LogPosition, Message, Term};
@@ -95,17 +93,6 @@ pub enum Error {
     InvalidEntries,
     #[error("peer declares a {peer}-byte cluster frame budget; local budget is {local} bytes")]
     FrameBudgetMismatch { peer: usize, local: usize },
-}
-
-fn control_metadata_bytes(kind: u8) -> Result<usize, Error> {
-    let fields = match kind {
-        VOTE_GRANTED | VOTE_DENIED => 0,
-        APPEND_RECEIPT | APPEND_PROBE => 1,
-        REQUEST_VOTE | APPEND_ACCEPTED | APPEND_REJECTED | APPEND_GAP | SNAPSHOT_OFFER => 2,
-        HEARTBEAT => 3,
-        _ => return Err(Error::UnknownKind),
-    };
-    Ok(fields * INDEX_BYTES)
 }
 
 /// Encodes one bounded, checksummed frame with a single command copy.
@@ -283,8 +270,8 @@ pub fn encode_append_prefix(
 ///
 /// Returns an error for a malformed frame or a frame carrying multiple entries.
 pub fn decode(frame: Frame) -> Result<Message, Error> {
-    let (first, rest) = decode_packet(frame)?;
-    if !rest.is_empty() {
+    let (first, rest) = decode_frame(frame, None)?;
+    if rest.is_some() {
         return Err(Error::InvalidLength);
     }
     Ok(first)
@@ -297,31 +284,20 @@ pub fn decode(frame: Frame) -> Result<Message, Error> {
 ///
 /// Returns an error for an invalid version, kind, size, checksum, or message body.
 pub fn decode_packet(frame: Frame) -> Result<(Message, Vec<Message>), Error> {
-    let mut rest = VecDeque::new();
-    let first = decode_packet_into(frame, None, &mut rest)?;
-    Ok((first, rest.into()))
+    let (first, rest) = decode_frame(frame, None)?;
+    Ok((first, rest.into_iter().flatten().collect()))
 }
 
-/// Decodes a packet, reusing the caller's buffer for remaining appends.
+/// Validates the entire frame and returns its first message and any remaining appends.
 /// A voter supplies its local cluster budget; diagnostics may inspect any budget.
 ///
 /// # Errors
 ///
-/// Returns an error for malformed frames or mismatched budgets, leaving `rest` empty.
-pub fn decode_packet_into(
+/// Returns an error for malformed frames or mismatched budgets.
+pub fn decode_frame(
     frame: Frame,
     expected_frame_limit: Option<usize>,
-    rest: &mut VecDeque<Message>,
-) -> Result<Message, Error> {
-    rest.clear();
-    decode_packet_inner(frame, expected_frame_limit, rest).inspect_err(|_| rest.clear())
-}
-
-fn decode_packet_inner(
-    frame: Frame,
-    expected_frame_limit: Option<usize>,
-    rest: &mut VecDeque<Message>,
-) -> Result<Message, Error> {
+) -> Result<(Message, Option<AppendMessages>), Error> {
     let bytes = frame.as_ref();
     if !(COMMON_BYTES..=MAX_DATAGRAM_BYTES).contains(&bytes.len()) {
         return Err(Error::InvalidLength);
@@ -348,75 +324,75 @@ fn decode_packet_inner(
     let inherited = match kind {
         DATA_BATCH_CURRENT => false,
         DATA_BATCH_INHERITED => true,
-        _ => return decode_control(&bytes[TAG_BYTES..payload_end], kind),
+        _ => {
+            return decode_control(&bytes[TAG_BYTES..payload_end], kind)
+                .map(|message| (message, None));
+        }
     };
     decode_batch(
         frame,
         payload_end,
         inherited,
         frame_limit - APPEND_OVERHEAD_BYTES,
-        rest,
     )
 }
 
 fn decode_control(mut payload: &[u8], kind: u8) -> Result<Message, Error> {
-    let metadata_bytes = control_metadata_bytes(kind)?;
     let term = payload.get_u64();
-    if payload.len() != metadata_bytes {
-        return Err(Error::InvalidLength);
-    }
-    match kind {
-        REQUEST_VOTE => Ok(Message::RequestVote {
+    let mut field = || payload.try_get_u64().map_err(|_| Error::InvalidLength);
+    let message = match kind {
+        REQUEST_VOTE => Message::RequestVote {
             term,
-            last_log_index: payload.get_u64(),
-            last_log_term: payload.get_u64(),
-        }),
-        VOTE_GRANTED | VOTE_DENIED => Ok(Message::VoteResponse {
+            last_log_index: field()?,
+            last_log_term: field()?,
+        },
+        VOTE_GRANTED | VOTE_DENIED => Message::VoteResponse {
             term,
             granted: kind == VOTE_GRANTED,
-        }),
-        HEARTBEAT => Ok(Message::AppendEntries {
+        },
+        HEARTBEAT => Message::AppendEntries {
             term,
-            prev_log_index: payload.get_u64(),
-            prev_log_term: payload.get_u64(),
-            leader_commit: payload.get_u64(),
+            prev_log_index: field()?,
+            prev_log_term: field()?,
+            leader_commit: field()?,
             entry: None,
-        }),
-        APPEND_ACCEPTED | APPEND_REJECTED => Ok(Message::AppendResponse {
+        },
+        APPEND_ACCEPTED | APPEND_REJECTED => Message::AppendResponse {
             term,
             accepted: kind == APPEND_ACCEPTED,
-            match_index: payload.get_u64(),
-            retry_index: payload.get_u64(),
-        }),
-        APPEND_RECEIPT => Ok(Message::AppendReceipt {
+            match_index: field()?,
+            retry_index: field()?,
+        },
+        APPEND_RECEIPT => Message::AppendReceipt {
             term,
-            through: payload.get_u64(),
-        }),
-        APPEND_PROBE => Ok(Message::AppendProbe {
+            through: field()?,
+        },
+        APPEND_PROBE => Message::AppendProbe {
             term,
-            through: payload.get_u64(),
-        }),
-        SNAPSHOT_OFFER => Ok(Message::SnapshotOffer {
+            through: field()?,
+        },
+        SNAPSHOT_OFFER => Message::SnapshotOffer {
             term,
             position: LogPosition {
-                index: payload.get_u64(),
-                term: payload.get_u64(),
+                index: field()?,
+                term: field()?,
             },
-        }),
-        APPEND_GAP => {
-            let first = payload.get_u64();
-            let through = payload.get_u64();
-            if first == 0 || first > through {
-                return Err(Error::InvalidFields);
-            }
-            Ok(Message::AppendGap {
-                term,
-                first,
-                through,
-            })
-        }
-        _ => Err(Error::UnknownKind),
+        },
+        APPEND_GAP => Message::AppendGap {
+            term,
+            first: field()?,
+            through: field()?,
+        },
+        _ => return Err(Error::UnknownKind),
+    };
+    if !payload.is_empty() {
+        return Err(Error::InvalidLength);
     }
+    if matches!(message, Message::AppendGap { first, through, .. } if first == 0 || first > through)
+    {
+        return Err(Error::InvalidFields);
+    }
+    Ok(message)
 }
 
 fn decode_batch(
@@ -424,55 +400,95 @@ fn decode_batch(
     payload_end: usize,
     inherited: bool,
     command_limit: usize,
-    rest: &mut VecDeque<Message>,
-) -> Result<Message, Error> {
+) -> Result<(Message, Option<AppendMessages>), Error> {
     if payload_end + TRAILER_BYTES < append_overhead(inherited) {
         return Err(Error::InvalidLength);
     }
     payload.truncate(payload_end);
     payload.advance(TAG_BYTES);
     let term = payload.get_u64();
-    let mut prev_log_index = payload.get_u64();
-    let mut prev_log_term = payload.get_u64();
+    let previous = LogPosition {
+        index: payload.get_u64(),
+        term: payload.get_u64(),
+    };
     let leader_commit = payload.get_u64();
     let count = payload.get_u16();
     if !(1..=MAX_BATCH_ENTRIES).contains(&count) {
         return Err(Error::InvalidLength);
     }
     let entry_term = if inherited { payload.get_u64() } else { term };
-    let count = usize::from(count);
-    if count * LENGTH_BYTES > payload.len() {
+    let mut records = payload.as_ref();
+    if usize::from(count) * LENGTH_BYTES > records.len() {
         return Err(Error::InvalidLength);
     }
-    let mut read_record = || {
-        let len = usize::from(payload.try_get_u16().map_err(|_| Error::InvalidLength)?);
-        if len > command_limit || payload.len() < len {
+    // Check every boundary before exposing any part of this frame to Raft.
+    for offset in 1..=count {
+        let len = usize::from(records.try_get_u16().map_err(|_| Error::InvalidLength)?);
+        if len > command_limit || records.len() < len {
             return Err(Error::InvalidLength);
         }
-        let command = payload.split_to(len);
-        let index = prev_log_index.checked_add(1).ok_or(Error::InvalidEntries)?;
-        let message = Message::AppendEntries {
-            term,
-            prev_log_index,
-            prev_log_term,
-            leader_commit,
-            entry: Some(Entry {
-                index,
-                term: entry_term,
-                command,
-            }),
-        };
-        prev_log_index = index;
-        prev_log_term = entry_term;
-        Ok(message)
-    };
-    let first = read_record()?;
-    rest.reserve(count - 1);
-    for _ in 1..count {
-        rest.push_back(read_record()?);
+        records.advance(len);
+        previous
+            .index
+            .checked_add(u64::from(offset))
+            .ok_or(Error::InvalidEntries)?;
     }
-    if !payload.is_empty() {
+    if !records.is_empty() {
         return Err(Error::InvalidLength);
     }
-    Ok(first)
+    let mut messages = AppendMessages {
+        payload,
+        term,
+        previous,
+        leader_commit,
+        entry_term,
+    };
+    let first = messages.next().expect("validated nonempty batch");
+    Ok((first, (!messages.is_empty()).then_some(messages)))
+}
+
+/// Remaining append messages in a validated frame. Commands share the frame's
+/// allocation, including when the iterator is paused for WAL credit.
+#[derive(Debug)]
+pub struct AppendMessages {
+    payload: Frame,
+    term: Term,
+    previous: LogPosition,
+    leader_commit: LogIndex,
+    entry_term: Term,
+}
+
+impl AppendMessages {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.payload.is_empty()
+    }
+}
+
+impl Iterator for AppendMessages {
+    type Item = Message;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.is_empty() {
+            return None;
+        }
+        let len = usize::from(self.payload.get_u16());
+        let index = self.previous.index + 1;
+        let message = Message::AppendEntries {
+            term: self.term,
+            prev_log_index: self.previous.index,
+            prev_log_term: self.previous.term,
+            leader_commit: self.leader_commit,
+            entry: Some(Entry {
+                index,
+                term: self.entry_term,
+                command: self.payload.split_to(len),
+            }),
+        };
+        self.previous = LogPosition {
+            index,
+            term: self.entry_term,
+        };
+        Some(message)
+    }
 }

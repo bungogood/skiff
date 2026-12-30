@@ -76,12 +76,9 @@ pub(crate) fn command_bytes<'a>(block: &'a [u8], scratch: &'a mut Vec<u8>) -> Op
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
 
     use skiff_core::{Entry, Message};
-    use skiff_transport::protocol::{
-        APPEND_OVERHEAD_BYTES, decode_packet_into, encode_append_prefix,
-    };
+    use skiff_transport::protocol::{APPEND_OVERHEAD_BYTES, decode_frame, encode_append_prefix};
 
     use super::*;
 
@@ -164,7 +161,7 @@ mod tests {
             assert!(frame.len() <= frame_limit);
             let Message::AppendEntries {
                 entry: Some(entry), ..
-            } = decode_packet_into(frame, Some(frame_limit), &mut VecDeque::new()).unwrap()
+            } = decode_frame(frame, Some(frame_limit)).unwrap().0
             else {
                 panic!("expected one append");
             };
