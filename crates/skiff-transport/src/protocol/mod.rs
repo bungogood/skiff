@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use bytes::{Buf, BufMut};
 use crc32c::crc32c;
-use skiff_core::{Entry, LogPosition, Message};
+use skiff_core::{Entry, LogIndex, LogPosition, Message, Term};
 use thiserror::Error;
 
 use crate::Frame;
@@ -245,136 +245,50 @@ fn start_append_frame(term: u64, previous: [u64; 3], first: &Entry, reserve: usi
     bytes
 }
 
-/// Packs a contiguous run of appends without waiting for additional entries.
-pub struct AppendBatch {
-    term: u64,
-    prev_log_index: u64,
-    prev_log_term: u64,
-    leader_commit: u64,
-    first: Entry,
-    last_index: u64,
-    count: u16,
+/// Encode as many consecutive entries as fit in one `AppendEntries` frame.
+/// Returns the encoded frame and the number of entries it covers.
+///
+/// # Errors
+///
+/// Returns an error if the range is empty or its first entry cannot be encoded.
+pub fn encode_append_prefix(
+    term: Term,
+    previous: LogPosition,
+    leader_commit: LogIndex,
+    entries: &[Entry],
     frame_limit: usize,
-    bytes: Vec<u8>,
-}
-
-impl AppendBatch {
-    /// Returns the leader term and first log index covered by the batch.
-    #[must_use]
-    pub fn start_position(&self) -> (u64, u64) {
-        (self.term, self.first.index)
-    }
-
-    /// Starts a packet with one data append.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message is not a valid single data append.
-    pub fn new(first: Message) -> Result<Self, Error> {
-        Self::with_frame_limit(first, MAX_DATAGRAM_BYTES)
-    }
-
-    /// Starts a packet with a custom limit on the encoded frame size.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the limit is outside the supported range or the
-    /// message is not a valid single data append that fits the limit.
-    pub fn with_frame_limit(first: Message, frame_limit: usize) -> Result<Self, Error> {
-        validate_frame_limit(frame_limit)?;
-        let Message::AppendEntries {
-            term,
-            prev_log_index,
-            prev_log_term,
-            leader_commit,
-            entry: Some(first),
-        } = first
-        else {
-            return Err(Error::InvalidFields);
-        };
-        validate_append(prev_log_index, &first, frame_limit)?;
-        Ok(Self {
-            term,
-            prev_log_index,
-            prev_log_term,
-            leader_commit,
-            last_index: first.index,
-            count: 1,
-            frame_limit,
-            bytes: Vec::new(),
-            first,
-        })
-    }
-
-    /// Appends a complete record if its metadata matches and it fits the MTU.
-    pub fn try_push(&mut self, next: &Message) -> bool {
-        let Message::AppendEntries {
-            term: next_term,
-            prev_log_index: next_prev,
-            prev_log_term: next_prev_term,
-            leader_commit: next_commit,
-            entry: Some(entry),
-        } = next
-        else {
-            return false;
-        };
-        let first = &self.first;
-        let used = if self.count == 1 {
-            append_overhead(first.term != self.term) + first.command.len()
-        } else {
-            self.bytes.len() + TRAILER_BYTES
-        };
-        if self.term != *next_term
-            || self.leader_commit != *next_commit
-            || *next_prev != self.last_index
-            || *next_prev_term != first.term
-            || entry.term != first.term
-            || entry.command.len() > self.frame_limit - APPEND_OVERHEAD_BYTES
-            || self.count == MAX_BATCH_ENTRIES
-            || self.last_index.checked_add(1) != Some(entry.index)
-            || self
-                .frame_limit
-                .checked_sub(used + LENGTH_BYTES)
-                .is_none_or(|remaining| entry.command.len() > remaining)
+) -> Result<(Frame, usize), Error> {
+    validate_frame_limit(frame_limit)?;
+    let (first, rest) = entries.split_first().ok_or(Error::InvalidFields)?;
+    validate_append(previous.index, first, frame_limit)?;
+    let mut used = append_overhead(first.term != term) + first.command.len();
+    let mut count = 1_u16;
+    for entry in rest.iter().take(usize::from(MAX_BATCH_ENTRIES - 1)) {
+        if entry.term != first.term
+            || first.index.checked_add(u64::from(count)) != Some(entry.index)
+            || entry.command.len() > frame_limit - APPEND_OVERHEAD_BYTES
+            || used + LENGTH_BYTES + entry.command.len() > frame_limit
         {
-            return false;
+            break;
         }
-        if self.count == 1 {
-            self.bytes = self.start_frame(self.frame_limit);
+        used += LENGTH_BYTES + entry.command.len();
+        count += 1;
+    }
+    let capacity = if count == 1 { 0 } else { used };
+    let mut bytes = start_append_frame(
+        term,
+        [previous.index, previous.term, leader_commit],
+        first,
+        capacity,
+    );
+    if count > 1 {
+        let count_offset = BATCH_OVERHEAD - TRAILER_BYTES - LENGTH_BYTES;
+        bytes[count_offset..count_offset + LENGTH_BYTES].copy_from_slice(&count.to_be_bytes());
+        for entry in &entries[1..usize::from(count)] {
+            put_command(&mut bytes, &entry.command);
         }
-        put_command(&mut self.bytes, &entry.command);
-        self.last_index = entry.index;
-        self.count += 1;
-        true
     }
-
-    /// Returns the MTU-sized packet and its logical append count.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the private builder state violates its validated packet layout.
-    pub fn finish(mut self) -> (Frame, usize) {
-        if self.count == 1 {
-            self.bytes = self.start_frame(0);
-        } else {
-            let count_offset = BATCH_OVERHEAD - TRAILER_BYTES - LENGTH_BYTES;
-            self.bytes[count_offset..count_offset + LENGTH_BYTES]
-                .copy_from_slice(&self.count.to_be_bytes());
-        }
-        (
-            finish_frame(self.bytes, self.frame_limit),
-            usize::from(self.count),
-        )
-    }
-
-    fn start_frame(&self, capacity: usize) -> Vec<u8> {
-        start_append_frame(
-            self.term,
-            [self.prev_log_index, self.prev_log_term, self.leader_commit],
-            &self.first,
-            capacity,
-        )
-    }
+    Ok((finish_frame(bytes, frame_limit), usize::from(count)))
 }
 
 fn put_command(bytes: &mut Vec<u8>, command: &[u8]) {

@@ -21,6 +21,19 @@ use crate::telemetry::Telemetry;
 
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
 
+fn encode_initial_appends(leader_commit: LogIndex, entries: &[Entry]) -> Frame {
+    let (frame, count) = protocol::encode_append_prefix(
+        1,
+        skiff_core::LogPosition::default(),
+        leader_commit,
+        entries,
+        protocol::MAX_DATAGRAM_BYTES,
+    )
+    .unwrap();
+    assert_eq!(count, entries.len());
+    frame
+}
+
 #[derive(Clone, Debug)]
 struct PendingFrame {
     id: u64,
@@ -738,17 +751,7 @@ fn replaying_durable_entries_returns_one_cumulative_ack_per_receive_turn() {
     }
     harness.drain().unwrap();
     let leader = harness.nodes.get_mut(&1).unwrap();
-    let append = |index: LogIndex| Message::AppendEntries {
-        term: 1,
-        prev_log_index: index - 1,
-        prev_log_term: u64::from(index > 1),
-        leader_commit: 3,
-        entry: Some(leader.node.log()[usize::try_from(index - 1).unwrap()].clone()),
-    };
-    let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
-    assert!(batch.try_push(&append(2)));
-    assert!(batch.try_push(&append(3)));
-    let (frame, _) = batch.finish();
+    let frame = encode_initial_appends(3, leader.node.log());
     let replay = [Datagram {
         destination: harness.addresses[&2],
         bytes: &frame,
@@ -1135,6 +1138,76 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
 }
 
 #[test]
+fn an_archived_range_can_finish_with_a_hot_entry_before_sync() {
+    let (_directory, storage, node, _) = recovered_disk_voter(8);
+    let mut read = storage.retained_reader();
+    let network = SimulatedNetwork::default();
+    let peer = "127.0.0.1:19202".parse().unwrap();
+    let mut runtime = Runtime::new(
+        node,
+        network.bind("127.0.0.1:19201".parse().unwrap()).unwrap(),
+        storage,
+        BTreeMap::from([(2, peer), (3, "127.0.0.1:19203".parse().unwrap())]),
+        runtime_config(),
+        Telemetry::default(),
+    )
+    .unwrap()
+    .with_history_reads(move |range| {
+        assert_eq!(range, 3..9, "only the durable portion comes from disk");
+        read(range)
+    })
+    .unwrap();
+    runtime.deliver(Event::Campaign).unwrap();
+    runtime
+        .deliver(Event::Received {
+            from: 2,
+            message: Message::VoteResponse {
+                term: 2,
+                granted: true,
+            },
+        })
+        .unwrap();
+    let (revision, entry) = runtime
+        .node
+        .propose(Bytes::from_static(b"unsynced"))
+        .unwrap();
+    runtime
+        .execute_effects(
+            [skiff_core::Effect::SendAppend(skiff_core::AppendRange {
+                route: skiff_core::AppendRoute::Peer(2),
+                term: 2,
+                revision,
+                leader_commit: 0,
+                after: 3,
+                through: entry.index,
+                previous_term: None,
+            })]
+            .into(),
+        )
+        .unwrap();
+    runtime.start_cold_repair().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while runtime.history.as_ref().unwrap().in_flight() {
+        runtime.poll_history().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let entries: Vec<_> = network
+        .pending()
+        .into_iter()
+        .filter(|packet| packet.destination == peer)
+        .flat_map(|packet| {
+            let (first, tail) = protocol::decode_packet(packet.bytes).unwrap();
+            std::iter::once(first).chain(tail)
+        })
+        .filter_map(|message| appended_entry(&message).cloned())
+        .collect();
+    assert!(entries.iter().map(|entry| entry.index).eq(4..=9));
+    assert_eq!(entries.last(), Some(&entry));
+    assert_eq!(runtime.storage.durable_index(), 8);
+}
+
+#[test]
 fn cold_repair_leaves_control_live_and_discards_a_result_after_step_down() {
     let (_directory, storage, node, log) = recovered_disk_voter(8);
     let mut read = storage.retained_reader();
@@ -1291,11 +1364,8 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
         network.drop_datagram(packet.id).unwrap();
     }
 
-    let mut batch = protocol::AppendBatch::new(append(1)).unwrap();
-    assert!(batch.try_push(&append(2)));
-    assert!(batch.try_push(&append(3)));
-    let (frame, count) = batch.finish();
-    assert_eq!(count, 3);
+    let entries = [1, 2, 3].map(|index| appended_entry(&append(index)).unwrap().clone());
+    let frame = encode_initial_appends(0, &entries);
     send_simulated_frame(&network, &mut leader, follower, &frame);
 
     runtime.receive().unwrap();

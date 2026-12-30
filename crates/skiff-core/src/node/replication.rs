@@ -5,7 +5,7 @@ use alloc::{
 use bytes::Bytes;
 
 use crate::{
-    AppendRoute, ColdAppend, Effect, Entry, HardState, LogIndex, LogRevision, Message, NodeId,
+    AppendRange, AppendRoute, Effect, Entry, HardState, LogIndex, LogRevision, Message, NodeId,
     ProposalError, Term, Timer, Write,
 };
 
@@ -13,6 +13,7 @@ use super::{
     LogState, Node, PendingWrite, RoleState,
     append_ack::{AppendAck, MatchedAppend, append_ack},
     election::AfterHardStatePersisted,
+    log::MAX_APPEND_RANGE_ENTRIES,
     receipt::{advance_received, retry_after},
 };
 
@@ -148,7 +149,7 @@ impl PeerProgress {
         }
     }
 
-    fn plan_appends(&mut self, through: LogIndex, mode: Replicate) -> Option<AppendRange> {
+    fn plan_appends(&mut self, through: LogIndex, mode: Replicate) -> Option<Range> {
         if let Some(previous) = self.probe_previous {
             if mode != Replicate::Retry {
                 return None;
@@ -156,7 +157,7 @@ impl PeerProgress {
             let tip = previous.checked_add(1).filter(|&index| index <= through);
             let tip = tip.unwrap_or(previous);
             self.sent_through = self.sent_through.max(tip);
-            return Some(AppendRange {
+            return Some(Range {
                 after: previous,
                 through: tip,
             });
@@ -174,14 +175,14 @@ impl PeerProgress {
         };
         if after < through {
             self.sent_through = self.sent_through.max(through);
-            return Some(AppendRange { after, through });
+            return Some(Range { after, through });
         }
         let previous = match mode {
             Replicate::New => return None,
             Replicate::Retry => after,
             Replicate::Commit => self.match_index,
         };
-        Some(AppendRange {
+        Some(Range {
             after: previous,
             through: previous,
         })
@@ -189,7 +190,7 @@ impl PeerProgress {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct AppendRange {
+struct Range {
     after: LogIndex,
     through: LogIndex,
 }
@@ -202,7 +203,7 @@ pub(super) struct LiveStream {
     sent: LogIndex,
     resolved_live: LogIndex,
     repaired_through: LogIndex,
-    repairs: Vec<(AppendRange, NodeId)>,
+    repairs: Vec<(Range, NodeId)>,
 }
 
 impl LiveStream {
@@ -216,7 +217,7 @@ impl LiveStream {
         window: LogIndex,
         bytes: u64,
         peers: &mut BTreeMap<NodeId, PeerProgress>,
-    ) -> Option<AppendRange> {
+    ) -> Option<Range> {
         let base = log.commit_index.max(self.start);
         let through = log.window_tip(
             base,
@@ -233,7 +234,7 @@ impl LiveStream {
         }
         if after < through && !recovering {
             self.sent = through;
-            Some(AppendRange { after, through })
+            Some(Range { after, through })
         } else {
             None
         }
@@ -269,7 +270,7 @@ impl LiveStream {
                 Node::emit_range(
                     log,
                     term,
-                    AppendRange { after, through },
+                    Range { after, through },
                     AppendRoute::GapRepair(recipient),
                     effects,
                 );
@@ -791,7 +792,7 @@ impl Node {
         Self::emit_range(
             &self.log,
             term,
-            AppendRange {
+            Range {
                 after: first - 1,
                 through: capped,
             },
@@ -820,7 +821,7 @@ impl Node {
                     handed_through: after,
                     ticks: 0,
                 });
-                live.repairs.push((AppendRange { after, through }, peer));
+                live.repairs.push((Range { after, through }, peer));
             }
         }
         let term = self.hard_state.current_term;
@@ -1156,19 +1157,14 @@ impl Node {
         if peer.is_none() {
             // Equal appends stay adjacent so unicast can share one encoding.
             effects.make_contiguous()[start..].sort_unstable_by_key(|effect| {
-                if let Effect::SendAppend {
-                    route: AppendRoute::Peer(recipient),
-                    message:
-                        Message::AppendEntries {
-                            prev_log_index,
-                            entry,
-                            ..
-                        },
-                } = effect
-                {
-                    (*prev_log_index, entry.is_none(), *recipient)
+                if let Effect::SendAppend(append) = effect {
+                    let peer = match append.route {
+                        AppendRoute::Peer(peer) => peer,
+                        _ => 0,
+                    };
+                    (append.after, append.through, peer)
                 } else {
-                    (0, false, 0)
+                    (0, 0, 0)
                 }
             });
         }
@@ -1177,58 +1173,38 @@ impl Node {
     fn emit_range(
         log: &LogState,
         term: Term,
-        AppendRange { after, through }: AppendRange,
+        Range { after, through }: Range,
         route: AppendRoute,
         effects: &mut VecDeque<Effect>,
     ) {
-        let anchor = log.anchor.position;
-        if log.cold_entry_bytes.is_some()
-            && after < log.hot_base
-            && (after > anchor.index || through > after)
-        {
-            effects.push_back(Effect::ReadColdAppend(ColdAppend {
+        let anchor = log.anchor.position.index;
+        let mut after = after;
+        let mut through = through;
+        if log.cold_entry_bytes.is_some() && after < log.hot_base {
+            through = through
+                .min(log.hot_base)
+                .min(after.saturating_add(MAX_APPEND_RANGE_ENTRIES));
+        }
+        loop {
+            let end = through.min(after.saturating_add(MAX_APPEND_RANGE_ENTRIES));
+            let previous_term = if after == anchor || after >= log.hot_base {
+                log.term_at(after)
+            } else {
+                None
+            };
+            effects.push_back(Effect::SendAppend(AppendRange {
                 route,
                 term,
                 revision: log.revision,
                 leader_commit: log.commit_index,
                 after,
-                through: through.min(log.hot_base).min(after.saturating_add(256)),
-                anchor_term: (after == anchor.index).then_some(anchor.term),
+                through: end,
+                previous_term,
             }));
-            return;
-        }
-        let Some(mut prev_log_term) = log.term_at(after) else {
-            return;
-        };
-        if after == through {
-            effects.push_back(Effect::SendAppend {
-                route,
-                message: Message::AppendEntries {
-                    term,
-                    prev_log_index: after,
-                    prev_log_term,
-                    leader_commit: log.commit_index,
-                    entry: None,
-                },
-            });
-            return;
-        }
-        for index in after + 1..=through {
-            let Some(entry) = log.entry_at(index) else {
-                return;
-            };
-            let entry_term = entry.term;
-            effects.push_back(Effect::SendAppend {
-                route,
-                message: Message::AppendEntries {
-                    term,
-                    prev_log_index: index - 1,
-                    prev_log_term,
-                    leader_commit: log.commit_index,
-                    entry: Some(entry.into_owned()),
-                },
-            });
-            prev_log_term = entry_term;
+            if end == through {
+                break;
+            }
+            after = end;
         }
     }
 
@@ -1242,7 +1218,7 @@ impl Node {
         Self::emit_range(
             log,
             term,
-            AppendRange {
+            Range {
                 after: previous,
                 through: previous,
             },

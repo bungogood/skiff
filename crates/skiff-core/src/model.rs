@@ -269,11 +269,8 @@ pub enum Effect {
         term: Term,
         position: LogPosition,
     },
-    SendAppend {
-        route: AppendRoute,
-        message: Message,
-    },
-    ReadColdAppend(ColdAppend),
+    /// Send a bounded append range, or a heartbeat if the range is empty.
+    SendAppend(AppendRange),
     ResetTimer(Timer),
     /// Apply the requested committed range `(after, through]`.
     Apply {
@@ -291,13 +288,14 @@ pub enum AppendRoute {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ColdAppend {
+/// Leader work for the entries in `(after, through]`.
+pub struct AppendRange {
     pub route: AppendRoute,
     pub term: Term,
     pub revision: LogRevision,
     pub leader_commit: LogIndex,
     pub after: LogIndex,
     pub through: LogIndex,
-    /// The snapshot anchor need not have a physical record.
-    pub anchor_term: Option<Term>,
+    /// The predecessor's term, if available without reading archived history.
+    pub previous_term: Option<Term>,
 }

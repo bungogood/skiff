@@ -6,55 +6,50 @@ use skiff_core::{
 
 const NO_EFFECTS: [Effect; 0] = [];
 
-fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
-    effects.iter().filter_map(|effect| {
-        let Effect::SendAppend {
-            route: AppendRoute::Peer(recipient) | AppendRoute::GapRepair(Some(recipient)),
-            message,
-        } = effect
-        else {
-            return None;
-        };
-        let Message::AppendEntries {
-            leader_commit,
-            entry,
-            ..
-        } = message
-        else {
-            return None;
-        };
-        Some((*recipient, *leader_commit, entry.as_ref()))
-    })
+fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<u64>)> + '_ {
+    effects
+        .iter()
+        .filter_map(|effect| {
+            let Effect::SendAppend(append) = effect else {
+                return None;
+            };
+            let (AppendRoute::Peer(recipient) | AppendRoute::GapRepair(Some(recipient))) =
+                append.route
+            else {
+                return None;
+            };
+            Some((
+                recipient,
+                append.leader_commit,
+                append.after,
+                append.through,
+            ))
+        })
+        .flat_map(|(peer, commit, after, through)| {
+            (after + 1..=through)
+                .map(move |index| (peer, commit, Some(index)))
+                .chain((after == through).then_some((peer, commit, None)))
+        })
 }
 
-fn live_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
-    effects.iter().filter_map(|effect| {
-        let Effect::SendAppend {
-            route: AppendRoute::MulticastLive,
-            message: Message::AppendEntries {
-                entry: Some(entry), ..
-            },
-        } = effect
-        else {
-            return None;
-        };
-        Some(entry.index)
-    })
+fn live_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> + '_ {
+    append_indexes(effects, AppendRoute::MulticastLive)
 }
 
-fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
-    effects.iter().filter_map(|effect| {
-        let Effect::SendAppend {
-            route: AppendRoute::GapRepair(None),
-            message: Message::AppendEntries {
-                entry: Some(entry), ..
-            },
-        } = effect
-        else {
-            return None;
-        };
-        Some(entry.index)
-    })
+fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> + '_ {
+    append_indexes(effects, AppendRoute::GapRepair(None))
+}
+
+fn append_indexes(effects: &[Effect], route: AppendRoute) -> impl Iterator<Item = u64> + '_ {
+    effects
+        .iter()
+        .filter_map(move |effect| match effect {
+            Effect::SendAppend(append) if append.route == route => {
+                Some(append.after + 1..=append.through)
+            }
+            _ => None,
+        })
+        .flatten()
 }
 
 fn leader() -> Node {
@@ -216,7 +211,7 @@ fn byte_window_blocks_large_entries_until_durable_progress() {
             } else {
                 appends(effects)
                     .filter(|(recipient, _, _)| *recipient == 2)
-                    .filter_map(|(_, _, entry)| entry.map(|entry| entry.index))
+                    .filter_map(|(_, _, entry)| entry)
                     .collect()
             }
         };
@@ -290,8 +285,8 @@ fn a_remote_majority_can_ack_before_the_leader_syncs_without_exposing_commit() {
     });
     assert!(
         appends(&sent)
-            .map(|(peer, commit, entry)| (peer, commit, entry.unwrap().index))
-            .eq([(2, 0, 1), (3, 0, 1), (2, 0, 2), (3, 0, 2)])
+            .map(|(peer, commit, entry)| (peer, commit, entry.unwrap()))
+            .eq([(2, 0, 1), (2, 0, 2), (3, 0, 1), (3, 0, 2)])
     );
     assert_eq!(node.durable_index(), 0);
 
@@ -385,15 +380,12 @@ fn rejected_append_retries_from_the_follower_supplied_index() {
     );
     let effects = node.step(reject(2, 2, 2));
     let [
-        Effect::SendAppend {
+        Effect::SendAppend(skiff_core::AppendRange {
             route: skiff_core::AppendRoute::Peer(2),
-            message:
-                Message::AppendEntries {
-                    prev_log_index: 1,
-                    entry: Some(Entry { index: 2, .. }),
-                    ..
-                },
-        },
+            after: 1,
+            through: 2,
+            ..
+        }),
     ] = effects.as_slice()
     else {
         panic!("expected one probe starting at the follower's hint");
@@ -461,7 +453,7 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
     assert_eq!(node.step(reply(3, 4)), [] as [Effect; 0]);
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(live_indexes(&retry).next().is_none());
-    assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|entry| entry.index <= 6)));
+    assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|index| index <= 6)));
     assert_eq!(node.commit_index(), 4);
 
     // Now the slower follower finishes one entry at a time. The leader
@@ -489,7 +481,7 @@ fn unicast_gap_repair_is_bounded_and_does_not_advance_commit() {
     let repair = node.step(gap(2, 1, 2, 32));
     assert!(
         appends(&repair)
-            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .map(|(peer, _, entry)| (peer, entry.unwrap()))
             .eq((2..=17).map(|index| (2, index)))
     );
     assert_eq!(node.step(gap(2, 1, 18, 32)), NO_EFFECTS);
@@ -500,13 +492,13 @@ fn unicast_gap_repair_is_bounded_and_does_not_advance_commit() {
     let fallback = node.step(Event::HeartbeatTimeout);
     assert!(
         appends(&fallback)
-            .filter_map(|(peer, _, entry)| (peer == 2).then_some(entry?.index))
+            .filter_map(|(peer, _, entry)| (peer == 2).then_some(entry?))
             .eq(1..=32)
     );
     let retry = node.step(gap(2, 1, 18, 32));
     assert!(
         appends(&retry)
-            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .map(|(peer, _, entry)| (peer, entry.unwrap()))
             .eq((18..=32).map(|index| (2, index)))
     );
 }
@@ -529,7 +521,7 @@ fn unicast_gap_repair_is_byte_bounded_even_for_empty_entries() {
     // Even an empty entry costs ten bytes: 204 fit, but 205 exceed 2 KiB.
     assert!(
         appends(&repairs)
-            .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+            .map(|(peer, _, entry)| (peer, entry.unwrap()))
             .eq((1..=204).map(|index| (2, index)))
     );
     assert_eq!(node.peer_match_index(2), Some(0));
@@ -560,7 +552,7 @@ fn gap_repair_keeps_the_missing_suffix_after_a_durable_ack() {
         };
         assert!(
             appends(&repairs)
-                .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+                .filter_map(|(peer, _, entry)| entry.map(|index| (peer, index)))
                 .eq((4..=6).map(|index| (2, index)))
         );
         assert_eq!(node.peer_match_index(2), Some(3));
@@ -650,7 +642,7 @@ fn selective_repair_multicasts_only_the_overlap_and_blocks_a_duplicate_request()
     assert!(repair_indexes(&repair).eq([4]));
     assert!(
         appends(&repair)
-            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .filter_map(|(peer, _, entry)| entry.map(|index| (peer, index)))
             .eq([(2, 2), (2, 3), (3, 5), (3, 6)])
     );
     node.step(gap(2, 1, 2, 4));
@@ -683,7 +675,7 @@ fn selective_repair_limits_both_entry_count_and_bytes() {
         let repair = node.step(Event::FlushRepairs);
         assert!(
             appends(&repair)
-                .map(|(peer, _, entry)| (peer, entry.unwrap().index))
+                .map(|(peer, _, entry)| (peer, entry.unwrap()))
                 .eq((1..=expected).map(|index| (2, index)))
         );
         assert_eq!(node.peer_match_index(2), Some(0));
@@ -737,16 +729,17 @@ fn recovery_probe_advertises_only_resolved_live_sends() {
     let watermarks = |node: &mut Node| {
         let effects = node.step(Event::HeartbeatTimeout);
         for recipient in [2, 3] {
-            assert!(effects.contains(&Effect::SendAppend {
-                route: AppendRoute::Peer(recipient),
-                message: Message::AppendEntries {
+            assert!(
+                effects.contains(&Effect::SendAppend(skiff_core::AppendRange {
+                    route: AppendRoute::Peer(recipient),
                     term: 1,
-                    prev_log_index: 0,
-                    prev_log_term: 0,
+                    after: 0,
+                    through: 0,
+                    previous_term: Some(0),
                     leader_commit: 0,
-                    entry: None,
-                },
-            }));
+                    revision: LogRevision::INITIAL
+                }))
+            );
         }
         effects
             .into_iter()
@@ -825,7 +818,7 @@ fn multicast_gap_repair_shares_only_overlaps_without_filling_unrequested_ranges(
     assert!(repair_indexes(&repairs).eq(2..=4));
     assert!(
         appends(&repairs)
-            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .filter_map(|(peer, _, entry)| entry.map(|index| (peer, index)))
             .eq([(2, 1), (4, 5), (5, 8), (5, 9)])
     );
 }
@@ -889,7 +882,7 @@ fn selective_repair_keeps_raft_prefix_search_after_election() {
     let retry = node.step(reject(2, term, 2));
     assert!(
         appends(&retry)
-            .filter_map(|(peer, _, entry)| { entry.map(|entry| (peer, entry.index)) })
+            .filter_map(|(peer, _, entry)| { entry.map(|index| (peer, index)) })
             .eq([(2, 2)])
     );
     node.step(ack(2, term, 2));
@@ -901,7 +894,7 @@ fn selective_repair_keeps_raft_prefix_search_after_election() {
     node.step(gap(2, term, 3, 4));
     assert!(
         appends(&node.step(Event::FlushRepairs))
-            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .filter_map(|(peer, _, entry)| entry.map(|index| (peer, index)))
             .eq([(2, 3), (2, 4)])
     );
     node.step(ack(2, term, 4));
@@ -928,10 +921,15 @@ fn a_fully_received_window_is_probed_for_a_durable_ack() {
     };
     assert!(
         node.step(Event::HeartbeatTimeout)
-            .contains(&Effect::SendAppend {
+            .contains(&Effect::SendAppend(skiff_core::AppendRange {
                 route: AppendRoute::Peer(2),
-                message: probe.clone(),
-            })
+                term: 1,
+                after: 1,
+                through: 1,
+                previous_term: Some(1),
+                leader_commit: 0,
+                revision: LogRevision::INITIAL
+            }))
     );
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
@@ -972,7 +970,7 @@ fn a_fully_received_window_is_probed_for_a_durable_ack() {
     assert!(
         appends(&fallback)
             .filter(|(peer, _, _)| *peer == 2)
-            .map(|(_, _, entry)| entry.unwrap().index)
+            .map(|(_, _, entry)| entry.unwrap())
             .eq([1])
     );
     node.step(Event::Received {
@@ -1001,7 +999,7 @@ fn a_receipt_only_skips_a_prefix_for_one_retry() {
     assert!(
         appends(&retry)
             .filter(|(peer, _, _)| *peer == 2)
-            .map(|(_, _, entry)| entry.unwrap().index)
+            .map(|(_, _, entry)| entry.unwrap())
             .eq([3])
     );
 
@@ -1010,7 +1008,7 @@ fn a_receipt_only_skips_a_prefix_for_one_retry() {
     assert!(
         appends(&retry)
             .filter(|(peer, _, _)| *peer == 2)
-            .map(|(_, _, entry)| entry.unwrap().index)
+            .map(|(_, _, entry)| entry.unwrap())
             .eq(1..=3)
     );
     assert_eq!(node.peer_match_index(2), Some(0));
@@ -1024,10 +1022,20 @@ fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
         node.propose(Bytes::from_static(b"command")).unwrap();
     }
     let initial = node.step(initial_durable(20));
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|effect| matches!(effect, Effect::SendAppend(_)))
+            .count(),
+        2,
+        "one range per peer, not one effect per entry",
+    );
     assert!(
         appends(&initial)
-            .map(|(peer, _, entry)| (entry.unwrap().index, peer))
-            .eq((1..=8).flat_map(|index| [(index, 2), (index, 3)]))
+            .map(|(peer, _, entry)| (entry.unwrap(), peer))
+            .eq([2, 3]
+                .into_iter()
+                .flat_map(|peer| (1..=8).map(move |index| (index, peer))))
     );
     assert_eq!(node.commit_index(), 0);
 
@@ -1038,7 +1046,7 @@ fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
     let effects = node.step(ack(2, 1, 3));
     assert!(
         appends(&effects)
-            .filter_map(|(peer, _, entry)| entry.map(|entry| (peer, entry.index)))
+            .filter_map(|(peer, _, entry)| entry.map(|index| (peer, index)))
             .eq([(2, 9), (2, 10), (2, 11)])
     );
     assert_eq!(node.commit_index(), 3);
@@ -1049,7 +1057,7 @@ fn cumulative_ack_refills_only_the_acknowledging_peers_window() {
     assert!(
         appends(&retry)
             .filter(|(peer, _, _)| *peer == 2)
-            .map(|(_, _, entry)| entry.unwrap().index)
+            .map(|(_, _, entry)| entry.unwrap())
             .eq(4..=11)
     );
     assert_eq!(node.peer_match_index(2), Some(3));

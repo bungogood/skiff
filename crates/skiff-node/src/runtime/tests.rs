@@ -3,7 +3,10 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use skiff_core::{AppendRoute, Effect, Entry, Event, HardState, Message, Node, Write};
+use skiff_core::{
+    AppendRange, AppendRoute, Effect, Entry, Event, HardState, LogRevision, Message, Node,
+    RecoveredState, Write,
+};
 use skiff_storage::MemoryStorage;
 use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
@@ -350,7 +353,35 @@ fn fanout_runtime(
         (3, "192.0.2.3:9100".parse().unwrap()),
         (4, "192.0.2.4:9100".parse().unwrap()),
     ]);
-    let node = Node::recover(1, peers.keys().copied(), storage.recovered_state().unwrap()).unwrap();
+    let mut node = Node::recover(
+        1,
+        peers.keys().copied(),
+        RecoveredState {
+            hard_state: HardState {
+                current_term: 1,
+                voted_for: None,
+            },
+            log: Vec::new(),
+        },
+    )
+    .unwrap();
+    node.step(Event::Campaign);
+    node.step(Event::HardStatePersisted(HardState {
+        current_term: 2,
+        voted_for: Some(1),
+    }));
+    for from in [2, 3] {
+        node.step(Event::Received {
+            from,
+            message: Message::VoteResponse {
+                term: 2,
+                granted: true,
+            },
+        });
+    }
+    for _ in 0..50 {
+        node.propose(bytes::Bytes::from_static(&[0; 32])).unwrap();
+    }
     Runtime::new(
         node,
         BLOCKED,
@@ -374,33 +405,32 @@ fn append(index: u64) -> Message {
         entry: Some(Entry {
             index,
             term: 2,
-            command: bytes::Bytes::from_static(b"command"),
+            command: bytes::Bytes::from_static(&[0; 32]),
         }),
     }
 }
 
-fn append_sends(recipients: &[u32], messages: &[Message]) -> VecDeque<Effect> {
-    recipients
-        .iter()
-        .copied()
-        .zip(messages.iter().cloned())
-        .map(|(recipient, message)| Effect::SendAppend {
-            route: AppendRoute::Peer(recipient),
-            message,
-        })
-        .collect()
+fn append_range(route: AppendRoute, after: u64, through: u64) -> Effect {
+    Effect::SendAppend(AppendRange {
+        route,
+        term: 2,
+        revision: LogRevision::INITIAL,
+        leader_commit: 0,
+        after,
+        through,
+        previous_term: Some(if after == 0 { 0 } else { 2 }),
+    })
 }
 
 #[test]
 fn udp_unicast_aligned_append_queues_one_datagram_per_peer() {
-    let message = append(1);
     let mut runtime = fanout_runtime(None);
-
     runtime
-        .execute_effects(append_sends(
-            &[2, 3, 4],
-            &[message.clone(), message.clone(), message],
-        ))
+        .execute_effects(
+            [2, 3, 4]
+                .map(|peer| append_range(AppendRoute::Peer(peer), 0, 1))
+                .into(),
+        )
         .unwrap();
 
     assert_eq!(runtime.outbound.frames.len(), 3);
@@ -426,22 +456,9 @@ fn udp_unicast_aligned_append_queues_one_datagram_per_peer() {
 #[test]
 fn contiguous_appends_share_packets_without_dropping_entries() {
     let mut runtime = fanout_runtime(None);
-    let effects = (1..=50)
-        .flat_map(|index| {
-            let mut message = append(index);
-            let Message::AppendEntries {
-                entry: Some(entry), ..
-            } = &mut message
-            else {
-                unreachable!();
-            };
-            entry.command = bytes::Bytes::from_static(&[0; 32]);
-            [2, 3, 4].map(|recipient| Effect::SendAppend {
-                route: AppendRoute::Peer(recipient),
-                message: message.clone(),
-            })
-        })
-        .collect();
+    let effects = [2, 3, 4]
+        .map(|peer| append_range(AppendRoute::Peer(peer), 0, 50))
+        .into();
     runtime.execute_effects(effects).unwrap();
 
     assert_eq!(runtime.outbound.frames.len(), 6);
@@ -459,14 +476,14 @@ fn contiguous_appends_share_packets_without_dropping_entries() {
 #[test]
 fn udp_multicast_live_append_queues_one_group_datagram_for_all_peers() {
     let group = "239.192.0.1:9100".parse().unwrap();
-    let message = append(1);
     let mut runtime = fanout_runtime(Some(group));
 
     runtime
-        .execute_effects(VecDeque::from([Effect::SendAppend {
-            route: AppendRoute::MulticastLive,
-            message,
-        }]))
+        .execute_effects(VecDeque::from([append_range(
+            AppendRoute::MulticastLive,
+            0,
+            1,
+        )]))
         .unwrap();
 
     assert_eq!(runtime.outbound.frames.len(), 1);
@@ -481,14 +498,8 @@ fn udp_multicast_routes_shared_and_directed_gap_repairs() {
     let mut runtime = fanout_runtime(Some(group));
     runtime
         .execute_effects(VecDeque::from([
-            Effect::SendAppend {
-                route: AppendRoute::GapRepair(None),
-                message: append(1),
-            },
-            Effect::SendAppend {
-                route: AppendRoute::GapRepair(Some(2)),
-                message: append(2),
-            },
+            append_range(AppendRoute::GapRepair(None), 0, 1),
+            append_range(AppendRoute::GapRepair(Some(2)), 1, 2),
         ]))
         .unwrap();
     assert_eq!(runtime.outbound.frames.len(), 2);

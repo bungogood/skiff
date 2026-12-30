@@ -146,11 +146,8 @@ impl Node {
         }
         let base = self.log.hot_base;
         if after >= base {
-            let bounds = usize::try_from(after - base)
-                .ok()
-                .zip(usize::try_from(through - base).ok());
-            return bounds
-                .and_then(|(start, end)| self.log.entries.get(start..end))
+            return self
+                .hot_entries(after, through)
                 .ok_or_else(|| "missing committed hot entries".into());
         }
         scratch.clear();

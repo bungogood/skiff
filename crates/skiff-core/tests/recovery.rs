@@ -400,16 +400,9 @@ fn snapshot_only_election_and_below_floor_probe() {
             term: 5,
             position: LogPosition { index: 40, term: 4 },
         }));
-        assert!(effects.contains(&Effect::SendAppend {
-            route: skiff_core::AppendRoute::Peer(2),
-            message: Message::AppendEntries {
-                term: 5,
-                prev_log_index: 40,
-                prev_log_term: 4,
-                leader_commit: 40,
-                entry: None,
-            },
-        }));
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::SendAppend(skiff_core::AppendRange {
+            route: skiff_core::AppendRoute::Peer(peer), term: 5, after: 40, through: 40, previous_term: Some(4), leader_commit: 40, ..
+        }) if *peer == 2)));
         let (revision, entry) = node.propose(Bytes::from_static(b"next")).unwrap();
         assert_eq!(entry.index, 41);
         node.step(Event::LogDurable {

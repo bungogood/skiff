@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use skiff_core::{AppendRoute, ColdAppend, Effect, Entry, LogIndex, Message, Node, NodeId, Term};
-use skiff_transport::protocol::{self, AppendBatch, MAX_DATAGRAM_BYTES};
+use skiff_core::{
+    AppendRange, AppendRoute, Effect, Entry, LogIndex, LogPosition, Message, Node, NodeId, Term,
+};
+use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
 use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame, SendProgress};
 
 use crate::telemetry::Telemetry;
@@ -19,11 +21,11 @@ pub(super) struct Outbound {
     pub(super) frame: Frame,
     pub(super) kind: OutboundKind,
     queued_at: Option<Instant>,
-    pub(super) append_range: Option<AppendRange>,
+    pub(super) append_range: Option<SentRange>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct AppendRange {
+pub(super) struct SentRange {
     term: Term,
     first: LogIndex,
     through: LogIndex,
@@ -46,15 +48,8 @@ impl Outbound {
 }
 
 #[derive(Default)]
-pub(super) struct AppendPackets {
-    pending: Option<(OutboundKind, AppendBatch)>,
-    targets: Vec<SocketAddr>,
-    next_targets: Vec<SocketAddr>,
-}
-
-#[derive(Default)]
 pub(super) struct OutboundQueue {
-    pub(super) packets: AppendPackets,
+    targets: Vec<SocketAddr>,
     pub(super) frames: VecDeque<Outbound>,
     pub(super) bytes: usize,
     pub(super) urgent: usize,
@@ -147,145 +142,150 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         )
     }
 
-    fn queue_unicast(
-        &mut self,
-        recipient: NodeId,
-        message: Message,
-        packets: &mut AppendPackets,
-    ) -> Result<(), RuntimeError> {
-        let Message::AppendEntries { entry, .. } = &message else {
-            return Err(RuntimeError::new("append route requires AppendEntries"));
-        };
-        packets.next_targets.push(self.peer_address(recipient)?);
-        while let Some(Effect::SendAppend {
-            route: AppendRoute::Peer(recipient),
-            message: next,
-        }) = self.effects.front()
-        {
-            if next != &message {
-                break;
-            }
-            packets.next_targets.push(self.peer_address(*recipient)?);
-            self.effects.pop_front();
-        }
-        if entry.is_none() {
-            self.route_packet(
-                &packets.next_targets,
-                protocol::encode_with_frame_limit(&message, self.append_frame_bytes)?,
-                OutboundKind::Heartbeat,
-                None,
-            )?;
-            packets.next_targets.clear();
+    pub(super) fn queue_append_range(&mut self, append: AppendRange) -> Result<(), RuntimeError> {
+        if !self.node.accepts_append(append) {
             return Ok(());
         }
-        self.queue_append(message, OutboundKind::Append, packets)
+        if append.previous_term.is_none()
+            || append.through > append.after
+                && self
+                    .node
+                    .hot_entries(append.after, append.through)
+                    .is_none()
+        {
+            let history = self
+                .history
+                .as_mut()
+                .ok_or_else(|| RuntimeError::new("cold append requires a history worker"))?;
+            if !history.enqueue_repair(append) {
+                self.telemetry.rejected_input("cold_repair_backpressure", 1);
+            }
+            return Ok(());
+        }
+        self.queue_append_frames(append, None)
     }
 
-    fn queue_append(
+    pub(super) fn send_cold_append(
         &mut self,
-        message: Message,
-        kind: OutboundKind,
-        packets: &mut AppendPackets,
+        mut append: AppendRange,
+        entries: &[Entry],
     ) -> Result<(), RuntimeError> {
-        // Only co-pack consecutive appends with identical routing and semantics.
-        if let Some((current, batch)) = &mut packets.pending
-            && *current == kind
-            && packets.targets == packets.next_targets
-            && batch.try_push(&message)
-        {
-            packets.next_targets.clear();
-            return Ok(());
+        let entries = if append.previous_term.is_none() {
+            let (previous, entries) = entries
+                .split_first()
+                .ok_or_else(|| RuntimeError::new("missing cold append predecessor"))?;
+            append.previous_term = Some(previous.term);
+            entries
+        } else {
+            entries
+        };
+        let end = entries.last().map_or(append.after, |entry| entry.index);
+        if end > append.after || append.through == append.after {
+            self.queue_append_frames(
+                AppendRange {
+                    through: end,
+                    ..append
+                },
+                Some(entries),
+            )?;
         }
-        self.finish_append_packet(packets)?;
-        packets.pending = Some((
-            kind,
-            AppendBatch::with_frame_limit(message, self.append_frame_bytes)?,
-        ));
-        std::mem::swap(&mut packets.targets, &mut packets.next_targets);
+        if end < append.through {
+            if let Some(last) = entries.last() {
+                append.after = last.index;
+                append.previous_term = Some(last.term);
+            }
+            self.queue_append_range(append)?;
+        }
+        self.flush_outbound()
+    }
+
+    fn queue_append_frames(
+        &mut self,
+        append: AppendRange,
+        mut archived: Option<&[Entry]>,
+    ) -> Result<(), RuntimeError> {
+        let mut targets = std::mem::take(&mut self.outbound.targets);
+        let kind = self.append_targets(append, archived.is_none(), &mut targets)?;
+        let mut previous = LogPosition {
+            index: append.after,
+            term: append
+                .previous_term
+                .expect("append predecessor is available"),
+        };
+        if append.after == append.through {
+            let heartbeat = Message::AppendEntries {
+                term: append.term,
+                prev_log_index: previous.index,
+                prev_log_term: previous.term,
+                leader_commit: append.leader_commit,
+                entry: None,
+            };
+            let frame = protocol::encode_with_frame_limit(&heartbeat, self.append_frame_bytes)?;
+            self.route_packet(&targets, frame, OutboundKind::Heartbeat, None)?;
+        }
+        while previous.index < append.through {
+            let entries = archived.unwrap_or_else(|| {
+                self.node
+                    .hot_entries(previous.index, append.through)
+                    .expect("hot range was validated")
+            });
+            let (frame, count) = protocol::encode_append_prefix(
+                append.term,
+                previous,
+                append.leader_commit,
+                entries,
+                self.append_frame_bytes,
+            )?;
+            let range = (self.multicast_group.is_some()
+                && matches!(kind, OutboundKind::MulticastLive | OutboundKind::GapRepair))
+            .then_some(SentRange {
+                term: append.term,
+                first: previous.index + 1,
+                through: entries[count - 1].index,
+            });
+            previous = entries[count - 1].position();
+            archived = archived.map(|entries| &entries[count..]);
+            self.route_packet(&targets, frame, kind, range)?;
+        }
+        targets.clear();
+        self.outbound.targets = targets;
         Ok(())
     }
 
-    pub(super) fn queue_routed_append(
+    fn append_targets(
         &mut self,
-        route: AppendRoute,
-        message: Message,
-        packets: &mut AppendPackets,
-    ) -> Result<(), RuntimeError> {
-        let (target, kind) = match route {
-            AppendRoute::Peer(peer) => return self.queue_unicast(peer, message, packets),
+        append: AppendRange,
+        share_with_next_peer: bool,
+        targets: &mut Vec<SocketAddr>,
+    ) -> Result<OutboundKind, RuntimeError> {
+        let (first, kind) = match append.route {
+            AppendRoute::Peer(peer) => (self.peer_address(peer)?, OutboundKind::Append),
             AppendRoute::MulticastLive => (self.group_address()?, OutboundKind::MulticastLive),
             AppendRoute::GapRepair(Some(peer)) => {
                 (self.peer_address(peer)?, OutboundKind::GapRepair)
             }
             AppendRoute::GapRepair(None) => (self.group_address()?, OutboundKind::GapRepair),
         };
-        packets.next_targets.push(target);
-        self.queue_append(message, kind, packets)
-    }
-
-    pub(super) fn send_cold_append(
-        &mut self,
-        repair: ColdAppend,
-        entries: Vec<Entry>,
-    ) -> Result<(), RuntimeError> {
-        let mut entries = entries.into_iter();
-        let mut previous_term = repair
-            .anchor_term
-            .or_else(|| entries.next().map(|entry| entry.term))
-            .ok_or_else(|| RuntimeError::new("missing cold append predecessor"))?;
-        let mut packets = std::mem::take(&mut self.outbound.packets);
-        if repair.after == repair.through {
-            self.queue_routed_append(
-                repair.route,
-                Message::AppendEntries {
-                    term: repair.term,
-                    prev_log_index: repair.after,
-                    prev_log_term: previous_term,
-                    leader_commit: repair.leader_commit,
-                    entry: None,
-                },
-                &mut packets,
-            )?;
+        targets.push(first);
+        // Only combine hot peer sends. A history completion belongs to its
+        // original route; separately queued cold reads remain independent.
+        if share_with_next_peer && matches!(append.route, AppendRoute::Peer(_)) {
+            while let Some(Effect::SendAppend(next)) = self.effects.front() {
+                let AppendRoute::Peer(peer) = next.route else {
+                    break;
+                };
+                if (AppendRange {
+                    route: append.route,
+                    ..*next
+                }) != append
+                {
+                    break;
+                }
+                targets.push(self.peer_address(peer)?);
+                self.effects.pop_front();
+            }
         }
-        for entry in entries {
-            let term = entry.term;
-            self.queue_routed_append(
-                repair.route,
-                Message::AppendEntries {
-                    term: repair.term,
-                    prev_log_index: entry.index - 1,
-                    prev_log_term: previous_term,
-                    leader_commit: repair.leader_commit,
-                    entry: Some(entry),
-                },
-                &mut packets,
-            )?;
-            previous_term = term;
-        }
-        self.finish_append_packet(&mut packets)?;
-        self.outbound.packets = packets;
-        self.flush_outbound()
-    }
-
-    pub(super) fn finish_append_packet(
-        &mut self,
-        packets: &mut AppendPackets,
-    ) -> Result<(), RuntimeError> {
-        let Some((kind, batch)) = packets.pending.take() else {
-            return Ok(());
-        };
-        let (term, first) = batch.start_position();
-        let (frame, entries) = batch.finish();
-        let range = (self.multicast_group.is_some()
-            && matches!(kind, OutboundKind::GapRepair | OutboundKind::MulticastLive))
-        .then(|| AppendRange {
-            term,
-            first,
-            through: first + (entries as u64 - 1),
-        });
-        self.route_packet(&packets.targets, frame, kind, range)?;
-        packets.targets.clear();
-        Ok(())
+        Ok(kind)
     }
 
     fn route_packet(
@@ -293,7 +293,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         targets: &[SocketAddr],
         frame: Frame,
         kind: OutboundKind,
-        range: Option<AppendRange>,
+        range: Option<SentRange>,
     ) -> Result<(), RuntimeError> {
         // Share the encoding across peers, moving it into the final slot.
         let (&last, others) = targets.split_last().expect("packet has a destination");
@@ -375,7 +375,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         destination: SocketAddr,
         frame: Frame,
         kind: OutboundKind,
-        append_range: Option<AppendRange>,
+        append_range: Option<SentRange>,
     ) -> Result<(), RuntimeError> {
         let urgent = matches!(kind, OutboundKind::Control | OutboundKind::Heartbeat);
         let max_bytes = if urgent {

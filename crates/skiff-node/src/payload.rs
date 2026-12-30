@@ -79,7 +79,9 @@ mod tests {
     use std::collections::VecDeque;
 
     use skiff_core::{Entry, Message};
-    use skiff_transport::protocol::{APPEND_OVERHEAD_BYTES, AppendBatch, decode_packet_into};
+    use skiff_transport::protocol::{
+        APPEND_OVERHEAD_BYTES, decode_packet_into, encode_append_prefix,
+    };
 
     use super::*;
 
@@ -144,20 +146,21 @@ mod tests {
         for (previous, command) in (0..).zip(commands) {
             assert!(command.len() <= max_command);
             let block = encoder.encode(&command);
-            let append = Message::AppendEntries {
-                term: 1,
-                prev_log_index: previous,
-                prev_log_term: u64::from(previous != 0),
-                leader_commit: 0,
-                entry: Some(Entry {
+            let (frame, _) = encode_append_prefix(
+                1,
+                skiff_core::LogPosition {
+                    index: previous,
+                    term: u64::from(previous != 0),
+                },
+                0,
+                &[Entry {
                     index: previous + 1,
                     term: 1,
                     command: block.clone(),
-                }),
-            };
-            let (frame, _) = AppendBatch::with_frame_limit(append, frame_limit)
-                .unwrap()
-                .finish();
+                }],
+                frame_limit,
+            )
+            .unwrap();
             assert!(frame.len() <= frame_limit);
             let Message::AppendEntries {
                 entry: Some(entry), ..

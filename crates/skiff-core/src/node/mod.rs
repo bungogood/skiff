@@ -16,7 +16,7 @@ use core::cell::Cell;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    ColdAppend, Effect, Entry, Event, HardState, HistoryReadStats, LogHistory, LogIndex,
+    AppendRange, Effect, Entry, Event, HardState, HistoryReadStats, LogHistory, LogIndex,
     LogPosition, Message, NodeId, Role,
 };
 use election::PendingHardState;
@@ -88,7 +88,7 @@ impl Node {
 
     /// Check a deferred read again before sending its result.
     #[must_use]
-    pub fn accepts_cold_append(&self, append: ColdAppend) -> bool {
+    pub fn accepts_append(&self, append: AppendRange) -> bool {
         self.role() == Role::Leader
             && self.pending_write.is_none()
             && log::cold_append_matches(
@@ -97,6 +97,15 @@ impl Node {
                 self.log.anchor.position.index,
                 append.after,
             )
+    }
+
+    /// Borrow entries in `(after, through]` if the range is still in memory.
+    #[must_use]
+    pub fn hot_entries(&self, after: LogIndex, through: LogIndex) -> Option<&[Entry]> {
+        let base = self.log.hot_base;
+        let start = usize::try_from(after.checked_sub(base)?).ok()?;
+        let end = usize::try_from(through.checked_sub(base)?).ok()?;
+        self.log.entries.get(start..end)
     }
 
     /// Bounds admission ahead of commit. A new leader may admit its first

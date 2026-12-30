@@ -3,7 +3,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::{collections::VecDeque, ops::Range};
 
-use skiff_core::{ColdAppend, Entry, LogIndex};
+use skiff_core::{AppendRange, Entry, LogIndex};
 
 use super::RuntimeError;
 
@@ -14,14 +14,14 @@ pub(super) struct HistoryReads {
     results: Receiver<ReadResult>,
     worker: Option<JoinHandle<()>>,
     pub(super) replay_pending: bool,
-    repair_pending: Option<ColdAppend>,
-    repairs: VecDeque<ColdAppend>,
+    repair_pending: Option<AppendRange>,
+    repairs: VecDeque<AppendRange>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum ReadKind {
     Replay,
-    Repair(ColdAppend),
+    Repair(AppendRange),
 }
 
 pub(super) struct ReadResult {
@@ -77,8 +77,8 @@ impl HistoryReads {
         Ok(())
     }
 
-    pub(super) fn enqueue_repair(&mut self, repair: ColdAppend) -> bool {
-        let same_range = |other: &ColdAppend| {
+    pub(super) fn enqueue_repair(&mut self, repair: AppendRange) -> bool {
+        let same_range = |other: &AppendRange| {
             other.route == repair.route
                 && other.after == repair.after
                 && other.through == repair.through
@@ -102,14 +102,14 @@ impl HistoryReads {
 
     pub(super) fn start_repair(
         &mut self,
-        is_current: impl Fn(ColdAppend) -> bool,
+        read_through: impl Fn(AppendRange) -> Option<LogIndex>,
     ) -> Result<(), RuntimeError> {
         while self.repair_pending.is_none()
             && let Some(repair) = self.repairs.pop_front()
         {
-            if is_current(repair) {
-                let first = repair.after + u64::from(repair.anchor_term.is_some());
-                self.submit(ReadKind::Repair(repair), first, repair.through)?;
+            if let Some(through) = read_through(repair) {
+                let first = repair.after + u64::from(repair.previous_term.is_some());
+                self.submit(ReadKind::Repair(repair), first, through)?;
                 self.repair_pending = Some(repair);
             }
         }

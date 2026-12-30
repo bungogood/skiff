@@ -470,7 +470,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn start_cold_repair(&mut self) -> Result<(), RuntimeError> {
         if let Some(history) = &mut self.history {
-            history.start_repair(|repair| self.node.accepts_cold_append(repair))?;
+            history.start_repair(|repair| {
+                self.node
+                    .accepts_append(repair)
+                    .then(|| repair.through.min(self.node.durable_index()))
+            })?;
         }
         Ok(())
     }
@@ -484,13 +488,13 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         };
         if let ReadKind::Repair(repair) = result.kind {
             self.telemetry.repair_read(result.duration);
-            if !self.node.accepts_cold_append(repair) {
+            if !self.node.accepts_append(repair) {
                 return Ok(());
             }
             let entries = result.entries.map_err(|error| {
                 RuntimeError::new(format!("cold replication read failed: {error}"))
             })?;
-            return self.send_cold_append(repair, entries);
+            return self.send_cold_append(repair, &entries);
         }
         self.telemetry.replay_read(result.duration);
         let entries = result

@@ -3,12 +3,48 @@ use crc32c::crc32c;
 use skiff_core::{Entry, LogPosition, Message};
 use skiff_transport::Frame;
 use skiff_transport::protocol::{
-    APPEND_OVERHEAD_BYTES, AppendBatch, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode,
-    decode_packet, decode_packet_into, encode,
+    APPEND_OVERHEAD_BYTES, Error, MAX_COMMAND_BYTES, MAX_DATAGRAM_BYTES, decode, decode_packet,
+    decode_packet_into, encode, encode_append_prefix,
 };
 
 const CHECKSUM_BYTES: usize = 4;
 const TRAILER_BYTES: usize = 6;
+
+fn encode_run(messages: &[Message], limit: usize) -> (Frame, usize) {
+    let Message::AppendEntries {
+        term,
+        prev_log_index,
+        prev_log_term,
+        leader_commit,
+        ..
+    } = messages[0]
+    else {
+        panic!("expected an append")
+    };
+    let entries: Vec<_> = messages
+        .iter()
+        .map(|message| {
+            let Message::AppendEntries {
+                entry: Some(entry), ..
+            } = message
+            else {
+                panic!("expected an append entry")
+            };
+            entry.clone()
+        })
+        .collect();
+    encode_append_prefix(
+        term,
+        LogPosition {
+            index: prev_log_index,
+            term: prev_log_term,
+        },
+        leader_commit,
+        &entries,
+        limit,
+    )
+    .unwrap()
+}
 
 fn round_trip(message: &Message) {
     assert_eq!(decode(encode(message).unwrap()).unwrap(), *message);
@@ -110,7 +146,7 @@ fn heartbeat_and_zero_byte_command_are_distinct() {
     let frame = encode(&append).unwrap();
     assert_eq!(frame.len(), 46);
     assert_eq!(
-        AppendBatch::new(append.clone()).unwrap().finish(),
+        encode_run(std::slice::from_ref(&append), MAX_DATAGRAM_BYTES),
         (frame, 1)
     );
     round_trip(&heartbeat);
@@ -228,15 +264,17 @@ fn largest_single_entry_command_fills_the_ipv6_mtu_datagram() {
 
     let encoded = encode(&message).unwrap();
     assert_eq!(encoded.len(), MAX_DATAGRAM_BYTES);
-    let mut batch = AppendBatch::new(message.clone()).unwrap();
-    assert!(!batch.try_push(&Message::AppendEntries {
+    let next = Message::AppendEntries {
         term: 9,
         prev_log_index: 11,
         prev_log_term: 8,
         leader_commit: 10,
         entry: Some(entry(12, 8, b"wide")),
-    }));
-    assert_eq!(batch.finish(), (encoded.clone(), 1));
+    };
+    assert_eq!(
+        encode_run(&[message.clone(), next], MAX_DATAGRAM_BYTES),
+        (encoded.clone(), 1)
+    );
     assert_eq!(decode(encoded).unwrap(), message);
 }
 
@@ -251,12 +289,7 @@ fn append_batches_include_command_lengths() {
             entry: Some(entry(index, 9, &[u8::try_from(index).unwrap(); 32])),
         })
         .collect();
-    let mut batch = AppendBatch::new(messages[0].clone()).unwrap();
-    for message in &messages[1..41] {
-        assert!(batch.try_push(message));
-    }
-    assert!(!batch.try_push(&messages[41]));
-    let (encoded, count) = batch.finish();
+    let (encoded, count) = encode_run(&messages, MAX_DATAGRAM_BYTES);
     assert_eq!(count, 41);
     assert_eq!(encoded[3], 11);
     assert_eq!(encoded.len(), 44 + 41 * 34);
@@ -281,11 +314,7 @@ fn append_batch_keeps_every_command_and_rejects_invalid_lengths() {
             entry: Some(entry(offset as u64 + 1, 9, command)),
         })
         .collect::<Vec<_>>();
-    let mut batch = AppendBatch::new(messages[0].clone()).unwrap();
-    for message in &messages[1..] {
-        assert!(batch.try_push(message));
-    }
-    let (frame, count) = batch.finish();
+    let (frame, count) = encode_run(&messages, MAX_DATAGRAM_BYTES);
     assert_eq!(count, 4);
     assert_eq!(frame.len(), 44 + 4 * 2 + 12);
     let malformed = edit(frame.clone(), |bytes| {
@@ -324,10 +353,14 @@ fn inherited_batches_preserve_the_full_term_and_split_at_term_changes() {
     for command in [b"a".as_slice(), b"bc"] {
         let first = append(2, old_term - 1, old_term, b"a");
         let second = append(3, old_term, old_term, command);
-        let mut batch = AppendBatch::new(first.clone()).unwrap();
-        assert!(batch.try_push(&second));
-        assert!(!batch.try_push(&append(4, old_term, leader_term, b"d")));
-        let (encoded, count) = batch.finish();
+        let (encoded, count) = encode_run(
+            &[
+                first.clone(),
+                second.clone(),
+                append(4, old_term, leader_term, b"d"),
+            ],
+            MAX_DATAGRAM_BYTES,
+        );
         assert_eq!(count, 2);
         assert_eq!(encoded[3], 13);
         assert_eq!(encoded.len(), 44 + 8 + 4 + 1 + command.len());
@@ -344,12 +377,8 @@ fn empty_commands_still_respect_the_batch_entry_limit() {
         leader_commit: 0,
         entry: Some(entry(index, 9, b"")),
     };
-    let mut batch = AppendBatch::new(append(1)).unwrap();
-    for index in 2..=256 {
-        assert!(batch.try_push(&append(index)));
-    }
-    assert!(!batch.try_push(&append(257)));
-    let (frame, count) = batch.finish();
+    let messages: Vec<_> = (1..=257).map(append).collect();
+    let (frame, count) = encode_run(&messages, MAX_DATAGRAM_BYTES);
     assert_eq!(count, 256);
     assert_eq!(frame.len(), 44 + 256 * 2);
     assert_eq!(decode_packet(frame.clone()).unwrap().1.len(), 255);
@@ -371,10 +400,9 @@ fn malformed_tail_rejects_the_whole_batch() {
         leader_commit: 0,
         entry: Some(entry(index, 9, b"x")),
     };
-    let mut batch = AppendBatch::new(append(1)).unwrap();
-    assert!(!batch.try_push(&append(3)));
-    assert!(batch.try_push(&append(2)));
-    let (packet, _) = batch.finish();
+    assert_eq!(encode_run(&[append(1), append(3)], MAX_DATAGRAM_BYTES).1, 1);
+    let (packet, count) = encode_run(&[append(1), append(2)], MAX_DATAGRAM_BYTES);
+    assert_eq!(count, 2);
     let truncated_record = edit(packet.clone(), |bytes| {
         bytes.remove(bytes.len() - TRAILER_BYTES - 1);
         rewrite_checksum(bytes);
@@ -397,12 +425,8 @@ fn smaller_frame_limit_bounds_plain_batches() {
         leader_commit: 0,
         entry: Some(entry(index, 9, &[0x5a; 32])),
     };
-    let mut batch = AppendBatch::with_frame_limit(append(1), LIMIT).unwrap();
-    for index in 2..=40 {
-        assert!(batch.try_push(&append(index)));
-    }
-    assert!(!batch.try_push(&append(41)));
-    let (frame, count) = batch.finish();
+    let messages: Vec<_> = (1..=41).map(append).collect();
+    let (frame, count) = encode_run(&messages, LIMIT);
     assert_eq!(count, 40);
     assert_eq!(frame.len(), 44 + 40 * 34);
     let (first, rest) = decode_packet(frame).unwrap();

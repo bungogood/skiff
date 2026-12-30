@@ -52,10 +52,13 @@ ordinary persistence effect queue.
 
 ## Transport
 
-Leader appends use one outbound packetizer. Prefix search is directed to each
-peer on every transport. Multicast sends new entries and can share a repair
-for overlapping follower gaps; a single reported gap is repaired directly.
-The receiver processes all of these as ordinary AppendEntries.
+The leader plans bounded append ranges, up to 256 entries per effect. The
+outbound packetizer borrows hot entries or uses a completed WAL read and
+encodes MTU-sized frames directly. Peers with identical hot ranges share an
+encoding. Prefix search is directed to each peer on every transport.
+Multicast sends new entries and can share a repair for overlapping follower
+gaps; a single reported gap is repaired directly. The receiver processes
+all of these as ordinary AppendEntries.
 
 Receive polls limit the number of frames, not their size. The transport
 enforces the fixed wire ceiling of 1,452 bytes, and the decoder separately

@@ -2,13 +2,12 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use skiff_core::{Effect, Message};
+use skiff_core::Effect;
 use skiff_transport::DatagramTransport;
 
 use crate::snapshot::Offer;
 
 use super::inbound::AppendReply;
-use super::outbound::AppendPackets;
 use super::{Application, Persistence, Runtime, RuntimeError};
 
 impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
@@ -24,29 +23,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     pub(super) fn queue_effects(
         &mut self,
-        receive_reply: Option<&mut Option<AppendReply>>,
-    ) -> Result<(), RuntimeError> {
-        // Only the recipient buffers survive an effect batch, including a turn
-        // that contains multiple decoded messages or synchronous completions.
-        let mut packets = std::mem::take(&mut self.outbound.packets);
-        self.packetize_effects(receive_reply, &mut packets)?;
-        self.outbound.packets = packets;
-        Ok(())
-    }
-
-    fn packetize_effects(
-        &mut self,
         mut receive_reply: Option<&mut Option<AppendReply>>,
-        packets: &mut AppendPackets,
     ) -> Result<(), RuntimeError> {
         while let Some(effect) = self.effects.pop_front() {
-            match &effect {
-                Effect::SendAppend {
-                    message: Message::AppendEntries { entry: Some(_), .. },
-                    ..
-                } => {}
-                _ => self.finish_append_packet(packets)?,
-            }
             let write = match effect {
                 Effect::HistoryReadFailed(error) => {
                     return Err(RuntimeError::new(format!(
@@ -54,15 +33,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     )));
                 }
                 Effect::Persist(write) => write,
-                Effect::ReadColdAppend(append) => {
-                    let history = self.history.as_mut().ok_or_else(|| {
-                        RuntimeError::new("cold append requires a history worker")
-                    })?;
-                    if !history.enqueue_repair(append) {
-                        self.telemetry.rejected_input("cold_repair_backpressure", 1);
-                    }
-                    continue;
-                }
                 Effect::Send { recipient, message } => {
                     let message = if let Some(reply) = receive_reply.as_deref_mut() {
                         let Some(message) = self.defer_append_reply(reply, recipient, message)?
@@ -94,11 +64,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     }
                     continue;
                 }
-                Effect::SendAppend { route, message } => {
+                Effect::SendAppend(append) => {
                     if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
                     }
-                    self.queue_routed_append(route, message, packets)?;
+                    self.queue_append_range(append)?;
                     continue;
                 }
                 Effect::ResetTimer(timer) => {
@@ -119,6 +89,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.step(completion.report(&self.telemetry));
             }
         }
-        self.finish_append_packet(packets)
+        Ok(())
     }
 }

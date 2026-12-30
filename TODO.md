@@ -42,9 +42,11 @@ Wire v13 requires freshly bootstrapped voter directories.
    - [x] Use directed prefix search on all transports. Keep multicast for
      new entries and overlapping gaps. Pack cold read results directly
      through the shared outbound path.
-   - [ ] Replace per-entry send effects and receiver regrouping with bounded
-     range work. Keep planned, transport-accepted, received, and durable
-     progress distinct. Separate TCP queue drops from socket writes in metrics.
+   - [x] Replace per-entry send effects with bounded append ranges. Encode
+     hot slices and completed cold reads directly into wire packets.
+   - [ ] Reduce receiver-side per-entry work. Keep planned, transport-accepted,
+     received, and durable progress distinct. Separate TCP queue drops from
+     socket writes in metrics.
 4. **Multicast recovery and readiness.**
    - [ ] Support online installation and WAL reclamation on the multicast
      profile. Publish restart time against log size and test crash boundaries.

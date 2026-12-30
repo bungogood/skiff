@@ -75,16 +75,9 @@ fn candidate_becomes_leader_after_a_majority_and_heartbeats_are_empty_appends() 
     assert_eq!(node.role(), Role::Leader);
     assert_eq!(node.leader_id(), Some(1));
     for recipient in [2, 3] {
-        assert!(effects.contains(&Effect::SendAppend {
-            route: skiff_core::AppendRoute::Peer(recipient),
-            message: Message::AppendEntries {
-                term: 1,
-                prev_log_index: 0,
-                prev_log_term: 0,
-                leader_commit: 0,
-                entry: None
-            },
-        }));
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::SendAppend(skiff_core::AppendRange {
+            route: skiff_core::AppendRoute::Peer(peer), term: 1, after: 0, through: 0, previous_term: Some(0), leader_commit: 0, ..
+        }) if *peer == recipient)));
     }
     assert!(effects.contains(&Effect::ResetTimer(Timer::Heartbeat)));
 }

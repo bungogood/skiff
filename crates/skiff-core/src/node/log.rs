@@ -3,6 +3,8 @@ use core::cell::RefCell;
 
 use crate::{Entry, LogHistory, LogIndex, LogPosition, LogRevision, Term};
 
+pub(super) const MAX_APPEND_RANGE_ENTRIES: LogIndex = 256;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Anchor {
     pub(super) position: LogPosition,
@@ -101,7 +103,7 @@ impl LogState {
         if let Some(max_entry) = self.cold_entry_bytes {
             // Plan a safe window without reading the WAL. Keep the cold
             // request entirely in the durable archived prefix.
-            let count = (bytes / max_entry).clamp(1, 256);
+            let count = (bytes / max_entry).clamp(1, MAX_APPEND_RANGE_ENTRIES);
             return through.min(self.hot_base).min(after.saturating_add(count));
         }
         let end = self.byte_end(after).saturating_add(bytes);
