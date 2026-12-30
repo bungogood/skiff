@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::thread;
@@ -15,12 +16,13 @@ fn tcp_retains_frames_across_partial_reads_and_reconnects() {
     let source = localhost(19_301);
     let mut receiver = TcpTransport::bind(localhost(0), [source]).unwrap();
     let mut stream = TcpStream::connect(receiver.local_addr()).unwrap();
+    let mut batch = VecDeque::new();
     stream.write_all(b"SK").unwrap();
-    assert!(receiver.try_receive(4, 64).is_err());
+    assert!(receiver.try_receive_into(4, 64, &mut batch).is_err());
     stream.write_all(b"TC").unwrap();
     stream.write_all(&source.port().to_be_bytes()).unwrap();
     stream.write_all(b"\0\x05ab").unwrap();
-    assert!(receiver.try_receive(4, 64).is_err());
+    assert!(receiver.try_receive_into(4, 64, &mut batch).is_err());
     stream.write_all(b"cde\0\x01f").unwrap();
     let [first, second] = wait_for_tcp(&mut receiver, 2).try_into().unwrap();
     assert_eq!(
@@ -82,11 +84,12 @@ fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
         2
     );
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut batch = VecDeque::new();
     loop {
-        let _ = sender.try_receive(4, 64);
-        if let Ok(received) = receiver.try_receive(4, 64) {
-            assert_eq!(received[0].source, address);
-            assert_eq!(received[0].bytes, frame);
+        let _ = sender.try_receive_into(4, 64, &mut batch);
+        if receiver.try_receive_into(4, 64, &mut batch).is_ok() {
+            assert_eq!(batch[0].source, address);
+            assert_eq!(batch[0].bytes, frame);
             break;
         }
         assert!(
@@ -100,9 +103,10 @@ fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
 fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<ReceivedDatagram> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut frames = Vec::new();
+    let mut batch = VecDeque::new();
     while frames.len() < count {
-        match receiver.try_receive(count, usize::from(u16::MAX)) {
-            Ok(batch) => frames.extend(batch),
+        match receiver.try_receive_into(count, usize::from(u16::MAX), &mut batch) {
+            Ok(()) => frames.extend(batch.drain(..)),
             Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
             Err(error) => panic!("TCP receive failed: {error}"),
         }
@@ -137,7 +141,8 @@ fn simulated_network_controls_delivery_order_and_truncation() {
     network.deliver(pending[1].id).unwrap();
     network.deliver(pending[0].id).unwrap();
 
-    let datagrams = receiver.try_receive(2, 5).unwrap();
+    let mut datagrams = VecDeque::new();
+    receiver.try_receive_into(2, 5, &mut datagrams).unwrap();
     assert_eq!(datagrams[0].bytes.as_ref(), b"secon");
     assert!(datagrams[0].truncated);
     assert_eq!(datagrams[1].bytes.as_ref(), b"first");
@@ -167,8 +172,11 @@ fn simulated_multicast_fans_out_to_members() {
         .unwrap();
     network.deliver(network.pending()[0].id).unwrap();
 
-    let first_frame = first.try_receive(1, 64).unwrap().remove(0).bytes;
-    let second_frame = second.try_receive(1, 64).unwrap().remove(0).bytes;
+    let mut batch = VecDeque::new();
+    first.try_receive_into(1, 64, &mut batch).unwrap();
+    let first_frame = batch.pop_front().unwrap().bytes;
+    second.try_receive_into(1, 64, &mut batch).unwrap();
+    let second_frame = batch.pop_front().unwrap().bytes;
     assert_eq!(first_frame.as_ref(), b"append");
     assert_eq!(second_frame.as_ref(), b"append");
     assert_eq!(first_frame.as_ref().as_ptr(), append.as_ref().as_ptr());
@@ -226,10 +234,9 @@ fn duplicate_bind_preserves_the_original_endpoint() {
         }])
         .unwrap();
     network.deliver(network.pending()[0].id).unwrap();
-    assert_eq!(
-        original.try_receive(1, 64).unwrap()[0].bytes.as_ref(),
-        b"still-bound"
-    );
+    let mut batch = VecDeque::new();
+    original.try_receive_into(1, 64, &mut batch).unwrap();
+    assert_eq!(batch[0].bytes.as_ref(), b"still-bound");
 }
 
 #[test]
@@ -246,9 +253,10 @@ fn portable_udp_sends_and_receives_datagrams() {
         .unwrap();
 
     let started = Instant::now();
+    let mut datagrams = VecDeque::new();
     loop {
-        match receiver.try_receive(1, 64) {
-            Ok(datagrams) => {
+        match receiver.try_receive_into(1, 64, &mut datagrams) {
+            Ok(()) => {
                 assert_eq!(datagrams[0].bytes.as_ref(), b"portable");
                 break;
             }
@@ -290,12 +298,13 @@ fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
     for (receiver_index, receiver) in receivers.iter_mut().enumerate() {
         let started = Instant::now();
         let mut received = Vec::new();
+        let mut batch = VecDeque::new();
         let limit = [7, 35][receiver_index];
         while received.len() < 40 {
-            match receiver.try_receive(limit, 8) {
-                Ok(batch) => {
+            match receiver.try_receive_into(limit, 8, &mut batch) {
+                Ok(()) => {
                     assert!(batch.len() <= limit);
-                    received.extend(batch);
+                    received.extend(batch.drain(..));
                 }
                 Err(Error::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
                     thread::yield_now();
@@ -314,7 +323,7 @@ fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
                 &expected.as_ref()[..expected.len().min(8)]
             );
         }
-        let Err(Error::WouldBlock) = receiver.try_receive(limit, 8) else {
+        let Err(Error::WouldBlock) = receiver.try_receive_into(limit, 8, &mut batch) else {
             panic!("expected the receive queue to be empty");
         };
     }

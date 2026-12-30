@@ -82,23 +82,8 @@ pub trait DatagramTransport {
     /// datagram can be accepted immediately.
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error>;
 
-    /// Receives up to `max_datagrams` without blocking.
-    ///
-    /// # Errors
-    ///
-    /// Returns an I/O or configuration error, or [`Error::WouldBlock`] when no
-    /// datagram is available.
-    fn try_receive(
-        &mut self,
-        max_datagrams: usize,
-        max_datagram_bytes: usize,
-    ) -> Result<Vec<ReceivedDatagram>, Error> {
-        let mut received = VecDeque::new();
-        self.try_receive_into(max_datagrams, max_datagram_bytes, &mut received)?;
-        Ok(received.into())
-    }
-
-    /// Receives into a reusable batch, replacing its previous contents.
+    /// Receives up to `max_datagrams` without blocking, replacing the contents
+    /// of the caller's reusable batch.
     ///
     /// # Errors
     ///

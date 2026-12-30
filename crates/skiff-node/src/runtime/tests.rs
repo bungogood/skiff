@@ -139,9 +139,10 @@ fn executes_persistence_and_send_effects_through_shared_interfaces() {
         }
     );
 
-    // Keep the trait in the test path: the executable and simulator use it identically.
     let Err(skiff_transport::Error::WouldBlock) =
-        runtime.transport.try_receive(1, MAX_DATAGRAM_BYTES)
+        runtime
+            .transport
+            .try_receive_into(1, MAX_DATAGRAM_BYTES, &mut VecDeque::new())
     else {
         panic!("expected the empty transport to block");
     };

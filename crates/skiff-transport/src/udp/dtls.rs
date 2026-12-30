@@ -571,8 +571,9 @@ mod tests {
     }
 
     fn receive(node: &mut DtlsUdp) -> Vec<ReceivedDatagram> {
-        match node.try_receive(32, MAX_DATAGRAM_BYTES) {
-            Ok(received) => received,
+        let mut received = VecDeque::new();
+        match node.try_receive_into(32, MAX_DATAGRAM_BYTES, &mut received) {
+            Ok(()) => received.into(),
             Err(Error::WouldBlock) => Vec::new(),
             Err(error) => panic!("receive failed: {error}"),
         }
