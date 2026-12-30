@@ -248,7 +248,7 @@ enum ReceiverWork<S> {
 }
 
 pub(crate) struct Transfer<S> {
-    peers: BTreeMap<NodeId, SocketAddr>,
+    peers: Arc<BTreeMap<NodeId, SocketAddr>>,
     offers: Arc<Mutex<BTreeMap<NodeId, Offer>>>,
     sender: Option<JoinHandle<()>>,
     sender_stop: Arc<AtomicBool>,
@@ -262,7 +262,7 @@ impl<S: Send + 'static> Transfer<S> {
         config: &NodeConfig,
         settings: &SnapshotTransfer,
         application_id: &str,
-        storage: &FileStorage,
+        stager: Arc<SnapshotStager>,
         decode: SnapshotDecoder<S>,
     ) -> io::Result<Self> {
         let listener = SnapshotListener::bind(settings.bind)?;
@@ -279,14 +279,12 @@ impl<S: Send + 'static> Transfer<S> {
             .collect();
         let binding = snapshot_binding(config, application_id);
         let limits = snapshot_limits(settings.max_bytes.get(), binding.len())?;
-        let send_stager = storage.snapshot_stager()?;
-        let receive_stager = storage.snapshot_stager()?;
         let (work, requested) = mpsc::sync_channel(1);
         let (completed, results) = mpsc::sync_channel(1);
         let offers = Arc::new(Mutex::new(BTreeMap::new()));
         let sender_stop = Arc::new(AtomicBool::new(false));
         let mut transfer = Self {
-            peers,
+            peers: Arc::new(peers),
             offers,
             sender: None,
             sender_stop,
@@ -294,7 +292,8 @@ impl<S: Send + 'static> Transfer<S> {
             received: results,
             fetching: false,
         };
-        let send_peers = transfer.peers.clone();
+        let send_peers = Arc::clone(&transfer.peers);
+        let send_stager = Arc::clone(&stager);
         let send_binding = Arc::clone(&binding);
         let offers = Arc::clone(&transfer.offers);
         let stop = Arc::clone(&transfer.sender_stop);
@@ -335,7 +334,7 @@ impl<S: Send + 'static> Transfer<S> {
                                     limits,
                                 )?;
                                 let prepared = stage_download(
-                                    &receive_stager,
+                                    &stager,
                                     offer.position,
                                     reader,
                                     &binding,

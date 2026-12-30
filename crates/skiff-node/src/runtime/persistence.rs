@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -211,7 +212,7 @@ type Select<S> =
     fn(&mut S, PreparedSnapshot, SnapshotLog) -> Result<LogPosition, skiff_storage::Error>;
 
 struct SnapshotPersistence<S> {
-    stager: SnapshotStager,
+    stager: Arc<SnapshotStager>,
     select: Select<S>,
     compact_max_bytes: Option<u64>,
 }
@@ -226,7 +227,7 @@ struct SnapshotWorker {
 }
 
 impl SnapshotWorker {
-    fn spawn(stager: SnapshotStager, destination: CheckpointDestination) -> io::Result<Self> {
+    fn spawn(stager: Arc<SnapshotStager>, destination: CheckpointDestination) -> io::Result<Self> {
         let (stage, captured) = mpsc::sync_channel::<Checkpoint>(1);
         let worker = thread::Builder::new()
             .name("skiff-snapshot".into())
@@ -303,18 +304,14 @@ impl Writer {
         storage: FileStorage,
         limits: WriterLimits,
         group_delay: Duration,
-        snapshots_enabled: bool,
+        stager: Option<Arc<SnapshotStager>>,
         snapshot_max_bytes: Option<u64>,
     ) -> io::Result<Self> {
-        let checkpoint = if snapshots_enabled {
-            Some(SnapshotPersistence {
-                stager: storage.snapshot_stager()?,
-                select: FileStorage::select_snapshot,
-                compact_max_bytes: snapshot_max_bytes,
-            })
-        } else {
-            None
-        };
+        let checkpoint = stager.map(|stager| SnapshotPersistence {
+            stager,
+            select: FileStorage::select_snapshot,
+            compact_max_bytes: snapshot_max_bytes,
+        });
         Self::spawn_with_checkpoint(storage, limits, group_delay, checkpoint)
     }
 

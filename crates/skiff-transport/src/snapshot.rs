@@ -8,8 +8,8 @@ use bytes::{Buf, BufMut};
 use crc32c::{crc32c, crc32c_append};
 use skiff_core::{LogPosition, NodeId, Term};
 
-const REQUEST_MAGIC: &[u8; 4] = b"SKQ\x01";
-const RESPONSE_MAGIC: &[u8; 4] = b"SKS\x01";
+const REQUEST_MAGIC: [u8; 4] = *b"SKQ\x01";
+const RESPONSE_MAGIC: [u8; 4] = *b"SKS\x01";
 const REQUEST_BYTES: usize = 32;
 const RESPONSE_BYTES: usize = REQUEST_BYTES + size_of::<u64>();
 const COPY_BYTES: usize = 16 * 1024;
@@ -53,22 +53,24 @@ pub struct SnapshotRequest {
 }
 
 impl SnapshotRequest {
-    fn encode(self, mut fields: &mut [u8]) {
-        fields.put_u32(self.requester);
-        fields.put_u64(self.term);
-        fields.put_u64(self.position.index);
-        fields.put_u64(self.position.term);
+    fn encode(self, magic: [u8; 4], mut header: &mut [u8]) {
+        header.put_slice(&magic);
+        header.put_u32(self.requester);
+        header.put_u64(self.term);
+        header.put_u64(self.position.index);
+        header.put_u64(self.position.term);
     }
 
-    fn decode(mut fields: &[u8]) -> Self {
-        Self {
+    fn decode(header: &[u8], magic: [u8; 4]) -> Option<Self> {
+        let mut fields = header.strip_prefix(&magic)?;
+        Some(Self {
             requester: fields.get_u32(),
             term: fields.get_u64(),
             position: LogPosition {
                 index: fields.get_u64(),
                 term: fields.get_u64(),
             },
-        }
+        })
     }
 }
 
@@ -119,14 +121,12 @@ impl SnapshotListener {
         };
         let mut header = [0; REQUEST_BYTES];
         connection.read_exact(&mut header)?;
-        let (magic, fields) = header.split_at(REQUEST_MAGIC.len());
-        if magic != REQUEST_MAGIC {
-            return Err(invalid_data("invalid snapshot request header"));
-        }
+        let request = SnapshotRequest::decode(&header, REQUEST_MAGIC)
+            .ok_or_else(|| invalid_data("invalid snapshot request header"))?;
         Ok(Some(IncomingSnapshot {
             connection,
             peer,
-            request: SnapshotRequest::decode(fields),
+            request,
         }))
     }
 }
@@ -168,10 +168,8 @@ impl IncomingSnapshot {
             ));
         }
         let mut header = [0; RESPONSE_BYTES];
-        let (magic, fields) = header.split_at_mut(RESPONSE_MAGIC.len());
-        magic.copy_from_slice(RESPONSE_MAGIC);
-        let (request, mut length_field) = fields.split_at_mut(REQUEST_BYTES - REQUEST_MAGIC.len());
-        self.request.encode(request);
+        let (request, mut length_field) = header.split_at_mut(REQUEST_BYTES);
+        self.request.encode(RESPONSE_MAGIC, request);
         length_field.put_u64(length);
         self.connection.write_all(&header)?;
 
@@ -193,15 +191,13 @@ impl IncomingSnapshot {
                 Err(error) => return Err(error),
             }
         }
-        loop {
-            self.connection.timeout()?;
-            match source.read(&mut buffer[..1]) {
-                Ok(0) => break,
-                Ok(_) => return Err(invalid_data("snapshot source exceeds advertised length")),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
+        expect_eof(
+            |extra| {
+                self.connection.timeout()?;
+                source.read(extra)
+            },
+            "snapshot source exceeds advertised length",
+        )?;
         self.connection.write_all(&checksum.to_be_bytes())?;
         self.connection.stream.shutdown(Shutdown::Write)
     }
@@ -229,16 +225,13 @@ pub fn request_snapshot(
     };
 
     let mut header = [0; REQUEST_BYTES];
-    let (magic, fields) = header.split_at_mut(REQUEST_MAGIC.len());
-    magic.copy_from_slice(REQUEST_MAGIC);
-    request.encode(fields);
+    request.encode(REQUEST_MAGIC, &mut header);
     connection.write_all(&header)?;
 
     let mut response = [0; RESPONSE_BYTES];
     connection.read_exact(&mut response)?;
-    let (magic, fields) = response.split_at(RESPONSE_MAGIC.len());
-    let (request_fields, mut length_field) = fields.split_at(REQUEST_BYTES - REQUEST_MAGIC.len());
-    if magic != RESPONSE_MAGIC || SnapshotRequest::decode(request_fields) != request {
+    let (request_fields, mut length_field) = response.split_at(REQUEST_BYTES);
+    if SnapshotRequest::decode(request_fields, RESPONSE_MAGIC) != Some(request) {
         return Err(invalid_data("snapshot response does not match the request"));
     }
     let length = length_field.get_u64();
@@ -280,7 +273,10 @@ impl SnapshotReader {
         if u32::from_be_bytes(trailer) != self.checksum {
             return Err(invalid_data("snapshot checksum mismatch"));
         }
-        self.connection.expect_eof()
+        expect_eof(
+            |extra| self.connection.read(extra),
+            "unexpected bytes after snapshot frame",
+        )
     }
 }
 
@@ -315,18 +311,6 @@ impl Connection {
         }
         Ok(self.limits.io_timeout.min(remaining))
     }
-
-    fn expect_eof(&mut self) -> io::Result<()> {
-        let mut extra = [0; 1];
-        loop {
-            match self.read(&mut extra) {
-                Ok(0) => return Ok(()),
-                Ok(_) => return Err(invalid_data("unexpected bytes after snapshot frame")),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
 }
 
 impl Read for Connection {
@@ -349,6 +333,21 @@ impl Write for Connection {
 
 fn bounded_len(remaining: u64, capacity: usize) -> usize {
     capacity.min(usize::try_from(remaining).unwrap_or(usize::MAX))
+}
+
+fn expect_eof(
+    mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    trailing_bytes: &'static str,
+) -> io::Result<()> {
+    let mut extra = [0; 1];
+    loop {
+        match read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(invalid_data(trailing_bytes)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
@@ -448,8 +447,7 @@ mod tests {
 
     fn response(request: SnapshotRequest, length: u64, body: &[u8]) -> Vec<u8> {
         let mut frame = vec![0; RESPONSE_BYTES];
-        frame[..4].copy_from_slice(RESPONSE_MAGIC);
-        request.encode(&mut frame[4..REQUEST_BYTES]);
+        request.encode(RESPONSE_MAGIC, &mut frame[..REQUEST_BYTES]);
         frame[REQUEST_BYTES..].copy_from_slice(&length.to_be_bytes());
         frame.extend_from_slice(body);
         let checksum = crc32c(&frame);
@@ -542,8 +540,7 @@ mod tests {
             ..LIMITS
         };
         let mut request = [0; REQUEST_BYTES];
-        request[..4].copy_from_slice(REQUEST_MAGIC);
-        REQUEST.encode(&mut request[4..]);
+        REQUEST.encode(REQUEST_MAGIC, &mut request);
         client.write_all(&request).unwrap();
         let incoming = accept(&listener, limits).unwrap();
         socket2::SockRef::from(&incoming.connection.stream)

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use skiff_core::{Entry, LogIndex, Node};
@@ -38,20 +39,30 @@ pub(super) fn open<A: Application>(
         return Err("voter with a compacted WAL requires snapshot transfer configuration".into());
     }
     let application = prepare(&storage, node.applied_index())?;
-    let decoder = application.snapshot_decoder();
-    let transfer = config
-        .snapshot_transfer
-        .as_ref()
-        .map(|settings| {
-            let decode = decoder.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "snapshot transfer requires a snapshot-capable state machine",
+    let settings = config.snapshot_transfer.as_ref();
+    let (stager, transfer) = if let Some(decode) = application.snapshot_decoder() {
+        let stager = Arc::new(storage.snapshot_stager()?);
+        let transfer = settings
+            .map(|settings| {
+                Transfer::spawn(
+                    config,
+                    settings,
+                    application_id,
+                    Arc::clone(&stager),
+                    decode,
                 )
-            })?;
-            Transfer::spawn(config, settings, application_id, &storage, decode)
-        })
-        .transpose()?;
+            })
+            .transpose()?;
+        (Some(stager), transfer)
+    } else if settings.is_none() {
+        (None, None)
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "snapshot transfer requires a snapshot-capable state machine",
+        )
+        .into());
+    };
     let read = storage.retained_reader();
     let writer = Writer::spawn_file(
         storage,
@@ -60,11 +71,8 @@ pub(super) fn open<A: Application>(
             group_bytes: config.performance.wal_group_bytes.get(),
         },
         Duration::from_micros(config.performance.wal_group_delay_us),
-        decoder.is_some(),
-        config
-            .snapshot_transfer
-            .as_ref()
-            .map(|settings| settings.max_bytes.get()),
+        stager,
+        settings.map(|settings| settings.max_bytes.get()),
     )?;
     let node = node
         .with_cold_append_reads(
