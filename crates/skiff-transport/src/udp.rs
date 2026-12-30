@@ -164,7 +164,7 @@ impl DatagramTransport for UdpTransport {
         Ok(sent)
     }
 
-    fn try_receive_into(
+    fn try_receive(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,

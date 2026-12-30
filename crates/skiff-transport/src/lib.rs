@@ -72,7 +72,10 @@ pub struct ReceivedDatagram {
     pub truncated: bool,
 }
 
-/// A nonblocking, message-oriented transport.
+/// A nonblocking transport for complete Skiff frames.
+///
+/// A stream adapter handles its own framing. The interface does not guarantee
+/// delivery or ordering; Raft handles missing or reordered frames.
 pub trait DatagramTransport {
     /// Attempts to send an ordered prefix of the supplied datagrams.
     ///
@@ -89,7 +92,7 @@ pub trait DatagramTransport {
     ///
     /// Returns an I/O or configuration error, or [`Error::WouldBlock`] when no
     /// datagram is available.
-    fn try_receive_into(
+    fn try_receive(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,
@@ -102,13 +105,13 @@ impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
         (**self).try_send(datagrams)
     }
 
-    fn try_receive_into(
+    fn try_receive(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error> {
-        (**self).try_receive_into(max_datagrams, max_datagram_bytes, received)
+        (**self).try_receive(max_datagrams, max_datagram_bytes, received)
     }
 }
 

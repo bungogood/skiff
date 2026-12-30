@@ -135,7 +135,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_inbound(&mut self) -> Result<(), RuntimeError> {
-        match self.transport.try_receive_into(
+        match self.transport.try_receive(
             RECEIVE_BATCH,
             MAX_DATAGRAM_BYTES,
             &mut self.inbound.datagrams,

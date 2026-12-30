@@ -172,7 +172,7 @@ impl DatagramTransport for TcpTransport {
         Ok(accepted)
     }
 
-    fn try_receive_into(
+    fn try_receive(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,

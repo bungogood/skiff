@@ -174,7 +174,7 @@ fn tls_rejects_a_ca_valid_certificate_for_the_wrong_endpoint() {
 
 fn receive(transport: &mut TcpTransport, peer: SocketAddr) -> Vec<Frame> {
     let mut frames = VecDeque::new();
-    match transport.try_receive_into(4, usize::from(u16::MAX), &mut frames) {
+    match transport.try_receive(4, usize::from(u16::MAX), &mut frames) {
         Ok(()) => frames
             .into_iter()
             .map(|frame| {

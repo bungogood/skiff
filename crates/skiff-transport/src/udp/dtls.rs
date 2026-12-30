@@ -238,7 +238,7 @@ impl DatagramTransport for DtlsUdp {
         Ok(sent)
     }
 
-    fn try_receive_into(
+    fn try_receive(
         &mut self,
         max_datagrams: usize,
         max_datagram_bytes: usize,
@@ -252,7 +252,7 @@ impl DatagramTransport for DtlsUdp {
             cipher.observe_clock(security::clock()?);
         }
         self.udp
-            .try_receive_into(max_datagrams, MAX_DATAGRAM_BYTES, &mut self.inbound)?;
+            .try_receive(max_datagrams, MAX_DATAGRAM_BYTES, &mut self.inbound)?;
         for mut packet in self.inbound.drain(..) {
             if packet.truncated {
                 continue;
@@ -572,7 +572,7 @@ mod tests {
 
     fn receive(node: &mut DtlsUdp) -> Vec<ReceivedDatagram> {
         let mut received = VecDeque::new();
-        match node.try_receive_into(32, MAX_DATAGRAM_BYTES, &mut received) {
+        match node.try_receive(32, MAX_DATAGRAM_BYTES, &mut received) {
             Ok(()) => received.into(),
             Err(Error::WouldBlock) => Vec::new(),
             Err(error) => panic!("receive failed: {error}"),
