@@ -29,9 +29,7 @@ pub(super) fn record_bytes(command_len: usize) -> usize {
 
 fn write_bytes(write: &Write) -> usize {
     match write {
-        Write::Append(_, entry) | Write::ReplaceSuffix(_, entry) => {
-            record_bytes(entry.command.len())
-        }
+        Write::ReplaceSuffix(_, entry) => record_bytes(entry.command.len()),
         Write::HardState(_) => 0,
     }
 }
@@ -109,6 +107,17 @@ impl Completion {
 pub(crate) trait Persistence {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError>;
 
+    fn append(
+        &mut self,
+        revision: LogRevision,
+        entries: &[Entry],
+    ) -> Result<Option<Completion>, RuntimeError>;
+
+    /// Bytes that may be admitted before the final maximum-record reserve.
+    fn append_headroom(&self) -> usize {
+        usize::MAX
+    }
+
     fn submit_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), RuntimeError> {
         Err(unsupported_checkpoint(checkpoint))
     }
@@ -168,6 +177,18 @@ pub(crate) trait Persistence {
 impl<S: Storage> Persistence for S {
     fn submit(&mut self, write: Write) -> Result<Option<Completion>, RuntimeError> {
         persist_one(self, write).map(Some)
+    }
+
+    fn append(
+        &mut self,
+        revision: LogRevision,
+        entries: &[Entry],
+    ) -> Result<Option<Completion>, RuntimeError> {
+        let bytes = entries
+            .iter()
+            .map(|entry| record_bytes(entry.command.len()))
+            .sum();
+        persist_appends(self, revision, entries, bytes).map(Some)
     }
 }
 
@@ -519,12 +540,34 @@ impl Persistence for Writer {
                 "storage writer blocked: {reason}"
             )));
         }
-        let barrier = write.is_barrier();
         let bytes = write_bytes(&write);
-        if let Write::Append(revision, entry) = write {
-            if revision != self.staged.revision
-                || bytes > self.group_bytes.saturating_sub(self.staged.bytes)
-            {
+        self.flush()?;
+        self.send(Request::Barrier(write))?;
+        self.pending += 1;
+        self.pending_bytes += bytes;
+        self.barrier = true;
+        Ok(None)
+    }
+
+    fn append(
+        &mut self,
+        revision: LogRevision,
+        entries: &[Entry],
+    ) -> Result<Option<Completion>, RuntimeError> {
+        let bytes = entries
+            .iter()
+            .map(|entry| record_bytes(entry.command.len()))
+            .sum::<usize>();
+        if !self.ready() || bytes > self.append_headroom() + max_wal_record_bytes() {
+            return Err(RuntimeError::new("append exceeds available WAL credit"));
+        }
+        if revision != self.staged.revision {
+            self.flush()?;
+            self.staged.revision = revision;
+        }
+        for entry in entries {
+            let bytes = record_bytes(entry.command.len());
+            if bytes > self.group_bytes.saturating_sub(self.staged.bytes) {
                 self.flush()?;
             }
             if self.staged.entries.capacity() == 0
@@ -532,20 +575,19 @@ impl Persistence for Writer {
             {
                 self.staged.entries = spare;
             }
-            self.staged.revision = revision;
-            self.staged.entries.push(entry);
+            self.staged.entries.push(entry.clone());
             self.staged.bytes += bytes;
             if self.staged.bytes >= self.group_bytes {
                 self.flush()?;
             }
-        } else {
-            self.flush()?;
-            self.send(Request::Barrier(write))?;
         }
-        self.pending += 1;
+        self.pending += entries.len();
         self.pending_bytes += bytes;
-        self.barrier = barrier;
         Ok(None)
+    }
+
+    fn append_headroom(&self) -> usize {
+        self.byte_headroom_limit.saturating_sub(self.pending_bytes)
     }
 
     fn submit_checkpoint(&mut self, checkpoint: Checkpoint) -> Result<(), RuntimeError> {
@@ -670,9 +712,6 @@ fn persist_one(storage: &mut impl Storage, write: Write) -> Result<Completion, R
                 .map_err(|error| RuntimeError::caused_by("hard-state persistence", error))?;
             Event::HardStatePersisted(state)
         }
-        Write::Append(revision, entry) => {
-            return persist_appends(storage, revision, std::slice::from_ref(&entry), bytes);
-        }
         Write::ReplaceSuffix(revision, entry) => {
             storage
                 .replace_log_suffix(&entry)
@@ -736,21 +775,14 @@ mod tests {
         .unwrap();
         // Aligned WAL sizes are 72, 32, 48, and 32. The first sync should take
         // the first two records even though the last three are flushed together.
-        for (index, length) in [(1, 33), (2, 0), (3, 16), (4, 0)] {
-            writer
-                .submit(Write::Append(
-                    LogRevision::INITIAL,
-                    Entry {
-                        index,
-                        term: 1,
-                        command: vec![0; length].into(),
-                    },
-                ))
-                .unwrap();
-            if index == 1 {
-                writer.flush().unwrap();
-            }
-        }
+        let entries = [(1, 33), (2, 0), (3, 16), (4, 0)].map(|(index, length)| Entry {
+            index,
+            term: 1,
+            command: vec![0; length].into(),
+        });
+        writer.append(LogRevision::INITIAL, &entries[..1]).unwrap();
+        writer.flush().unwrap();
+        writer.append(LogRevision::INITIAL, &entries[1..]).unwrap();
         assert_eq!(writer.pending_bytes(), 184);
         assert!(!writer.ready());
         let completion = writer.poll(Duration::from_secs(5)).unwrap().unwrap();
@@ -794,22 +826,17 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        let append = |index| {
-            Write::Append(
-                LogRevision::INITIAL,
-                Entry {
-                    index,
-                    term: 1,
-                    command: Bytes::new(),
-                },
-            )
+        let entry = |index| Entry {
+            index,
+            term: 1,
+            command: Bytes::new(),
         };
         writer.staged.entries.reserve(23);
         let capacity = writer.staged.entries.capacity();
-        writer.submit(append(1)).unwrap();
+        writer.append(LogRevision::INITIAL, &[entry(1)]).unwrap();
         writer.poll(Duration::from_secs(5)).unwrap().unwrap();
 
-        writer.submit(append(2)).unwrap();
+        writer.append(LogRevision::INITIAL, &[entry(2)]).unwrap();
         assert_eq!(writer.staged.entries.capacity(), capacity);
         writer.finish().unwrap();
     }
@@ -827,14 +854,14 @@ mod tests {
         .unwrap();
         for index in 1..=2 {
             writer
-                .submit(Write::Append(
+                .append(
                     LogRevision::INITIAL,
-                    Entry {
+                    &[Entry {
                         index,
                         term: 1,
                         command: Bytes::new(),
-                    },
-                ))
+                    }],
+                )
                 .unwrap();
             writer.flush().unwrap();
         }

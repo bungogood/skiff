@@ -48,9 +48,11 @@ Wire v13 requires freshly bootstrapped voter directories.
      through the shared outbound path.
    - [x] Replace per-entry send effects with bounded append ranges. Encode
      hot slices and completed cold reads directly into wire packets.
-   - [ ] Reduce receiver-side per-entry work. Keep planned, transport-accepted,
-     received, and durable progress distinct. Separate TCP queue drops from
-     socket writes in metrics.
+   - [x] Persist contiguous new entries from a received frame as one Raft
+     range. Pause at WAL credit and receive-work limits.
+   - [ ] Reduce per-entry work on replayed, archived, and reordered input.
+     Keep planned, transport-accepted, received, and durable progress
+     distinct. Separate TCP queue drops from socket writes in metrics.
 4. **Multicast recovery and readiness.**
    - [ ] Support online installation and WAL reclamation on the multicast
      profile. Publish restart time against log size and test crash boundaries.

@@ -41,12 +41,23 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         .request_prefix(first, through)?;
                 }
                 Effect::Persist(write) => {
-                    if write.is_barrier()
-                        && let Some(reply) = receive_reply.as_deref_mut()
-                    {
+                    if let Some(reply) = receive_reply.as_deref_mut() {
                         self.flush_append_reply(reply)?;
                     }
                     if let Some(completion) = self.storage.submit(write)? {
+                        self.step(completion.report(&self.telemetry));
+                    }
+                }
+                Effect::PersistAppends {
+                    revision,
+                    after,
+                    through,
+                } => {
+                    let entries = self
+                        .node
+                        .hot_entries(after, through)
+                        .expect("staged appends remain hot");
+                    if let Some(completion) = self.storage.append(revision, entries)? {
                         self.step(completion.report(&self.telemetry));
                     }
                 }

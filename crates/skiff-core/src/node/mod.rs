@@ -209,6 +209,18 @@ impl Node {
 
     /// Append this step's effects to a caller-owned queue.
     pub fn step_into(&mut self, event: Event, effects: &mut VecDeque<Effect>) {
+        self.step_with_appends(event, &mut core::iter::empty(), effects);
+    }
+
+    /// Step an event, optionally taking more entries from the same append
+    /// packet when its first entry extends the log. The iterator must stop
+    /// at the caller's persistence and work limits.
+    pub fn step_with_appends(
+        &mut self,
+        event: Event,
+        rest: &mut dyn Iterator<Item = Entry>,
+        effects: &mut VecDeque<Effect>,
+    ) {
         let start = effects.len();
         if self.check_history(start, effects) {
             return;
@@ -232,7 +244,7 @@ impl Node {
             (None, Event::HeartbeatTimeout) => self.heartbeat_timeout(effects),
             (None, Event::ReportAppendProgress) => self.report_append_progress(effects),
             (None, Event::FlushRepairs) => self.flush_append_repairs(effects),
-            (None, Event::Received { from, message }) => self.receive(from, message, effects),
+            (None, Event::Received { from, message }) => self.receive(from, message, rest, effects),
             (None, Event::LogSubmitted { revision, through }) => {
                 self.log_submitted(revision, through, effects);
             }
@@ -253,7 +265,13 @@ impl Node {
         }
     }
 
-    fn receive(&mut self, from: NodeId, message: Message, effects: &mut VecDeque<Effect>) {
+    fn receive(
+        &mut self,
+        from: NodeId,
+        message: Message,
+        rest: &mut dyn Iterator<Item = Entry>,
+        effects: &mut VecDeque<Effect>,
+    ) {
         if from == self.id || !self.voters.contains(&from) {
             return;
         }
@@ -267,7 +285,7 @@ impl Node {
                 self.handle_vote_response(from, term, granted, effects);
             }
             message @ Message::AppendEntries { term, .. } => {
-                self.append_entries(from, term, message, effects);
+                self.append_entries(from, term, message, rest, effects);
             }
             Message::AppendResponse {
                 term,

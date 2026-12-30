@@ -149,7 +149,11 @@ fn follower_never_acknowledges_before_durability() {
         effects,
         [
             Effect::ResetTimer(Timer::Election),
-            Effect::Persist(Write::Append(LogRevision::INITIAL, entry(1))),
+            Effect::PersistAppends {
+                revision: LogRevision::INITIAL,
+                after: 0,
+                through: 1
+            },
         ]
     );
 
@@ -160,15 +164,28 @@ fn follower_never_acknowledges_before_durability() {
 #[test]
 fn in_order_appends_commit_only_through_the_completed_prefix() {
     let mut node = follower();
-    for index in 1..=4 {
-        assert_eq!(
-            receive(&mut node, append(Some(entry(index)), 4)),
-            [
-                Effect::ResetTimer(Timer::Election),
-                Effect::Persist(Write::Append(LogRevision::INITIAL, entry(index))),
-            ]
-        );
-    }
+    receive(&mut node, append(None, 0));
+    let mut effects = VecDeque::new();
+    node.step_with_appends(
+        Event::Received {
+            from: 1,
+            message: append(Some(entry(1)), 4),
+        },
+        &mut (2..=4).map(entry),
+        &mut effects,
+    );
+    assert_eq!(
+        effects,
+        [
+            Effect::ResetTimer(Timer::Election),
+            Effect::PersistAppends {
+                revision: LogRevision::INITIAL,
+                after: 0,
+                through: 4
+            },
+        ]
+    );
+    assert!(node.log().iter().cloned().eq((1..=4).map(entry)));
     assert_eq!(node.commit_index(), 0);
     for through in [2, 4] {
         let effects = node.step(initial_durable(through));
@@ -240,7 +257,12 @@ fn conflicting_durable_suffix_requires_its_own_completion() {
         ..entry(3)
     };
     let effects = append_from_new_leader(&mut node, new_tail.clone(), 2);
-    assert!(effects.contains(&Effect::Persist(Write::Append(revision, new_tail))));
+    assert!(effects.contains(&Effect::PersistAppends {
+        revision,
+        after: 2,
+        through: 3
+    }));
+    assert_eq!(node.log().last(), Some(&new_tail));
     assert_eq!(node.step(initial_durable(3)), [] as [Effect; 0]);
     assert_eq!(node.durable_index(), 2);
     assert_eq!(
@@ -465,10 +487,11 @@ fn duplicate_before_durability_does_not_duplicate_pending_ack() {
     let mut node = follower();
     let request = append(Some(entry(1)), 0);
     assert!(
-        receive(&mut node, request.clone()).contains(&Effect::Persist(Write::Append(
-            LogRevision::INITIAL,
-            entry(1)
-        )))
+        receive(&mut node, request.clone()).contains(&Effect::PersistAppends {
+            revision: LogRevision::INITIAL,
+            after: 0,
+            through: 1,
+        })
     );
     assert_eq!(
         receive(&mut node, request),
@@ -494,3 +517,4 @@ fn application_completion_cannot_move_backwards() {
     node.step(Event::ApplicationCompleted(1));
     node.step(Event::ApplicationCompleted(0));
 }
+use std::collections::VecDeque;

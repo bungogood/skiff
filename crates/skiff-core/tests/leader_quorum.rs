@@ -170,6 +170,7 @@ fn duplicate_acks_and_receipts_cannot_replace_a_distinct_durable_voter() {
     let (revision, entry) = node
         .propose(Bytes::from_static(b"one durable prefix"))
         .unwrap();
+    let entry = entry.position();
     node.step(Event::LogDurable {
         revision,
         through: entry.index,

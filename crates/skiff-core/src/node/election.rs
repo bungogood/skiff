@@ -166,7 +166,7 @@ impl Node {
             }
             AfterHardStatePersisted::Append { leader, message } => {
                 self.role = RoleState::Follower(None);
-                self.accept_append(leader, message, effects);
+                self.accept_append(leader, message, &mut core::iter::empty(), effects);
             }
             AfterHardStatePersisted::StepDown => {
                 self.role = RoleState::Follower(None);

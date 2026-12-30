@@ -463,32 +463,38 @@ impl AppendMessages {
     pub fn is_empty(&self) -> bool {
         self.payload.is_empty()
     }
+
+    /// Read the next entry directly when its predecessor has already matched.
+    pub fn next_entry(&mut self) -> Option<Entry> {
+        if self.is_empty() {
+            return None;
+        }
+        let len = usize::from(self.payload.get_u16());
+        let index = self.previous.index + 1;
+        self.previous = LogPosition {
+            index,
+            term: self.entry_term,
+        };
+        Some(Entry {
+            index,
+            term: self.entry_term,
+            command: self.payload.split_to(len),
+        })
+    }
 }
 
 impl Iterator for AppendMessages {
     type Item = Message;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.is_empty() {
-            return None;
-        }
-        let len = usize::from(self.payload.get_u16());
-        let index = self.previous.index + 1;
-        let message = Message::AppendEntries {
+        let previous = self.previous;
+        let entry = self.next_entry()?;
+        Some(Message::AppendEntries {
             term: self.term,
-            prev_log_index: self.previous.index,
-            prev_log_term: self.previous.term,
+            prev_log_index: previous.index,
+            prev_log_term: previous.term,
             leader_commit: self.leader_commit,
-            entry: Some(Entry {
-                index,
-                term: self.entry_term,
-                command: self.payload.split_to(len),
-            }),
-        };
-        self.previous = LogPosition {
-            index,
-            term: self.entry_term,
-        };
-        Some(message)
+            entry: Some(entry),
+        })
     }
 }

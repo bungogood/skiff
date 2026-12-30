@@ -35,7 +35,7 @@ pub(super) struct LogState {
 }
 
 impl LogState {
-    pub(super) fn push(&mut self, entry: Entry) {
+    pub(super) fn push(&mut self, entry: Entry) -> &Entry {
         let end = self
             .byte_ends
             .last()
@@ -44,6 +44,7 @@ impl LogState {
             + entry.replication_bytes();
         self.byte_ends.push(end);
         self.entries.push(entry);
+        self.entries.last().expect("entry was pushed")
     }
 
     fn hot_offset(&self, index: LogIndex) -> Option<usize> {

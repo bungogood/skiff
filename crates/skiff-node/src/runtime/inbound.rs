@@ -4,6 +4,7 @@ use skiff_core::{Event, Message, NodeId};
 use skiff_transport::protocol::{self, AppendMessages};
 use skiff_transport::{DatagramTransport, Frame, ReceivedDatagram};
 
+use super::persistence::record_bytes;
 use super::{Application, Persistence, Runtime, RuntimeError};
 
 pub(super) const RECEIVE_BATCH: usize = 64;
@@ -49,15 +50,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.queue_effects(Some(&mut reply))?;
                 continue;
             }
-            if append_ready && let Some((from, tail)) = &mut self.inbound.appends {
-                let from = *from;
+            if append_ready && let Some((from, mut tail)) = self.inbound.appends.take() {
                 let message = tail.next().expect("saved tail is nonempty");
-                if tail.is_empty() {
-                    self.inbound.appends = None;
-                }
                 processed += 1;
                 saw_append = true;
-                self.receive_message(from, message, &mut reply)?;
+                self.receive_message(from, message, Some(&mut tail), &mut processed, &mut reply)?;
+                self.inbound.appends = (!tail.is_empty()).then_some((from, tail));
                 continue;
             }
             let deferred = if append_ready {
@@ -87,7 +85,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 }
                 continue;
             }
-            let Some((message, tail)) = self.decode_inbound(datagram.bytes) else {
+            let Some((message, mut tail)) = self.decode_inbound(datagram.bytes) else {
                 continue;
             };
             if let Message::AppendEntries { .. } = message {
@@ -96,7 +94,8 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             if let Message::AppendGap { .. } = message {
                 saw_gap = true;
             }
-            let admitted = self.receive_message(from, message, &mut reply)?;
+            let admitted =
+                self.receive_message(from, message, tail.as_mut(), &mut processed, &mut reply)?;
             let preempts = admitted && blocked_append_term.is_some();
             if preempts {
                 // The term write has priority. Its validated tail can replace
@@ -104,7 +103,9 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 self.inbound.deferred_appends.clear();
             }
             if append_ready || preempts {
-                self.inbound.appends = tail.map(|tail| (from, tail));
+                self.inbound.appends = tail
+                    .filter(|tail| !tail.is_empty())
+                    .map(|tail| (from, tail));
             }
         }
         self.storage.flush()?;
@@ -155,17 +156,52 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         &mut self,
         from: NodeId,
         message: Message,
+        mut tail: Option<&mut AppendMessages>,
+        processed: &mut usize,
         reply: &mut Option<AppendReply>,
     ) -> Result<bool, RuntimeError> {
+        let serving_term = self.serving_term();
+        let mut accepts = |entry: &skiff_core::Entry| {
+            let accepted = self.application.accepts(&entry.command);
+            if !accepted {
+                self.telemetry.rejected_input("invalid_append_payload", 1);
+            }
+            accepted
+        };
+        let mut headroom = None;
         if let Message::AppendEntries {
             entry: Some(entry), ..
         } = &message
-            && !self.application.accepts(&entry.command)
         {
-            self.telemetry.rejected_input("invalid_append_payload", 1);
-            return Ok(false);
+            if !accepts(entry) {
+                return Ok(false);
+            }
+            if tail.is_some() && self.storage.ready() {
+                headroom = self
+                    .storage
+                    .append_headroom()
+                    .checked_sub(record_bytes(entry.command.len()));
+            }
         }
-        self.step(Event::Received { from, message });
+        let mut rest = std::iter::from_fn(|| {
+            let available = headroom?;
+            if *processed == RECEIVE_WORK {
+                return None;
+            }
+            let entry = tail.as_mut()?.next_entry()?;
+            *processed += 1;
+            if !accepts(&entry) {
+                return None;
+            }
+            headroom = available.checked_sub(record_bytes(entry.command.len()));
+            Some(entry)
+        });
+        self.node.step_with_appends(
+            Event::Received { from, message },
+            &mut rest,
+            &mut self.effects,
+        );
+        self.after_step(serving_term);
         self.queue_effects(Some(reply))?;
         Ok(true)
     }

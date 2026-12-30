@@ -344,13 +344,6 @@ impl FollowerProgress {
         })
     }
 
-    fn stage_new_entry(&mut self, log: &mut LogState, entry: &Entry, leader_commit: LogIndex) {
-        // An entry beyond the accepted tail cannot already be durable.
-        debug_assert!(entry.index > log.durable_index);
-        self.note_match(entry.index, leader_commit);
-        log.push(entry.clone());
-    }
-
     fn defer_append(&mut self, append: DeferredAppend) {
         let bytes = append.entry.command.len();
         if self.reordered.len() < usize::from(MAX_REORDER_ENTRIES)
@@ -406,6 +399,7 @@ impl Node {
         leader: NodeId,
         term: Term,
         message: Message,
+        rest: &mut dyn Iterator<Item = Entry>,
         effects: &mut VecDeque<Effect>,
     ) {
         if term == 0 || term < self.hard_state.current_term {
@@ -422,7 +416,7 @@ impl Node {
                 effects,
             );
         }
-        self.accept_append(leader, message, effects);
+        self.accept_append(leader, message, rest, effects);
     }
 
     /// Whether an archived follower prefix read is outstanding.
@@ -478,6 +472,7 @@ impl Node {
             read.leader,
             read.message,
             Some((first_byte_end, &entries)),
+            &mut core::iter::empty(),
             effects,
         );
         self.check_history(start, effects);
@@ -487,6 +482,7 @@ impl Node {
         &mut self,
         leader: NodeId,
         mut message: Message,
+        rest: &mut dyn Iterator<Item = Entry>,
         effects: &mut VecDeque<Effect>,
     ) {
         let Message::AppendEntries {
@@ -560,7 +556,7 @@ impl Node {
             }
             return;
         }
-        self.check_append(leader, message, None, effects);
+        self.check_append(leader, message, None, rest, effects);
     }
 
     fn check_append(
@@ -568,6 +564,7 @@ impl Node {
         leader: NodeId,
         message: Message,
         archived: Option<(u64, &[Entry])>,
+        rest: &mut dyn Iterator<Item = Entry>,
         effects: &mut VecDeque<Effect>,
     ) {
         let Message::AppendEntries {
@@ -648,12 +645,50 @@ impl Node {
             // previous request or repair was lost.
             progress.reported_gap = 0;
         }
-        self.finish_append(
-            through,
-            leader_commit,
-            entry.filter(|entry| entry.index > last),
-            effects,
-        );
+        if let Some(first) = entry.filter(|entry| entry.index > last) {
+            self.stage_appends(first, leader_commit, rest, effects);
+        } else {
+            self.finish_append(through, leader_commit, effects);
+        }
+    }
+
+    fn stage_appends(
+        &mut self,
+        first: Entry,
+        leader_commit: LogIndex,
+        rest: &mut dyn Iterator<Item = Entry>,
+        effects: &mut VecDeque<Effect>,
+    ) {
+        let RoleState::Follower(Some(progress)) = &mut self.role else {
+            unreachable!("append accepted without an active leader");
+        };
+        let after = first.index - 1;
+        let mut last = first.position();
+        self.log.push(first);
+        // Let the normal receive loop check buffered entries as soon as their
+        // predecessor arrives, before taking more from the current frame.
+        while last.index - after < MAX_APPEND_RANGE_ENTRIES
+            && let Some(next) = last.index.checked_add(1)
+            && progress
+                .reordered
+                .first_key_value()
+                .is_none_or(|(&index, _)| index > next)
+            && let Some(entry) = rest.next()
+            && entry.index == next
+            && entry.term == last.term
+        {
+            last = entry.position();
+            self.log.push(entry);
+        }
+        progress.note_match(last.index, leader_commit);
+        effects.extend([
+            Effect::ResetTimer(Timer::Election),
+            Effect::PersistAppends {
+                revision: self.log.revision,
+                after,
+                through: last.index,
+            },
+        ]);
     }
 
     fn observe_ahead(&mut self, last: LogIndex, append: DeferredAppend) {
@@ -741,6 +776,7 @@ impl Node {
                 leader_commit: append.leader_commit,
                 entry: Some(append.entry),
             },
+            &mut core::iter::empty(),
             effects,
         );
         self.check_history(start, effects);
@@ -771,14 +807,13 @@ impl Node {
             unreachable!("suffix replaced without an active leader");
         };
         self.follow(progress.matched.leader);
-        self.finish_append(index, pending.leader_commit, None, effects);
+        self.finish_append(index, pending.leader_commit, effects);
     }
 
     fn finish_append(
         &mut self,
         through: LogIndex,
         leader_commit: LogIndex,
-        new_entry: Option<Entry>,
         effects: &mut VecDeque<Effect>,
     ) {
         let context = self.ack_context();
@@ -786,11 +821,6 @@ impl Node {
             unreachable!("append accepted without an active leader");
         };
         effects.push_back(Effect::ResetTimer(Timer::Election));
-        if let Some(entry) = new_entry {
-            progress.stage_new_entry(&mut self.log, &entry, leader_commit);
-            effects.push_back(Effect::Persist(Write::Append(self.log.revision, entry)));
-            return;
-        }
         progress.note_match(through, leader_commit);
         let matched = MatchedAppend {
             through,
@@ -1022,7 +1052,7 @@ impl Node {
             let matched = progress.matched.through;
             let requested = progress.requested_commit;
             if matched >= self.log.anchor.position.index {
-                self.finish_append(matched, requested, None, effects);
+                self.finish_append(matched, requested, effects);
             }
             self.report_append_progress(effects);
         }
@@ -1125,13 +1155,13 @@ impl Node {
         }
     }
 
-    /// Admit a local proposal and return the write required to persist it.
+    /// Admit a local proposal and borrow the staged entry for persistence.
     ///
     /// # Errors
     ///
     /// Returns the command if the caller should retry it or forward it to a
     /// leader. A completely exhausted log index is a terminal failure.
-    pub fn propose(&mut self, command: Bytes) -> Result<(LogRevision, Entry), ProposalError> {
+    pub fn propose(&mut self, command: Bytes) -> Result<(LogRevision, &Entry), ProposalError> {
         if self.pending_write.is_some() {
             return Err(ProposalError::Retry(command));
         }
@@ -1166,8 +1196,7 @@ impl Node {
         {
             return Err(ProposalError::Retry(entry.command));
         }
-        self.log.push(entry.clone());
-        Ok((self.log.revision, entry))
+        Ok((self.log.revision, self.log.push(entry)))
     }
 
     pub(super) fn become_leader(&mut self, effects: &mut VecDeque<Effect>) {

@@ -1286,6 +1286,7 @@ fn an_archived_range_can_finish_with_a_hot_entry_before_sync() {
         .node
         .propose(Bytes::from_static(b"unsynced"))
         .unwrap();
+    let entry = entry.clone();
     runtime
         .execute_effects(
             [skiff_core::Effect::SendAppend(skiff_core::AppendRange {
@@ -1461,8 +1462,10 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     let frame = encode_initial_appends(0, &entries);
     send_simulated_frame(&network, &mut leader, follower, &frame);
 
+    let generation = runtime.timers.election_generation;
     runtime.receive().unwrap();
     started.recv_timeout(timeout).unwrap();
+    assert_eq!(runtime.timers.election_generation, generation + 1);
     assert_eq!(runtime.node.durable_index(), 0);
     assert_eq!(runtime.node.log().len(), 2);
     let pending = network.pending();
@@ -1807,10 +1810,81 @@ impl Application for FailingApplication {
     type Error = InjectedApplicationError;
     type SnapshotState = ();
 
+    fn accepts(&mut self, command: &[u8]) -> bool {
+        command != b"invalid-append"
+    }
+
     fn apply(&mut self, _entries: &[Entry]) -> Result<LogIndex, Self::Error> {
         self.attempts += 1;
         Err(InjectedApplicationError)
     }
+}
+
+#[test]
+fn an_invalid_command_stops_the_append_range_at_its_predecessor() {
+    let network = SimulatedNetwork::default();
+    let local = "127.0.0.1:19302".parse().unwrap();
+    let remote = "127.0.0.1:19301".parse().unwrap();
+    let mut peer = network.bind(remote).unwrap();
+    let mut runtime = Runtime::with_application(
+        Node::new(2, [1]).unwrap(),
+        network.bind(local).unwrap(),
+        MemoryStorage::default(),
+        BTreeMap::from([(1, remote)]),
+        runtime_config(),
+        Telemetry::default(),
+        FailingApplication { attempts: 0 },
+    )
+    .unwrap();
+    let make_entry = |index, command| Entry {
+        index,
+        term: 1,
+        command: Bytes::from_static(command),
+    };
+    let first = make_entry(1, b"first");
+    let third = make_entry(3, b"third");
+    let frame = encode_initial_appends(
+        0,
+        &[
+            first.clone(),
+            make_entry(2, b"invalid-append"),
+            third.clone(),
+        ],
+    );
+    runtime
+        .deliver(Event::Received {
+            from: 1,
+            message: Message::AppendEntries {
+                term: 1,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                leader_commit: 0,
+                entry: None,
+            },
+        })
+        .unwrap();
+    send_simulated_frame(&network, &mut peer, local, &frame);
+    runtime.receive().unwrap();
+    assert_eq!(
+        runtime.storage.recovered_state().unwrap().log.as_slice(),
+        std::slice::from_ref(&first)
+    );
+
+    let second = make_entry(2, b"second");
+    let frame = protocol::encode(&Message::AppendEntries {
+        term: 1,
+        prev_log_index: 1,
+        prev_log_term: 1,
+        leader_commit: 0,
+        entry: Some(second.clone()),
+    })
+    .unwrap();
+    send_simulated_frame(&network, &mut peer, local, &frame);
+    runtime.receive().unwrap();
+    assert_eq!(
+        runtime.storage.recovered_state().unwrap().log,
+        [first, second, third]
+    );
 }
 
 #[test]

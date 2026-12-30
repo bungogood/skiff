@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use skiff_core::{Effect, Entry, Event, LogIndex, Node, NodeId, ProposalError, Role, Term, Write};
+use skiff_core::{Effect, Entry, Event, LogIndex, Node, NodeId, ProposalError, Role, Term};
 use skiff_transport::DatagramTransport;
 use skiff_transport::protocol;
 
@@ -375,12 +375,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn step(&mut self, event: Event) {
-        let serving_term = self
-            .snapshots
+        let serving_term = self.serving_term();
+        self.node.step_into(event, &mut self.effects);
+        self.after_step(serving_term);
+    }
+
+    fn serving_term(&self) -> Option<Term> {
+        self.snapshots
             .as_ref()
             .filter(|_| self.node.role() == Role::Leader)
-            .map(|_| self.node.hard_state().current_term);
-        self.node.step_into(event, &mut self.effects);
+            .map(|_| self.node.hard_state().current_term)
+    }
+
+    fn after_step(&mut self, serving_term: Option<Term>) {
         if let Some(previous_term) = serving_term
             && (self.node.role() != Role::Leader
                 || self.node.hard_state().current_term != previous_term)
@@ -429,8 +436,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                         admitted: Instant::now(),
                     });
                 }
-                on_admission(&mut self.application, &entry);
-                if let Some(completion) = self.storage.submit(Write::Append(revision, entry))? {
+                on_admission(&mut self.application, entry);
+                if let Some(completion) =
+                    self.storage.append(revision, std::slice::from_ref(entry))?
+                {
                     self.deliver(completion.report(&self.telemetry))?;
                 } else {
                     self.storage.flush()?;

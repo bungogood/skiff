@@ -70,7 +70,11 @@ all of these as ordinary AppendEntries.
 
 The receiver validates the whole frame before passing its first entry to
 Raft. A paused batch retains a cursor over the frame, and each command
-shares that allocation as it is admitted.
+shares that allocation as it is admitted. Once the first entry extends
+the hot log, Raft takes the contiguous run allowed by WAL credit and the
+receive work budget, then submits one borrowed range for persistence.
+The writer can split the range across sync groups; only durable
+completions advance the acknowledged prefix.
 
 Receive polls limit the number of frames, not their size. The transport
 enforces the fixed wire ceiling of 1,452 bytes, and the decoder separately

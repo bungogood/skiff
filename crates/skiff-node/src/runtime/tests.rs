@@ -86,6 +86,14 @@ fn busy_poll_never_blocks_on_storage_when_the_socket_is_empty() {
             Ok(None)
         }
 
+        fn append(
+            &mut self,
+            _revision: LogRevision,
+            _entries: &[Entry],
+        ) -> Result<Option<Completion>, RuntimeError> {
+            Ok(None)
+        }
+
         fn poll(&mut self, timeout: Duration) -> Result<Option<Completion>, RuntimeError> {
             assert!(timeout.is_zero());
             Ok(None)
