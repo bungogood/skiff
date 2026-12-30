@@ -246,9 +246,7 @@ impl Node {
         }
         let floor = scan.anchor.position.index;
         node.log.anchor = scan.anchor;
-        node.log.hot_base = floor;
-        node.log.hot_base_term = scan.anchor.position.term;
-        node.log.hot_base_bytes = scan.anchor.byte_end;
+        node.log.hot_base = scan.anchor;
         match tail {
             None if durable_index == floor => {}
             Some(entry)
@@ -257,9 +255,13 @@ impl Node {
                     && entry.term == scan.tail_term
                     && entry.command.len() == scan.tail_len =>
             {
-                node.log.hot_base = durable_index - 1;
-                node.log.hot_base_term = scan.previous_term;
-                node.log.hot_base_bytes = scan.byte_end - entry.replication_bytes();
+                node.log.hot_base = Anchor {
+                    position: LogPosition {
+                        index: durable_index - 1,
+                        term: scan.previous_term,
+                    },
+                    byte_end: scan.byte_end - entry.replication_bytes(),
+                };
                 node.log.push(entry);
             }
             _ => return Err(RecoveryError::InvalidHistoryPosition(durable_index)),

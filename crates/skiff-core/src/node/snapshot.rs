@@ -42,11 +42,14 @@ impl Node {
             || position.index <= self.retained_floor().index
             || position.index > self.applied_index()
             || position.index == u64::MAX
-            || self.log.term_at(position.index) != Some(position.term)
         {
             return None;
         }
-        self.snapshot_plan(position, true, None)
+        let anchor = self
+            .log
+            .anchor_at(position.index)
+            .filter(|anchor| anchor.position == position)?;
+        self.snapshot_plan(anchor, true, None)
     }
 
     /// Check freshness again after transfer and detached application decode.
@@ -65,28 +68,30 @@ impl Node {
             return None;
         }
         self.log.revision.next()?;
-        let keep_suffix = self.log.term_at(position.index) == Some(position.term);
-        self.snapshot_plan(position, keep_suffix, Some(leader))
+        let retained = self
+            .log
+            .anchor_at(position.index)
+            .filter(|anchor| anchor.position == position);
+        let anchor = retained.unwrap_or(Anchor {
+            position,
+            byte_end: 0,
+        });
+        self.snapshot_plan(anchor, retained.is_some(), Some(leader))
     }
 
     fn snapshot_plan(
         &self,
-        position: LogPosition,
+        anchor: Anchor,
         keep_suffix: bool,
         leader: Option<NodeId>,
     ) -> Option<SnapshotPlan> {
-        let byte_end = if keep_suffix {
-            self.log.byte_end(position.index)
-        } else {
-            0
-        };
         if self.log.history_error.borrow().is_some() {
             return None;
         }
         Some(SnapshotPlan {
             node: self.id,
             term: self.hard_state.current_term,
-            anchor: Anchor { position, byte_end },
+            anchor,
             keep_suffix,
             leader,
             revision: self.log.revision,
@@ -118,10 +123,8 @@ impl Node {
             log.byte_ends.clear();
             log.replication_index = index;
             log.durable_index = index;
-            log.hot_base = index;
-            log.hot_base_term = plan.anchor.position.term;
-            log.hot_base_bytes = plan.anchor.byte_end;
-        } else if index > log.hot_base {
+            log.hot_base = plan.anchor;
+        } else if index > log.hot_base.position.index {
             log.discard_hot_prefix(index);
         }
         log.anchor = plan.anchor;

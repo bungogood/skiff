@@ -6,8 +6,8 @@ use alloc::{
 use bytes::Bytes;
 
 use crate::{
-    AppendRange, AppendRoute, Effect, Entry, HardState, LogIndex, LogPosition, LogRevision,
-    Message, NodeId, ProposalError, Term, Timer, Write,
+    AppendRange, AppendRoute, Effect, Entry, HardState, LogIndex, LogRevision, Message, NodeId,
+    ProposalError, Term, Timer, Write,
 };
 
 use super::{
@@ -531,7 +531,7 @@ impl Node {
             return self.reject_append(leader, last + 1, effects);
         }
         let floor = self.log.anchor.position.index;
-        let base = self.log.hot_base;
+        let base = self.log.hot_base.position.index;
         let cold_previous = prev_log_index > floor && prev_log_index < base;
         let cold_entry = entry.as_ref().is_some_and(|entry| {
             entry.index <= base && prev_log_index.checked_add(1) == Some(entry.index)
@@ -581,12 +581,16 @@ impl Node {
         let archived_entry = |index| {
             archived.and_then(|(_, entries)| entries.iter().find(|entry| entry.index == index))
         };
-        let previous = archived_entry(prev_log_index)
-            .map(|entry| entry.term)
-            .or_else(|| self.log.term_at(prev_log_index));
-        if previous != Some(prev_log_term) {
+        let previous = archived
+            .filter(|(_, entries)| entries[0].index == prev_log_index)
+            .map(|(byte_end, entries)| Anchor {
+                position: entries[0].position(),
+                byte_end,
+            })
+            .or_else(|| self.log.anchor_at(prev_log_index));
+        let Some(previous) = previous.filter(|anchor| anchor.position.term == prev_log_term) else {
             return self.reject_append(leader, prev_log_index.max(1), effects);
-        }
+        };
         if entry
             .as_ref()
             .is_some_and(|entry| prev_log_index.checked_add(1) != Some(entry.index))
@@ -612,18 +616,9 @@ impl Node {
             let Some(revision) = self.log.revision.next() else {
                 return self.reject_append(leader, incoming.index, effects);
             };
-            let byte_end = archived
-                .filter(|(_, entries)| entries[0].index == prev_log_index)
-                .map_or_else(|| self.log.byte_end(prev_log_index), |(end, _)| end);
             self.pending_write = Some(PendingWrite::ReplaceSuffix(PendingReplacement {
                 entry: incoming.clone(),
-                previous: Anchor {
-                    position: LogPosition {
-                        index: prev_log_index,
-                        term: prev_log_term,
-                    },
-                    byte_end,
-                },
+                previous,
                 leader_commit,
                 revision,
             }));
@@ -1341,16 +1336,17 @@ impl Node {
         effects: &mut VecDeque<Effect>,
     ) {
         let anchor = log.anchor.position.index;
+        let base = log.hot_base.position.index;
         let mut after = after;
         let mut through = through;
-        if log.cold_entry_bytes.is_some() && after < log.hot_base {
+        if log.cold_entry_bytes.is_some() && after < base {
             through = through
-                .min(log.hot_base)
+                .min(base)
                 .min(after.saturating_add(MAX_APPEND_RANGE_ENTRIES));
         }
         loop {
             let end = through.min(after.saturating_add(MAX_APPEND_RANGE_ENTRIES));
-            let previous_term = if after == anchor || after >= log.hot_base {
+            let previous_term = if after == anchor || after >= base {
                 log.term_at(after)
             } else {
                 None

@@ -103,7 +103,7 @@ impl Node {
     /// Borrow entries in `(after, through]` if the range is still in memory.
     #[must_use]
     pub fn hot_entries(&self, after: LogIndex, through: LogIndex) -> Option<&[Entry]> {
-        let base = self.log.hot_base;
+        let base = self.log.hot_base.position.index;
         let start = usize::try_from(after.checked_sub(base)?).ok()?;
         let end = usize::try_from(through.checked_sub(base)?).ok()?;
         self.log.entries.get(start..end)
@@ -319,7 +319,7 @@ impl Node {
         self.log
             .entries
             .last()
-            .map_or(self.log.hot_base, |entry| entry.index)
+            .map_or(self.log.hot_base.position.index, |entry| entry.index)
     }
 
     /// The last compacted position. Genesis means the log is retained in full.

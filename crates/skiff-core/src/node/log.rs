@@ -19,9 +19,7 @@ pub(super) struct LogState {
     pub(super) byte_ends: Vec<u64>,
     // Entries after the anchor through hot_base live only in durable storage.
     pub(super) anchor: Anchor,
-    pub(super) hot_base: LogIndex,
-    pub(super) hot_base_term: Term,
-    pub(super) hot_base_bytes: u64,
+    pub(super) hot_base: Anchor,
     pub(super) history: Option<Box<dyn LogHistory>>,
     pub(super) history_error: RefCell<Option<String>>,
     pub(super) cold_entry_bytes: Option<core::num::NonZeroU64>,
@@ -40,7 +38,7 @@ impl LogState {
             .byte_ends
             .last()
             .copied()
-            .unwrap_or(self.hot_base_bytes)
+            .unwrap_or(self.hot_base.byte_end)
             + entry.replication_bytes();
         self.byte_ends.push(end);
         self.entries.push(entry);
@@ -48,7 +46,7 @@ impl LogState {
     }
 
     fn hot_offset(&self, index: LogIndex) -> Option<usize> {
-        usize::try_from(index.checked_sub(self.hot_base.checked_add(1)?)?).ok()
+        usize::try_from(index.checked_sub(self.hot_base.position.index.checked_add(1)?)?).ok()
     }
 
     fn archived<T>(
@@ -57,13 +55,13 @@ impl LogState {
         read: impl FnOnce(&dyn LogHistory, LogIndex, LogIndex) -> Result<T, String>,
     ) -> Option<T> {
         if index <= self.anchor.position.index
-            || index > self.hot_base
+            || index > self.hot_base.position.index
             || self.history_error.borrow().is_some()
         {
             return None;
         }
         let history = self.history.as_deref().expect("archived log has a reader");
-        match read(history, index, self.hot_base) {
+        match read(history, index, self.hot_base.position.index) {
             Ok(entry) => Some(entry),
             Err(error) => {
                 *self.history_error.borrow_mut() = Some(error);
@@ -73,20 +71,8 @@ impl LogState {
     }
 
     pub(super) fn byte_end(&self, index: LogIndex) -> u64 {
-        if index == self.anchor.position.index {
-            return self.anchor.byte_end;
-        }
-        debug_assert!(index > self.anchor.position.index);
-        if index == self.hot_base {
-            return self.hot_base_bytes;
-        }
-        if let Some(offset) = self.hot_offset(index) {
-            return self.byte_ends[offset];
-        }
-        self.archived(index, |history, index, through| {
-            history.metadata(index, through)
-        })
-        .map_or(0, |(_, byte_end)| byte_end)
+        debug_assert!(index >= self.anchor.position.index);
+        self.anchor_at(index).map_or(0, |anchor| anchor.byte_end)
     }
 
     pub(super) fn window_tip(&self, after: LogIndex, through: LogIndex, bytes: u64) -> LogIndex {
@@ -94,10 +80,11 @@ impl LogState {
         if through <= after {
             return through;
         }
-        if after >= self.hot_base {
+        let base = self.hot_base.position.index;
+        if after >= base {
             let end = self.byte_end(after).saturating_add(bytes);
-            let start = usize::try_from(after - self.hot_base).expect("hot log index fits usize");
-            let limit = usize::try_from(through - self.hot_base).expect("hot log index fits usize");
+            let start = usize::try_from(after - base).expect("hot log index fits usize");
+            let limit = usize::try_from(through - base).expect("hot log index fits usize");
             let fit = self.byte_ends[start..limit].partition_point(|&offset| offset <= end);
             return after + fit.max(1) as LogIndex;
         }
@@ -105,7 +92,7 @@ impl LogState {
             // Plan a safe window without reading the WAL. Keep the cold
             // request entirely in the durable archived prefix.
             let count = (bytes / max_entry).clamp(1, MAX_APPEND_RANGE_ENTRIES);
-            return through.min(self.hot_base).min(after.saturating_add(count));
+            return through.min(base).min(after.saturating_add(count));
         }
         let end = self.byte_end(after).saturating_add(bytes);
         let history = self.history.as_ref().expect("archived log has a reader");
@@ -132,19 +119,27 @@ impl LogState {
     }
 
     pub(super) fn term_at(&self, index: LogIndex) -> Option<Term> {
+        self.anchor_at(index).map(|anchor| anchor.position.term)
+    }
+
+    pub(super) fn anchor_at(&self, index: LogIndex) -> Option<Anchor> {
         if index == self.anchor.position.index {
-            return Some(self.anchor.position.term);
+            return Some(self.anchor);
         }
-        if index == self.hot_base {
-            return Some(self.hot_base_term);
+        if index == self.hot_base.position.index {
+            return Some(self.hot_base);
         }
-        if let Some(offset) = self.hot_offset(index) {
-            return self.entries.get(offset).map(|entry| entry.term);
-        }
-        self.archived(index, |history, index, through| {
-            history.metadata(index, through)
+        let (term, byte_end) = if let Some(offset) = self.hot_offset(index) {
+            (self.entries.get(offset)?.term, self.byte_ends[offset])
+        } else {
+            self.archived(index, |history, index, through| {
+                history.metadata(index, through)
+            })?
+        };
+        Some(Anchor {
+            position: LogPosition { index, term },
+            byte_end,
         })
-        .map(|(term, _)| term)
     }
 
     pub(super) fn entry_at(&self, index: LogIndex) -> Option<Cow<'_, Entry>> {
@@ -163,12 +158,11 @@ impl LogState {
             index >= self.anchor.position.index,
             "cannot truncate the anchor"
         );
-        if index < self.hot_base {
-            self.hot_base_term = keep.position.term;
-            self.hot_base_bytes = keep.byte_end;
-            self.hot_base = index;
+        if index < self.hot_base.position.index {
+            self.hot_base = keep;
         }
-        let keep = usize::try_from(index - self.hot_base).expect("hot log index fits usize");
+        let keep = usize::try_from(index - self.hot_base.position.index)
+            .expect("hot log index fits usize");
         self.entries.truncate(keep);
         self.byte_ends.truncate(keep);
     }
@@ -176,29 +170,31 @@ impl LogState {
     pub(super) fn evict_applied(&mut self) {
         const KEEP_ENTRIES: LogIndex = 65_536;
         const KEEP_BYTES: u64 = 8 * 1024 * 1024;
-        if self.history.is_none() || self.applied_index <= self.hot_base {
+        let base = self.hot_base.position.index;
+        if self.history.is_none() || self.applied_index <= base {
             return;
         }
-        let applied_bytes = self.byte_end(self.applied_index) - self.hot_base_bytes;
-        if self.applied_index - self.hot_base < 2 * KEEP_ENTRIES && applied_bytes < 2 * KEEP_BYTES {
+        let applied_bytes = self.byte_end(self.applied_index) - self.hot_base.byte_end;
+        if self.applied_index - base < 2 * KEEP_ENTRIES && applied_bytes < 2 * KEEP_BYTES {
             return;
         }
-        let end = self.hot_base_bytes + applied_bytes.saturating_sub(KEEP_BYTES);
+        let end = self.hot_base.byte_end + applied_bytes.saturating_sub(KEEP_BYTES);
         let by_bytes = self.byte_ends.partition_point(|&position| position <= end);
-        let by_count =
-            usize::try_from((self.applied_index - self.hot_base).saturating_sub(KEEP_ENTRIES))
-                .expect("hot log index fits usize");
+        let by_count = usize::try_from((self.applied_index - base).saturating_sub(KEEP_ENTRIES))
+            .expect("hot log index fits usize");
         let discard = by_bytes.max(by_count).min(self.entries.len() - 1);
         if discard > 0 {
-            self.discard_hot_prefix(self.hot_base + discard as LogIndex);
+            self.discard_hot_prefix(base + discard as LogIndex);
         }
     }
 
     pub(super) fn discard_hot_prefix(&mut self, through: LogIndex) {
-        let discard = usize::try_from(through - self.hot_base).expect("hot log index fits usize");
-        self.hot_base = through;
-        self.hot_base_term = self.entries[discard - 1].term;
-        self.hot_base_bytes = self.byte_ends[discard - 1];
+        let discard = usize::try_from(through - self.hot_base.position.index)
+            .expect("hot log index fits usize");
+        self.hot_base = Anchor {
+            position: self.entries[discard - 1].position(),
+            byte_end: self.byte_ends[discard - 1],
+        };
         self.entries.drain(..discard);
         self.byte_ends.drain(..discard);
     }

@@ -144,7 +144,7 @@ impl Node {
         {
             return Err("invalid committed application range".into());
         }
-        let base = self.log.hot_base;
+        let base = self.log.hot_base.position.index;
         if after >= base {
             return self
                 .hot_entries(after, through)
@@ -173,7 +173,7 @@ impl Node {
     /// Whether a requested application batch starts in retained disk history.
     #[must_use]
     pub fn application_uses_history(&self, after: LogIndex) -> bool {
-        after < self.log.hot_base
+        after < self.log.hot_base.position.index
     }
 }
 
