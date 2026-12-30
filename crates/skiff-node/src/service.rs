@@ -228,21 +228,16 @@ impl Voter {
         // After the client drains stale replies, the worker may still answer
         // one admitted and one queued request, as well as the new call.
         let (reply, replies) = mpsc::sync_channel(3);
-        let snapshots_enabled = snapshots.is_some();
         let (ready, startup) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker = thread::Builder::new().name("skiff-voter".into()).spawn(
             move || -> Result<(), VoterError> {
                 let telemetry = Telemetry::new(config.meter.as_ref());
-                let prepare = |storage: &FileStorage, node: Node| {
-                    let position = snapshot::restore(
-                        &mut state,
-                        storage,
-                        node.applied_index(),
-                        snapshots.as_ref(),
-                    )?;
-                    let application = ClientApplication {
+                let prepare = |storage: &FileStorage, applied| {
+                    let position =
+                        snapshot::restore(&mut state, storage, applied, snapshots.as_ref())?;
+                    Ok(ClientApplication {
                         machine,
                         state,
                         requests: receive,
@@ -250,25 +245,18 @@ impl Voter {
                         applied: position,
                         decode_scratch: Vec::new(),
                         snapshots,
-                        admission: None,
                         pending: None,
                         telemetry: telemetry.clone(),
+                    })
+                };
+                let mut runtime =
+                    match disk::open(&config, &application_id, telemetry.clone(), prepare) {
+                        Ok(opened) => opened,
+                        Err(error) => {
+                            let _ = ready.send(Err(error));
+                            return Ok(());
+                        }
                     };
-                    Ok((application, node))
-                };
-                let mut runtime = match disk::open(
-                    &config,
-                    &application_id,
-                    telemetry.clone(),
-                    snapshots_enabled,
-                    prepare,
-                ) {
-                    Ok(opened) => opened,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return Ok(());
-                    }
-                };
                 let result = if ready.send(Ok(())).is_ok() {
                     catch_unwind(AssertUnwindSafe(|| runtime.run(&worker_stop)))
                         .map_err(|_| -> VoterError { "voter thread panicked".into() })
@@ -360,7 +348,6 @@ struct ClientApplication<M: StateMachine> {
     applied: LogPosition,
     decode_scratch: Vec<u8>,
     snapshots: Option<Snapshots<M>>,
-    admission: Option<u64>,
     pending: Option<(LogPosition, u64)>,
     telemetry: Telemetry,
 }
@@ -375,12 +362,10 @@ impl<M: StateMachine> Application for ClientApplication<M> {
 
     fn install_snapshot(&mut self, position: LogPosition, state: M::State) -> M::State {
         self.applied = position;
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(location, _)| location.index <= position.index)
-            && let Some((_, id)) = self.pending.take()
+        if let Some((location, id)) = self.pending
+            && location.index <= position.index
         {
+            self.pending = None;
             let _ = self
                 .replies
                 .try_send((id, Err(ClientError::OutcomeUnknown)));
@@ -398,7 +383,7 @@ impl<M: StateMachine> Application for ClientApplication<M> {
         payload::command_bytes(command, &mut self.decode_scratch).is_some()
     }
 
-    fn next_proposal(&mut self, node: &Node) -> Option<Bytes> {
+    fn next_proposal(&mut self, node: &Node) -> Option<(u64, Bytes)> {
         let Request {
             id,
             command,
@@ -410,8 +395,7 @@ impl<M: StateMachine> Application for ClientApplication<M> {
             return None;
         }
         if node.role() == Role::Leader {
-            self.admission = Some(id);
-            return Some(command);
+            return Some((id, command));
         }
         self.telemetry.proposal_deferred("not_leader");
         let _ = self
@@ -420,8 +404,7 @@ impl<M: StateMachine> Application for ClientApplication<M> {
         None
     }
 
-    fn proposal_admission(&mut self, entry: Option<&Entry>) {
-        let id = self.admission.take().expect("client proposal in progress");
+    fn proposal_admission(&mut self, id: u64, entry: Option<&Entry>) {
         if let Some(entry) = entry {
             self.pending = Some((entry.position(), id));
         } else {
@@ -439,12 +422,10 @@ impl<M: StateMachine> Application for ClientApplication<M> {
             let response = self.machine.apply(&mut self.state, command)?;
             bytes += command.len() as u64;
             // A higher term may replace the same index with a different request.
-            if self
-                .pending
-                .as_ref()
-                .is_some_and(|(location, _)| *location == entry.position())
-                && let Some((_, id)) = self.pending.take()
+            if let Some((location, id)) = self.pending
+                && location == entry.position()
             {
+                self.pending = None;
                 let _ = self.replies.try_send((id, Ok(response)));
             }
         }

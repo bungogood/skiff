@@ -39,6 +39,7 @@ pub(crate) struct RuntimeConfig {
     pub(crate) heartbeat_interval: Duration,
     pub(crate) multicast_group: Option<SocketAddr>,
     pub(crate) append_frame_bytes: usize,
+    pub(crate) busy_poll: bool,
 }
 
 #[derive(Debug)]
@@ -92,11 +93,11 @@ pub(crate) trait Application {
         true
     }
 
-    fn next_proposal(&mut self, _node: &Node) -> Option<Bytes> {
+    fn next_proposal(&mut self, _node: &Node) -> Option<(u64, Bytes)> {
         None
     }
 
-    fn proposal_admission(&mut self, _entry: Option<&Entry>) {}
+    fn proposal_admission(&mut self, _id: u64, _entry: Option<&Entry>) {}
 
     fn take_checkpoint(&mut self) -> Option<Checkpoint> {
         None
@@ -259,7 +260,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             effects: VecDeque::new(),
             history: None,
             replay_entries: Vec::new(),
-            busy_poll: false,
+            busy_poll: config.busy_poll,
             append_frame_bytes: config.append_frame_bytes,
             outbound: OutboundQueue::default(),
             multicast_group: config.multicast_group,
@@ -270,11 +271,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(runtime)
     }
 
-    pub(crate) fn with_busy_poll(mut self, enabled: bool) -> Self {
-        self.busy_poll = enabled;
-        self
-    }
-
     pub(crate) fn with_history_reads<E: fmt::Display>(
         mut self,
         read: impl FnMut(std::ops::Range<LogIndex>) -> Result<(u64, Vec<Entry>), E> + Send + 'static,
@@ -283,8 +279,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         Ok(self)
     }
 
-    pub(crate) fn with_snapshot_transfer(mut self, transfer: Transfer<A::SnapshotState>) -> Self {
-        self.snapshots = Some(transfer);
+    pub(crate) fn with_snapshot_transfer(
+        mut self,
+        transfer: Option<Transfer<A::SnapshotState>>,
+    ) -> Self {
+        self.snapshots = transfer;
         self
     }
 
@@ -347,12 +346,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_proposal(&mut self) -> Result<(), RuntimeError> {
-        if let Some(command) = self.application.next_proposal(&self.node) {
-            let retry = self.submit_with(command, |application, entry| {
-                application.proposal_admission(Some(entry));
+        if let Some((id, command)) = self.application.next_proposal(&self.node) {
+            let admitted = self.submit_with(command, |application, entry| {
+                application.proposal_admission(id, Some(entry));
             })?;
-            if retry.is_some() {
-                self.application.proposal_admission(None);
+            if !admitted {
+                self.application.proposal_admission(id, None);
             }
         }
         Ok(())
@@ -410,7 +409,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     #[cfg(test)]
-    fn submit_proposal(&mut self, command: Bytes) -> Result<Option<Bytes>, RuntimeError> {
+    fn submit_proposal(&mut self, command: Bytes) -> Result<bool, RuntimeError> {
         self.submit_with(command, |_, _| {})
     }
 
@@ -418,11 +417,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         &mut self,
         command: Bytes,
         on_admission: impl FnOnce(&mut A, &Entry),
-    ) -> Result<Option<Bytes>, RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         if !self.storage.ready() {
             self.telemetry
                 .proposal_deferred(self.storage.blocked_reason().unwrap_or("wal"));
-            return Ok(Some(command));
+            return Ok(false);
         }
         match self.node.propose(command) {
             Ok((revision, entry)) => {
@@ -445,15 +444,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     self.storage.flush()?;
                     self.deliver(Event::LogSubmitted { revision, through })?;
                 }
-                Ok(None)
+                Ok(true)
             }
-            Err(ProposalError::Retry(command)) => {
+            Err(ProposalError::Retry(_)) => {
                 self.telemetry.proposal_deferred("raft_retry");
-                Ok(Some(command))
+                Ok(false)
             }
-            Err(ProposalError::NotLeader { command, .. }) => {
+            Err(ProposalError::NotLeader { .. }) => {
                 self.telemetry.proposal_deferred("not_leader");
-                Ok(Some(command))
+                Ok(false)
             }
             Err(ProposalError::LogFull) => Err(RuntimeError::new("log index is exhausted")),
             Err(ProposalError::HistoryReadFailed(error)) => Err(RuntimeError::new(format!(

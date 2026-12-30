@@ -149,12 +149,12 @@ impl Harness {
     }
 
     fn propose(&mut self, id: NodeId, command: &'static [u8]) -> Result<(), RuntimeError> {
-        let retry = self
+        let admitted = self
             .nodes
             .get_mut(&id)
             .unwrap()
             .submit_proposal(Bytes::from_static(command))?;
-        assert!(retry.is_none(), "harness proposal was not admitted");
+        assert!(admitted, "harness proposal was not admitted");
         Ok(())
     }
 
@@ -327,6 +327,7 @@ fn runtime_config() -> RuntimeConfig {
         heartbeat_interval: Duration::from_millis(25),
         multicast_group: None,
         append_frame_bytes: protocol::MAX_DATAGRAM_BYTES,
+        busy_poll: false,
     }
 }
 
@@ -1558,15 +1559,12 @@ fn blocked_writer_allows_replication_but_bounds_proposals_and_blocks_commit() {
                 },
             })
             .unwrap();
-        assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
+        assert!(runtime.submit_proposal(command.clone()).unwrap());
         started.recv_timeout(timeout).unwrap();
         for _ in 1..QUEUE_ENTRIES {
-            assert_eq!(runtime.submit_proposal(command.clone()).unwrap(), None);
+            assert!(runtime.submit_proposal(command.clone()).unwrap());
         }
-        assert_eq!(
-            runtime.submit_proposal(command.clone()).unwrap(),
-            Some(command.clone())
-        );
+        assert!(!runtime.submit_proposal(command.clone()).unwrap());
         assert_eq!(runtime.node.log().len(), QUEUE_ENTRIES);
         assert_eq!(runtime.node.durable_index(), 0);
 

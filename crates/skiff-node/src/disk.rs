@@ -4,7 +4,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use skiff_core::{Entry, Node};
+use skiff_core::{Entry, LogIndex, Node};
 use skiff_storage::{Config, FileStorage, VoterStorage};
 use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
@@ -21,8 +21,7 @@ pub(super) fn open<A: Application>(
     config: &NodeConfig,
     application_id: &str,
     telemetry: Telemetry,
-    snapshots_enabled: bool,
-    prepare: impl FnOnce(&FileStorage, Node) -> Result<(A, Node), VoterError>,
+    prepare: impl FnOnce(&FileStorage, LogIndex) -> Result<A, VoterError>,
 ) -> Result<DiskRuntime<A>, VoterError> {
     let peers = config
         .peers
@@ -38,18 +37,19 @@ pub(super) fn open<A: Application>(
     if node.retained_floor().index != 0 && config.snapshot_transfer.is_none() {
         return Err("voter with a compacted WAL requires snapshot transfer configuration".into());
     }
-    let (application, node) = prepare(&storage, node)?;
+    let application = prepare(&storage, node.applied_index())?;
+    let decoder = application.snapshot_decoder();
     let transfer = config
         .snapshot_transfer
         .as_ref()
-        .map(|transfer| {
-            let decode = application.snapshot_decoder().ok_or_else(|| {
+        .map(|settings| {
+            let decode = decoder.ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "snapshot transfer requires a snapshot-capable state machine",
                 )
             })?;
-            Transfer::spawn(config, transfer, application_id, &storage, decode)
+            Transfer::spawn(config, settings, application_id, &storage, decode)
         })
         .transpose()?;
     let read = storage.retained_reader();
@@ -60,7 +60,7 @@ pub(super) fn open<A: Application>(
             group_bytes: config.performance.wal_group_bytes.get(),
         },
         Duration::from_micros(config.performance.wal_group_delay_us),
-        snapshots_enabled,
+        decoder.is_some(),
         config
             .snapshot_transfer
             .as_ref()
@@ -76,7 +76,7 @@ pub(super) fn open<A: Application>(
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
-    let mut runtime = Runtime::with_application(
+    Runtime::with_application(
         node,
         transport,
         writer,
@@ -86,16 +86,14 @@ pub(super) fn open<A: Application>(
             heartbeat_interval: config.heartbeat_interval(),
             multicast_group,
             append_frame_bytes: config.append_frame_bytes(),
+            busy_poll: config.performance.busy_poll,
         },
         telemetry,
         application,
     )?
-    .with_busy_poll(config.performance.busy_poll)
-    .with_history_reads(read)?;
-    if let Some(transfer) = transfer {
-        runtime = runtime.with_snapshot_transfer(transfer);
-    }
-    Ok(runtime)
+    .with_snapshot_transfer(transfer)
+    .with_history_reads(read)
+    .map_err(Into::into)
 }
 
 pub(super) fn open_storage(

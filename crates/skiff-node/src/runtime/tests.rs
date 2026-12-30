@@ -30,6 +30,7 @@ const TEST_CONFIG: RuntimeConfig = RuntimeConfig {
     heartbeat_interval: Duration::from_millis(25),
     multicast_group: None,
     append_frame_bytes: MAX_DATAGRAM_BYTES,
+    busy_poll: false,
 };
 
 struct PartialThenBlockedTransport {
@@ -108,12 +109,12 @@ fn busy_poll_never_blocks_on_storage_when_the_socket_is_empty() {
         RuntimeConfig {
             election_timeout: (Duration::from_secs(1), Duration::from_secs(2)),
             heartbeat_interval: Duration::from_millis(100),
+            busy_poll: true,
             ..TEST_CONFIG
         },
         Telemetry::default(),
     )
-    .unwrap()
-    .with_busy_poll(true);
+    .unwrap();
     runtime
         .turn(&AtomicBool::new(false), &mut Instant::now())
         .unwrap();
