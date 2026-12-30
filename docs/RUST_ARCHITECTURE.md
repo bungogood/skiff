@@ -59,7 +59,8 @@ The receiver processes all of these as ordinary AppendEntries.
 
 Receive polls limit the number of frames, not their size. The transport
 enforces the fixed wire ceiling of 1,452 bytes, and the decoder separately
-checks the cluster's configured budget.
+checks the cluster's configured budget. Oversized UDP datagrams are dropped
+and counted at receive; no partial payload enters the reactor.
 
 The send API reports a prefix count and one disposition for that prefix:
 socket-accepted, queued by the transport, or dropped. The reactor reuses the

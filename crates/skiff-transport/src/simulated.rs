@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
+    Datagram, DatagramTransport, Error, Frame, ReceiveProgress, ReceivedDatagram, SendProgress,
     directed_control_prefix, protocol::MAX_DATAGRAM_BYTES, validate_receive_batch,
 };
 
@@ -99,7 +99,6 @@ impl SimulatedNetwork {
                 queue.push_back(ReceivedDatagram {
                     source: datagram.source,
                     bytes: datagram.bytes.clone(),
-                    truncated: false,
                 });
             }
         }
@@ -199,7 +198,7 @@ impl DatagramTransport for SimulatedTransport {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<(), Error> {
+    ) -> Result<ReceiveProgress, Error> {
         received.clear();
         validate_receive_batch(max_datagrams)?;
         let mut state = self.network.state.borrow_mut();
@@ -210,16 +209,17 @@ impl DatagramTransport for SimulatedTransport {
         if queue.is_empty() {
             return Err(Error::WouldBlock);
         }
-        while received.len() < max_datagrams {
-            let Some(mut datagram) = queue.pop_front() else {
+        let mut oversized = 0;
+        while received.len() + oversized < max_datagrams {
+            let Some(datagram) = queue.pop_front() else {
                 break;
             };
             if datagram.bytes.len() > MAX_DATAGRAM_BYTES {
-                datagram.bytes.truncate(MAX_DATAGRAM_BYTES);
-                datagram.truncated = true;
+                oversized += 1;
+            } else {
+                received.push_back(datagram);
             }
-            received.push_back(datagram);
         }
-        Ok(())
+        Ok(ReceiveProgress { oversized })
     }
 }

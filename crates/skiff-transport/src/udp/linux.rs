@@ -68,10 +68,11 @@ pub(super) fn receive_batch(
     received: &mut VecDeque<ReceivedDatagram>,
     limit: usize,
     buffer: &mut BytesMut,
-) -> Result<(), Error> {
-    while received.len() < limit {
+) -> Result<usize, Error> {
+    let mut oversized = 0;
+    while received.len() + oversized < limit {
         prepare_buffer(buffer);
-        let slots = (limit - received.len())
+        let slots = (limit - received.len() - oversized)
             .min(buffer.len() / RECEIVE_SLOT_BYTES)
             .min(SOCKET_BATCH);
         let mut addresses: [SockAddrStorage; SOCKET_BATCH] =
@@ -133,18 +134,22 @@ pub(super) fn receive_batch(
             let source = unsafe { SockAddr::new(address, header.msg_namelen) }
                 .as_socket()
                 .expect("IPv4 or IPv6 source address");
-            received.push_back(received_frame(
+            if let Some(frame) = received_frame(
                 buffer,
                 message.msg_len as usize,
                 source,
                 header.msg_flags & libc::MSG_TRUNC != 0,
-            ));
+            ) {
+                received.push_back(frame);
+            } else {
+                oversized += 1;
+            }
         }
         if count < slots {
             break;
         }
     }
-    Ok(())
+    Ok(oversized)
 }
 
 fn syscall_count(mut call: impl FnMut() -> libc::c_int) -> io::Result<usize> {

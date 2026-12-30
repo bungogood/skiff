@@ -15,7 +15,7 @@ use bytes::{Buf, BytesMut};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
+    Datagram, DatagramTransport, Error, Frame, ReceiveProgress, ReceivedDatagram, SendProgress,
     directed_control_prefix,
     protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
     validate_receive_batch,
@@ -179,23 +179,25 @@ impl DatagramTransport for UdpTransport {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<(), Error> {
+    ) -> Result<ReceiveProgress, Error> {
         received.clear();
         validate_receive_batch(max_datagrams)?;
-        receive_from(
+        let oversized = receive_from(
             &self.socket,
             received,
             max_datagrams,
             &mut self.receive_buffer,
         )?;
         #[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
-        if let Some(ingress) = &mut self.ingress {
-            ingress.receive(max_datagrams, received)?;
-        }
-        if received.is_empty() {
+        let oversized = if let Some(ingress) = &mut self.ingress {
+            oversized + ingress.receive(max_datagrams - oversized, received)?
+        } else {
+            oversized
+        };
+        if received.is_empty() && oversized == 0 {
             Err(Error::WouldBlock)
         } else {
-            Ok(())
+            Ok(ReceiveProgress { oversized })
         }
     }
 }
@@ -244,26 +246,23 @@ fn received_frame(
     length: usize,
     source: SocketAddr,
     truncated: bool,
-) -> ReceivedDatagram {
-    let truncated = truncated || length > MAX_DATAGRAM_BYTES;
-    let length = length.min(MAX_DATAGRAM_BYTES);
+) -> Option<ReceivedDatagram> {
+    if truncated || length > MAX_DATAGRAM_BYTES {
+        buffer.advance(RECEIVE_SLOT_BYTES);
+        return None;
+    }
     // Small entries may stay in the log for a long time. Keep them from
     // pinning the receive slab when their slot is at least four times as wide.
-    let bytes =
-        if !truncated && length <= RECEIVE_SLOT_BYTES / 4 && append_data_frame(&buffer[..length]) {
-            let bytes = Frame::copy_from_slice(&buffer[..length]);
-            buffer.advance(RECEIVE_SLOT_BYTES);
-            bytes
-        } else {
-            let mut bytes = buffer.split_to(RECEIVE_SLOT_BYTES).freeze();
-            bytes.truncate(length);
-            bytes
-        };
-    ReceivedDatagram {
-        source,
-        bytes,
-        truncated,
-    }
+    let bytes = if length <= RECEIVE_SLOT_BYTES / 4 && append_data_frame(&buffer[..length]) {
+        let bytes = Frame::copy_from_slice(&buffer[..length]);
+        buffer.advance(RECEIVE_SLOT_BYTES);
+        bytes
+    } else {
+        let mut bytes = buffer.split_to(RECEIVE_SLOT_BYTES).freeze();
+        bytes.truncate(length);
+        bytes
+    };
+    Some(ReceivedDatagram { source, bytes })
 }
 
 fn receive_from(
@@ -271,23 +270,28 @@ fn receive_from(
     received: &mut VecDeque<ReceivedDatagram>,
     limit: usize,
     buffer: &mut BytesMut,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     #[cfg(target_os = "linux")]
     if limit - received.len() > 1 {
         return receive_batch(socket, received, limit, buffer);
     }
-    while received.len() < limit {
+    let mut oversized = 0;
+    while received.len() + oversized < limit {
         prepare_buffer(buffer);
         match socket.recv_from(&mut buffer[..RECEIVE_SLOT_BYTES]) {
             Ok((length, source)) => {
-                received.push_back(received_frame(buffer, length, source, false));
+                if let Some(frame) = received_frame(buffer, length, source, false) {
+                    received.push_back(frame);
+                } else {
+                    oversized += 1;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(())
+    Ok(oversized)
 }
 
 #[cfg(test)]
@@ -316,7 +320,7 @@ mod tests {
             let mut slab = BytesMut::zeroed(2 * RECEIVE_SLOT_BYTES);
             slab[..frame.len()].copy_from_slice(&frame);
             let slot = slab.as_ptr();
-            let received = received_frame(&mut slab, frame.len(), source, false);
+            let received = received_frame(&mut slab, frame.len(), source, false).unwrap();
             assert_eq!(received.bytes, frame);
             assert_eq!(received.bytes.as_ptr() != slot, copied);
             assert_eq!(slab.len(), RECEIVE_SLOT_BYTES);

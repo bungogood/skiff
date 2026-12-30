@@ -32,10 +32,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             && self.inbound.datagrams.is_empty()
             && (!self.storage.ready()
                 || self.inbound.appends.is_empty() && self.inbound.deferred_appends.is_empty());
-        if polled_socket {
-            self.poll_inbound()?;
-        }
-        let full = self.inbound.datagrams.len() == RECEIVE_BATCH;
+        let oversized = if polled_socket {
+            self.poll_inbound()?
+        } else {
+            0
+        };
+        let full = self.inbound.datagrams.len() + oversized >= RECEIVE_BATCH;
         let mut saw_append = false;
         let mut saw_gap = false;
         let mut processed = 0;
@@ -63,10 +65,6 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                 break;
             };
             processed += 1;
-            if datagram.truncated {
-                self.telemetry.rejected_input("truncated_frame", 1);
-                continue;
-            }
             let Some(&from) = self.sources.get(&datagram.source) else {
                 self.telemetry.rejected_input("unknown_source", 1);
                 continue;
@@ -134,12 +132,19 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         }
     }
 
-    fn poll_inbound(&mut self) -> Result<(), RuntimeError> {
+    fn poll_inbound(&mut self) -> Result<usize, RuntimeError> {
         match self
             .transport
             .try_receive(RECEIVE_BATCH, &mut self.inbound.datagrams)
         {
-            Ok(()) | Err(TransportError::WouldBlock) => Ok(()),
+            Ok(progress) => {
+                if progress.oversized != 0 {
+                    self.telemetry
+                        .rejected_input("truncated_frame", progress.oversized as u64);
+                }
+                Ok(progress.oversized)
+            }
+            Err(TransportError::WouldBlock) => Ok(0),
             Err(error) => Err(RuntimeError::new(format!("receive failed: {error}"))),
         }
     }

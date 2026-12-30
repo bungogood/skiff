@@ -9,7 +9,8 @@ use crate::{Frame, ReceivedDatagram, protocol::MAX_DATAGRAM_BYTES};
 pub(super) struct MulticastRx {
     group: SocketAddrV4,
     receiver: Receiver,
-    pending: VecDeque<ReceivedDatagram>,
+    // An empty slot is an oversized datagram; it still consumes poll credit.
+    pending: VecDeque<Option<ReceivedDatagram>>,
 }
 
 impl fmt::Debug for MulticastRx {
@@ -34,23 +35,26 @@ impl MulticastRx {
         &mut self,
         limit: usize,
         output: &mut VecDeque<ReceivedDatagram>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         if output.len() < limit && self.pending.is_empty() {
             for frame in self.receiver.receive()? {
                 if let Some((source, data)) = multicast_udp(frame, self.group)
                     && !crate::protocol::snapshot_offer_frame(data)
                 {
-                    self.pending.push_back(ReceivedDatagram {
-                        source: source.into(),
-                        bytes: Frame::copy_from_slice(&data[..data.len().min(MAX_DATAGRAM_BYTES)]),
-                        truncated: data.len() > MAX_DATAGRAM_BYTES,
-                    });
+                    self.pending
+                        .push_back(
+                            (data.len() <= MAX_DATAGRAM_BYTES).then(|| ReceivedDatagram {
+                                source: source.into(),
+                                bytes: Frame::copy_from_slice(data),
+                            }),
+                        );
                 }
             }
         }
         let count = (limit - output.len()).min(self.pending.len());
-        output.extend(self.pending.drain(..count));
-        Ok(())
+        let before = output.len();
+        output.extend(self.pending.drain(..count).flatten());
+        Ok(count - (output.len() - before))
     }
 }
 

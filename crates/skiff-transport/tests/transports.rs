@@ -56,7 +56,6 @@ fn tcp_retains_frames_across_partial_reads_and_reconnects() {
     ] {
         assert_eq!(datagram.source, source);
         assert_eq!(datagram.bytes.as_ref(), expected);
-        assert!(!datagram.truncated);
     }
 }
 
@@ -110,7 +109,7 @@ fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<ReceivedDatagr
     let mut batch = VecDeque::new();
     while frames.len() < count {
         match receiver.try_receive(count, &mut batch) {
-            Ok(()) => frames.extend(batch.drain(..)),
+            Ok(_) => frames.extend(batch.drain(..)),
             Err(Error::WouldBlock) => thread::sleep(Duration::from_millis(1)),
             Err(error) => panic!("TCP receive failed: {error}"),
         }
@@ -120,7 +119,7 @@ fn wait_for_tcp(receiver: &mut TcpTransport, count: usize) -> Vec<ReceivedDatagr
 }
 
 #[test]
-fn simulated_network_controls_delivery_order_and_truncation() {
+fn simulated_network_drops_oversized_datagrams_before_delivery() {
     let network = SimulatedNetwork::default();
     let sender_address = localhost(10_001);
     let receiver_address = localhost(10_002);
@@ -146,11 +145,16 @@ fn simulated_network_controls_delivery_order_and_truncation() {
     network.deliver(pending[0].id).unwrap();
 
     let mut datagrams = VecDeque::new();
-    receiver.try_receive(2, &mut datagrams).unwrap();
-    assert_eq!(datagrams[0].bytes.as_ref(), &second[..MAX_DATAGRAM_BYTES]);
-    assert!(datagrams[0].truncated);
-    assert_eq!(datagrams[1].bytes.as_ref(), b"first");
-    assert!(!datagrams[1].truncated);
+    assert_eq!(
+        receiver.try_receive(1, &mut datagrams).unwrap().oversized,
+        1
+    );
+    assert_eq!(datagrams, []);
+    assert_eq!(
+        receiver.try_receive(1, &mut datagrams).unwrap().oversized,
+        0
+    );
+    assert_eq!(datagrams[0].bytes.as_ref(), b"first");
     assert_eq!(datagrams[0].source, sender_address);
 }
 
@@ -263,7 +267,7 @@ fn portable_udp_sends_and_receives_datagrams() {
     let mut datagrams = VecDeque::new();
     loop {
         match receiver.try_receive(1, &mut datagrams) {
-            Ok(()) => {
+            Ok(_) => {
                 assert_eq!(datagrams[0].bytes.as_ref(), b"portable");
                 break;
             }
@@ -317,7 +321,7 @@ fn udp_reports_only_the_oversized_datagram_and_keeps_the_rest_sendable() {
 }
 
 #[test]
-fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
+fn udp_batches_keep_order_and_count_oversized_datagrams_across_polls() {
     let mut sender = UdpTransport::bind(localhost(0)).unwrap();
     let source = sender.socket().local_addr().unwrap();
     let mut receivers = [
@@ -354,11 +358,13 @@ fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
         let started = Instant::now();
         let mut received = Vec::new();
         let mut batch = VecDeque::new();
+        let mut oversized = 0;
         let limit = [7, 35][receiver_index];
-        while received.len() < 40 {
+        while received.len() + oversized < 40 {
             match receiver.try_receive(limit, &mut batch) {
-                Ok(()) => {
-                    assert!(batch.len() <= limit);
+                Ok(progress) => {
+                    assert!(batch.len() + progress.oversized <= limit);
+                    oversized += progress.oversized;
                     received.extend(batch.drain(..));
                 }
                 Err(Error::WouldBlock) if started.elapsed() < Duration::from_secs(1) => {
@@ -367,16 +373,18 @@ fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
                 result => panic!("unexpected receive result: {result:?}"),
             }
         }
-        for (datagram, expected) in received
-            .iter()
-            .zip(frames.iter().skip(receiver_index).step_by(2))
-        {
+        let expected = frames.iter().skip(receiver_index).step_by(2);
+        assert_eq!(
+            oversized,
+            expected
+                .clone()
+                .filter(|frame| frame.len() > MAX_DATAGRAM_BYTES)
+                .count()
+        );
+        let complete = expected.filter(|frame| frame.len() <= MAX_DATAGRAM_BYTES);
+        assert!(received.iter().map(|datagram| &datagram.bytes).eq(complete));
+        for datagram in received {
             assert_eq!(datagram.source, source);
-            assert_eq!(datagram.truncated, expected.len() > MAX_DATAGRAM_BYTES);
-            assert_eq!(
-                datagram.bytes.as_ref(),
-                &expected.as_ref()[..expected.len().min(MAX_DATAGRAM_BYTES)]
-            );
         }
         let Err(Error::WouldBlock) = receiver.try_receive(limit, &mut batch) else {
             panic!("expected the receive queue to be empty");

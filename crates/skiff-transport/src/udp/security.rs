@@ -89,10 +89,7 @@ impl UdpCipher {
     }
 
     pub(super) fn open(&mut self, packet: &mut ReceivedDatagram) -> bool {
-        let Some(plaintext) = self
-            .inbound
-            .open(packet.source, &packet.bytes, packet.truncated)
-        else {
+        let Some(plaintext) = self.inbound.open(packet.source, &packet.bytes) else {
             return false;
         };
         packet.bytes = plaintext;
@@ -110,8 +107,8 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn open(&mut self, source: SocketAddr, bytes: &[u8], truncated: bool) -> Option<Frame> {
-        if truncated || bytes.len() <= UDP_ENCRYPTION_OVERHEAD {
+    fn open(&mut self, source: SocketAddr, bytes: &[u8]) -> Option<Frame> {
+        if bytes.len() <= UDP_ENCRYPTION_OVERHEAD {
             return None;
         }
         let windows = self.peers.get_mut(&source)?;
@@ -305,23 +302,20 @@ mod tests {
                 .inbound;
             // A packet recorded before receiver restart is too old.
             receiver.receive_after = second + 1;
-            assert_eq!(receiver.open(source, &wire, false), None);
+            assert_eq!(receiver.open(source, &wire), None);
             receiver.receive_after = second;
             let mut tampered = wire.to_vec();
             tampered[HEADER] ^= 1;
             for invalid in [&tampered[..], &wire[..wire.len() - 1], plaintext.as_ref()] {
-                assert_eq!(receiver.open(source, invalid, false), None);
+                assert_eq!(receiver.open(source, invalid), None);
             }
             let mut foreign = UdpCipher::new(local, destination, [source], Zeroizing::new([7; 32]))
                 .unwrap()
                 .inbound;
             foreign.receive_after = second;
-            assert_eq!(foreign.open(source, &wire, false), None);
-            assert_eq!(
-                receiver.open(source, &wire, false).as_ref(),
-                Some(&plaintext)
-            );
-            assert_eq!(receiver.open(source, &wire, false), None);
+            assert_eq!(foreign.open(source, &wire), None);
+            assert_eq!(receiver.open(source, &wire).as_ref(), Some(&plaintext));
+            assert_eq!(receiver.open(source, &wire), None);
         }
 
         let mut replay =

@@ -14,7 +14,7 @@ use super::{
     security::{self, UDP_ENCRYPTION_OVERHEAD, UdpCipher},
 };
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
+    Datagram, DatagramTransport, Error, Frame, ReceiveProgress, ReceivedDatagram, SendProgress,
     protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
     validate_receive_batch,
 };
@@ -238,7 +238,7 @@ impl DatagramTransport for DtlsUdp {
         &mut self,
         max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<(), Error> {
+    ) -> Result<ReceiveProgress, Error> {
         received.clear();
         validate_receive_batch(max_datagrams)?;
         let now = Instant::now();
@@ -246,11 +246,9 @@ impl DatagramTransport for DtlsUdp {
         if let Some(cipher) = self.group.as_mut().and_then(|group| group.cipher.as_mut()) {
             cipher.observe_clock(security::clock()?);
         }
-        self.udp.try_receive(max_datagrams, &mut self.inbound)?;
+        let progress = self.udp.try_receive(max_datagrams, &mut self.inbound)?;
+        let frame_limit = max_datagrams - progress.oversized;
         for mut packet in self.inbound.drain(..) {
-            if packet.truncated {
-                continue;
-            }
             if packet.bytes.starts_with(&security::MAGIC) {
                 if packet.bytes.get(4) == Some(&1)
                     && self
@@ -260,7 +258,7 @@ impl DatagramTransport for DtlsUdp {
                         .is_some_and(|cipher| cipher.open(&mut packet))
                     && append_data_frame(&packet.bytes)
                     && packet.bytes.len() <= FRAME_BYTES
-                    && received.len() < max_datagrams
+                    && received.len() < frame_limit
                 {
                     received.push_back(packet);
                 }
@@ -284,12 +282,11 @@ impl DatagramTransport for DtlsUdp {
                             match plaintext.split_first() {
                                 Some((&RAFT, bytes))
                                     if bytes.len() <= FRAME_BYTES
-                                        && received.len() < max_datagrams =>
+                                        && received.len() < frame_limit =>
                                 {
                                     received.push_back(ReceivedDatagram {
                                         source,
                                         bytes: Frame::copy_from_slice(bytes),
-                                        truncated: false,
                                     });
                                 }
                                 Some((&GROUP_KEY, bytes)) => {
@@ -314,10 +311,10 @@ impl DatagramTransport for DtlsUdp {
                 peer.reset(now);
             }
         }
-        if received.is_empty() {
+        if received.is_empty() && progress.oversized == 0 {
             Err(Error::WouldBlock)
         } else {
-            Ok(())
+            Ok(progress)
         }
     }
 }
@@ -581,7 +578,7 @@ mod tests {
     fn receive(node: &mut DtlsUdp) -> Vec<ReceivedDatagram> {
         let mut received = VecDeque::new();
         match node.try_receive(32, &mut received) {
-            Ok(()) => received.into(),
+            Ok(_) => received.into(),
             Err(Error::WouldBlock) => Vec::new(),
             Err(error) => panic!("receive failed: {error}"),
         }

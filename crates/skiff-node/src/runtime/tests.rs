@@ -7,8 +7,8 @@ use skiff_core::{AppendRoute, Effect, Entry, Event, HardState, Message, Node, Wr
 use skiff_storage::MemoryStorage;
 use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
-    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, SendProgress,
-    SimulatedNetwork, UdpTransport,
+    Datagram, DatagramTransport, Error as TransportError, Frame, ReceiveProgress, ReceivedDatagram,
+    SendProgress, SimulatedNetwork, UdpTransport,
 };
 
 use super::{
@@ -54,7 +54,7 @@ impl DatagramTransport for PartialThenBlockedTransport {
         &mut self,
         _max_datagrams: usize,
         received: &mut VecDeque<ReceivedDatagram>,
-    ) -> Result<(), TransportError> {
+    ) -> Result<ReceiveProgress, TransportError> {
         received.clear();
         Err(TransportError::WouldBlock)
     }
@@ -338,7 +338,6 @@ fn draining_saved_receive_work_requests_one_more_socket_poll() {
     runtime.inbound.datagrams.push_back(ReceivedDatagram {
         source: "127.0.0.1:9102".parse().unwrap(),
         bytes: vec![0].into(),
-        truncated: true,
     });
     assert!(runtime.receive().unwrap());
     assert!(!runtime.receive().unwrap());
