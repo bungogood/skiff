@@ -15,8 +15,8 @@ use bytes::{Buf, BytesMut};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, directed_control_prefix,
-    protocol::append_data_frame, validate_receive_limits,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
+    directed_control_prefix, protocol::append_data_frame, validate_receive_limits,
 };
 
 #[cfg(target_os = "linux")]
@@ -144,7 +144,7 @@ fn validate_multicast_config(
 }
 
 impl DatagramTransport for UdpTransport {
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error> {
         let datagrams = directed_control_prefix(datagrams)?;
         let mut sent = 0;
         while sent < datagrams.len() {
@@ -161,7 +161,7 @@ impl DatagramTransport for UdpTransport {
                 Err(error) => return Err(error),
             }
         }
-        Ok(sent)
+        Ok(SendProgress::Sent(sent))
     }
 
     fn try_receive(

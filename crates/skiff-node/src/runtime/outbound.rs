@@ -1,10 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use skiff_core::{AppendRoute, ColdAppend, Effect, Entry, LogIndex, Message, NodeId, Term};
+use skiff_core::{AppendRoute, ColdAppend, Effect, Entry, LogIndex, Message, Node, NodeId, Term};
 use skiff_transport::protocol::{self, AppendBatch, MAX_DATAGRAM_BYTES};
-use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame};
+use skiff_transport::{Datagram, DatagramTransport, Error as TransportError, Frame, SendProgress};
+
+use crate::telemetry::Telemetry;
 
 use super::{Application, Persistence, Runtime, RuntimeError};
 
@@ -74,6 +76,63 @@ impl OutboundQueue {
     pub(super) fn charge(&self) -> usize {
         Outbound::queued_bytes(self.bytes, self.frames.len())
     }
+}
+
+fn record_handoff<'a>(
+    progress: SendProgress,
+    frames: impl Iterator<Item = &'a Outbound>,
+    node: &mut Node,
+    sources: &BTreeMap<SocketAddr, NodeId>,
+    telemetry: &Telemetry,
+    multicast: bool,
+) -> usize {
+    let dropped = matches!(progress, SendProgress::Dropped(_));
+    let sent = matches!(progress, SendProgress::Sent(_));
+    let observe = telemetry.enabled() && !dropped;
+    let mut retired_bytes = 0;
+    let (mut live_bytes, mut gap_bytes, mut udp_repair_bytes) = (0, 0, 0);
+    let mut oldest = None::<Instant>;
+    for outbound in frames {
+        let bytes = outbound.frame.len();
+        retired_bytes += bytes;
+        if observe && let Some(queued_at) = outbound.queued_at {
+            oldest = Some(oldest.map_or(queued_at, |time| time.min(queued_at)));
+        }
+        if observe && sent {
+            match outbound.kind {
+                OutboundKind::MulticastLive => live_bytes += bytes,
+                OutboundKind::Append | OutboundKind::GapRepair
+                    if multicast && !outbound.destination.ip().is_multicast() =>
+                {
+                    udp_repair_bytes += bytes;
+                }
+                OutboundKind::GapRepair if outbound.destination.ip().is_multicast() => {
+                    gap_bytes += bytes;
+                }
+                _ => {}
+            }
+        }
+        if let Some(range) = outbound.append_range {
+            if outbound.kind == OutboundKind::MulticastLive {
+                if sent || dropped {
+                    node.live_send_resolved(range.term, range.through);
+                }
+            } else if sent {
+                let peer = sources.get(&outbound.destination).copied();
+                node.repair_handed_off(range.term, peer, range.first, range.through);
+            }
+        }
+    }
+    telemetry.multicast_bytes_sent(live_bytes, gap_bytes, udp_repair_bytes);
+    if let Some(queued_at) = oldest {
+        telemetry.oldest_sent_frame_age(queued_at.elapsed());
+    }
+    if dropped {
+        telemetry.transport_drop(progress.count());
+    } else {
+        telemetry.handoff(progress.count(), retired_bytes);
+    }
+    retired_bytes
 }
 
 impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
@@ -260,82 +319,56 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     pub(super) fn flush_outbound(&mut self) -> Result<(), RuntimeError> {
         let multicast = self.multicast_group.is_some();
         while !self.outbound.frames.is_empty() {
-            let sent = self.handoff_outbound()?;
-            if sent == 0 {
-                return Ok(());
+            let count = self.outbound.frames.len().min(SEND_BATCH);
+            let mut datagrams = self.outbound.frames.range(..count).map(|item| Datagram {
+                destination: item.destination,
+                bytes: &item.frame,
+            });
+            let mut batch = [datagrams.next().expect("outbound batch is nonempty"); SEND_BATCH];
+            for (slot, datagram) in batch[1..count].iter_mut().zip(datagrams) {
+                *slot = datagram;
             }
-            let observe = self.telemetry.enabled();
-            let mut sent_bytes = 0;
-            let (mut live_bytes, mut gap_bytes) = (0, 0);
-            let mut udp_repair_bytes = 0;
-            let mut oldest = None::<Instant>;
-            for outbound in self.outbound.frames.drain(..sent) {
-                let bytes = outbound.frame.len();
-                sent_bytes += bytes;
-                if observe {
-                    if let Some(queued_at) = outbound.queued_at {
-                        oldest = Some(oldest.map_or(queued_at, |time| time.min(queued_at)));
-                    }
-                    match outbound.kind {
-                        OutboundKind::MulticastLive => live_bytes += bytes,
-                        OutboundKind::Append | OutboundKind::GapRepair
-                            if multicast && !outbound.destination.ip().is_multicast() =>
-                        {
-                            udp_repair_bytes += bytes;
-                        }
-                        OutboundKind::GapRepair if outbound.destination.ip().is_multicast() => {
-                            gap_bytes += bytes;
-                        }
-                        _ => {}
-                    }
+            let mut retired = 0;
+            let mut retired_bytes = 0;
+            let result = loop {
+                if retired == count {
+                    break Ok(());
                 }
-                if let Some(range) = outbound.append_range {
-                    if outbound.kind == OutboundKind::MulticastLive {
-                        self.node.live_send_resolved(range.term, range.through);
-                    } else {
-                        let peer = self.sources.get(&outbound.destination).copied();
-                        self.node
-                            .repair_handed_off(range.term, peer, range.first, range.through);
+                let progress = match self.transport.try_send(&batch[retired..count]) {
+                    Err(TransportError::WouldBlock) => break Ok(()),
+                    Ok(progress) if progress.count() == 0 => break Ok(()),
+                    Ok(progress) if progress.count() <= count - retired => progress,
+                    Ok(_) => {
+                        break Err(RuntimeError::new(
+                            "transport returned an invalid send count",
+                        ));
                     }
-                }
-            }
-            self.telemetry
-                .multicast_bytes_sent(live_bytes, gap_bytes, udp_repair_bytes);
-            if let Some(queued_at) = oldest {
-                self.telemetry.oldest_sent_frame_age(queued_at.elapsed());
-            }
-            self.outbound.urgent = self.outbound.urgent.saturating_sub(sent);
+                    Err(error) => break Err(RuntimeError::new(format!("send failed: {error}"))),
+                };
+                let end = retired + progress.count();
+                retired_bytes += record_handoff(
+                    progress,
+                    self.outbound.frames.range(retired..end),
+                    &mut self.node,
+                    &self.sources,
+                    &self.telemetry,
+                    multicast,
+                );
+                retired = end;
+            };
+            self.outbound.frames.drain(..retired);
+            self.outbound.urgent = self.outbound.urgent.saturating_sub(retired);
             self.outbound.bytes = self
                 .outbound
                 .bytes
-                .checked_sub(sent_bytes)
+                .checked_sub(retired_bytes)
                 .expect("outbound byte accounting remains consistent");
-            self.telemetry.handoff(sent, sent_bytes);
+            result?;
+            if retired < count {
+                break;
+            }
         }
         Ok(())
-    }
-
-    fn handoff_outbound(&mut self) -> Result<usize, RuntimeError> {
-        let count = self.outbound.frames.len().min(SEND_BATCH);
-        let mut datagrams = self.outbound.frames.range(..count).map(|item| Datagram {
-            destination: item.destination,
-            bytes: &item.frame,
-        });
-        let Some(first) = datagrams.next() else {
-            return Ok(0);
-        };
-        let mut batch = [first; SEND_BATCH];
-        for (slot, datagram) in batch[1..count].iter_mut().zip(datagrams) {
-            *slot = datagram;
-        }
-        match self.transport.try_send(&batch[..count]) {
-            Err(TransportError::WouldBlock) => Ok(0),
-            Ok(sent) if sent <= count => Ok(sent),
-            Ok(_) => Err(RuntimeError::new(
-                "transport returned an invalid send count",
-            )),
-            Err(error) => Err(RuntimeError::new(format!("send failed: {error}"))),
-        }
     }
 
     pub(super) fn enqueue_packet(

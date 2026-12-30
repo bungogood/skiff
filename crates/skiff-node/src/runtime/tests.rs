@@ -7,7 +7,8 @@ use skiff_core::{AppendRoute, Effect, Entry, Event, HardState, Message, Node, Wr
 use skiff_storage::MemoryStorage;
 use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
-    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, SimulatedNetwork,
+    Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, SendProgress,
+    SimulatedNetwork,
 };
 
 use super::{
@@ -17,7 +18,10 @@ use super::{
 };
 use crate::telemetry::Telemetry;
 
-const BLOCKED: PartialThenBlockedTransport = PartialThenBlockedTransport { sent_prefix: 0 };
+const BLOCKED: PartialThenBlockedTransport = PartialThenBlockedTransport {
+    dropped_prefix: 0,
+    sent_prefix: 0,
+};
 const TEST_CONFIG: RuntimeConfig = RuntimeConfig {
     election_timeout: (Duration::from_millis(100), Duration::from_millis(200)),
     heartbeat_interval: Duration::from_millis(25),
@@ -26,18 +30,24 @@ const TEST_CONFIG: RuntimeConfig = RuntimeConfig {
 };
 
 struct PartialThenBlockedTransport {
+    dropped_prefix: usize,
     sent_prefix: usize,
 }
 
 impl DatagramTransport for PartialThenBlockedTransport {
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, TransportError> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, TransportError> {
         assert!(datagrams.len() <= SEND_BATCH);
+        if self.dropped_prefix != 0 {
+            let dropped = self.dropped_prefix.min(datagrams.len());
+            self.dropped_prefix -= dropped;
+            return Ok(SendProgress::Dropped(dropped));
+        }
         if self.sent_prefix == 0 {
             return Err(TransportError::WouldBlock);
         }
         let sent = self.sent_prefix.min(datagrams.len());
         self.sent_prefix -= sent;
-        Ok(sent)
+        Ok(SendProgress::Sent(sent))
     }
 
     fn try_receive(
@@ -230,6 +240,7 @@ fn saturated_data_queue_reserves_space_and_hands_control_off_first() {
 fn partial_send_removes_only_sent_datagram_bytes() {
     let destination: SocketAddr = "127.0.0.1:9102".parse().unwrap();
     let mut runtime = runtime(PartialThenBlockedTransport {
+        dropped_prefix: 0,
         sent_prefix: SEND_BATCH + 2,
     });
     for size in std::iter::repeat_n(1, SEND_BATCH).chain([10, 20, 30]) {
@@ -245,6 +256,27 @@ fn partial_send_removes_only_sent_datagram_bytes() {
 
     runtime.flush_outbound().unwrap();
 
+    assert_eq!(runtime.outbound.frames.len(), 1);
+    assert_eq!(runtime.outbound.bytes, 30);
+}
+
+#[test]
+fn a_dropped_prefix_does_not_stop_the_rest_of_a_send_batch() {
+    let mut runtime = runtime(PartialThenBlockedTransport {
+        dropped_prefix: 1,
+        sent_prefix: 1,
+    });
+    for (port, size) in [(9101, 10), (9102, 20), (9102, 30)] {
+        runtime
+            .enqueue_packet(
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                vec![0; size].into(),
+                OutboundKind::Append,
+                None,
+            )
+            .unwrap();
+    }
+    runtime.flush_outbound().unwrap();
     assert_eq!(runtime.outbound.frames.len(), 1);
     assert_eq!(runtime.outbound.bytes, 30);
 }

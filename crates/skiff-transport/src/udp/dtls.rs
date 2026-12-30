@@ -14,7 +14,7 @@ use super::{
     security::{self, UDP_ENCRYPTION_OVERHEAD, UdpCipher},
 };
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
     protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
     validate_receive_limits,
 };
@@ -170,7 +170,10 @@ impl DtlsUdp {
                 peer.reset(now);
                 continue;
             }
-            if !session.drain(&self.udp, endpoint, &peer.pin, now, |_, _, _| Ok(()))? {
+            if session
+                .drain(&self.udp, endpoint, &peer.pin, now, |_, _, _| Ok(()))?
+                .is_none()
+            {
                 peer.reset(now);
             }
         }
@@ -179,63 +182,55 @@ impl DtlsUdp {
 }
 
 impl DatagramTransport for DtlsUdp {
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error> {
+        let Some(datagram) = datagrams.first() else {
+            return Ok(SendProgress::Sent(0));
+        };
+        if let Some(group) = &mut self.group
+            && datagram.destination == group.address
+        {
+            let batch_len = datagrams
+                .iter()
+                .take(SOCKET_BATCH)
+                .take_while(|item| item.destination == group.address)
+                .count();
+            return group.send(&mut self.udp, &datagrams[..batch_len], security::clock()?);
+        }
+        if datagram.bytes.is_empty() || datagram.bytes.len() > FRAME_BYTES {
+            return Err(Error::InvalidInput("invalid DTLS frame length"));
+        }
+        let Some(peer) = self.peers.get_mut(&datagram.destination) else {
+            return Err(Error::InvalidInput("unknown DTLS peer"));
+        };
+        let Some(session) = peer.session.as_mut().filter(|session| session.authorized()) else {
+            return Ok(SendProgress::Dropped(1));
+        };
         let now = Instant::now();
-        let second = security::clock()?;
-        let mut sent = 0;
-        while let Some(datagram) = datagrams.get(sent) {
-            if let Some(group) = &mut self.group
-                && datagram.destination == group.address
-            {
-                let batch_len = datagrams[sent..]
-                    .iter()
-                    .take(SOCKET_BATCH)
-                    .take_while(|item| item.destination == group.address)
-                    .count();
-                match group.send(&mut self.udp, &datagrams[sent..sent + batch_len], second) {
-                    Ok(count) => {
-                        sent += count;
-                        if count < batch_len {
-                            break;
-                        }
-                    }
-                    Err(Error::WouldBlock) if sent != 0 => break,
-                    Err(error) => return Err(error),
-                }
-                continue;
-            }
-            if datagram.bytes.is_empty() || datagram.bytes.len() > FRAME_BYTES {
-                return Err(Error::InvalidInput("invalid DTLS frame length"));
-            }
-            let Some(peer) = self.peers.get_mut(&datagram.destination) else {
-                return Err(Error::InvalidInput("unknown DTLS peer"));
-            };
-            sent += 1;
-            let Some(session) = &mut peer.session else {
-                continue;
-            };
-            if !session.authorized() {
-                continue;
-            }
-            let mut payload = [0; 1 + FRAME_BYTES];
-            payload[0] = RAFT;
-            payload[1..=datagram.bytes.len()].copy_from_slice(datagram.bytes);
-            if session
-                .engine
-                .send_application_data(&payload[..=datagram.bytes.len()])
-                .is_err()
-                || !session.drain(
-                    &self.udp,
-                    datagram.destination,
-                    &peer.pin,
-                    now,
-                    |_, _, _| Ok(()),
-                )?
-            {
+        let mut payload = [0; 1 + FRAME_BYTES];
+        payload[0] = RAFT;
+        payload[1..=datagram.bytes.len()].copy_from_slice(datagram.bytes);
+        if session
+            .engine
+            .send_application_data(&payload[..=datagram.bytes.len()])
+            .is_err()
+        {
+            peer.reset(now);
+            return Ok(SendProgress::Dropped(1));
+        }
+        match session.drain(
+            &self.udp,
+            datagram.destination,
+            &peer.pin,
+            now,
+            |_, _, _| Ok(()),
+        )? {
+            Some(progress) if progress.sent && !progress.dropped => Ok(SendProgress::Sent(1)),
+            Some(_) => Ok(SendProgress::Dropped(1)),
+            None => {
                 peer.reset(now);
+                Ok(SendProgress::Dropped(1))
             }
         }
-        Ok(sent)
     }
 
     fn try_receive(
@@ -280,40 +275,42 @@ impl DatagramTransport for DtlsUdp {
             };
             let source = packet.source;
             if session.engine.handle_packet(&packet.bytes).is_err()
-                || !session.drain(
-                    &self.udp,
-                    source,
-                    &peer.pin,
-                    now,
-                    |connected, pinned, plaintext| {
-                        match plaintext.split_first() {
-                            Some((&RAFT, bytes))
-                                if bytes.len() <= max_datagram_bytes
-                                    && received.len() < max_datagrams =>
-                            {
-                                received.push_back(ReceivedDatagram {
-                                    source,
-                                    bytes: Frame::copy_from_slice(bytes),
-                                    truncated: false,
-                                });
-                            }
-                            Some((&GROUP_KEY, bytes)) => {
-                                if let Some(group) = &mut self.group
-                                    && install_group_key(
-                                        admit_pairwise(connected, pinned),
-                                        source == group.distributor,
-                                        group.cipher.is_some(),
-                                    )
-                                    && let Ok(key) = <[u8; KEY_BYTES]>::try_from(bytes)
+                || session
+                    .drain(
+                        &self.udp,
+                        source,
+                        &peer.pin,
+                        now,
+                        |connected, pinned, plaintext| {
+                            match plaintext.split_first() {
+                                Some((&RAFT, bytes))
+                                    if bytes.len() <= max_datagram_bytes
+                                        && received.len() < max_datagrams =>
                                 {
-                                    group.install(Zeroizing::new(key))?;
+                                    received.push_back(ReceivedDatagram {
+                                        source,
+                                        bytes: Frame::copy_from_slice(bytes),
+                                        truncated: false,
+                                    });
                                 }
+                                Some((&GROUP_KEY, bytes)) => {
+                                    if let Some(group) = &mut self.group
+                                        && install_group_key(
+                                            admit_pairwise(connected, pinned),
+                                            source == group.distributor,
+                                            group.cipher.is_some(),
+                                        )
+                                        && let Ok(key) = <[u8; KEY_BYTES]>::try_from(bytes)
+                                    {
+                                        group.install(Zeroizing::new(key))?;
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        }
-                        Ok(())
-                    },
-                )?
+                            Ok(())
+                        },
+                    )?
+                    .is_none()
             {
                 peer.reset(now);
             }
@@ -381,7 +378,7 @@ impl Group {
         udp: &mut UdpTransport,
         batch: &[Datagram<'_>],
         second: u64,
-    ) -> Result<usize, Error> {
+    ) -> Result<SendProgress, Error> {
         if batch
             .iter()
             .any(|datagram| !append_data_frame(datagram.bytes))
@@ -391,7 +388,7 @@ impl Group {
             ));
         }
         let Some(cipher) = &mut self.cipher else {
-            return Ok(batch.len());
+            return Ok(SendProgress::Dropped(batch.len()));
         };
         let frames = batch
             .iter()
@@ -429,6 +426,12 @@ struct Session {
     next_ping: Instant,
 }
 
+#[derive(Default)]
+struct DrainProgress {
+    sent: bool,
+    dropped: bool,
+}
+
 impl Session {
     fn authorized(&self) -> bool {
         admit_pairwise(self.connected, self.pinned)
@@ -452,20 +455,24 @@ impl Session {
         pin: &CertificateDer<'_>,
         now: Instant,
         mut application: impl FnMut(bool, bool, &[u8]) -> Result<(), Error>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<DrainProgress>, Error> {
         let mut output = [0; MAX_DATAGRAM_BYTES];
+        let mut progress = DrainProgress::default();
         loop {
             match self.engine.poll_output(&mut output) {
                 Output::Packet(bytes) => match udp.socket().send_to(bytes, peer) {
-                    Ok(_) => {}
+                    Ok(_) => progress.sent = true,
                     Err(error)
                         if error.kind() == io::ErrorKind::WouldBlock
-                            || error.kind() == io::ErrorKind::Interrupted => {}
+                            || error.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        progress.dropped = true;
+                    }
                     Err(error) => return Err(error.into()),
                 },
                 Output::PeerCert(cert) => {
                     if cert != pin.as_ref() {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     self.pinned = true;
                 }
@@ -477,8 +484,8 @@ impl Session {
                     self.last_authenticated = now;
                     application(self.connected, self.pinned, data)?;
                 }
-                Output::Timeout(_) => return Ok(true),
-                Output::CloseNotify | Output::BufferTooSmall { .. } => return Ok(false),
+                Output::Timeout(_) => return Ok(Some(progress)),
+                Output::CloseNotify | Output::BufferTooSmall { .. } => return Ok(None),
                 _ => {}
             }
         }

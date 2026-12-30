@@ -9,7 +9,8 @@ use skiff_core::{Entry, Event, HardState, LogIndex, Message, Node, NodeId, Role,
 use skiff_storage::{Config, FileStorage, MemoryStorage, Storage};
 use skiff_transport::protocol;
 use skiff_transport::{
-    Datagram, DatagramTransport, Frame, PendingDatagram, SimulatedNetwork, SimulatedTransport,
+    Datagram, DatagramTransport, Frame, PendingDatagram, SendProgress, SimulatedNetwork,
+    SimulatedTransport,
 };
 
 use super::persistence::{Persistence, max_wal_record_bytes, record_bytes};
@@ -752,8 +753,14 @@ fn replaying_durable_entries_returns_one_cumulative_ack_per_receive_turn() {
         destination: harness.addresses[&2],
         bytes: &frame,
     }];
-    assert_eq!(leader.transport.try_send(&replay).unwrap(), 1);
-    assert_eq!(leader.transport.try_send(&replay).unwrap(), 1);
+    assert_eq!(
+        leader.transport.try_send(&replay).unwrap(),
+        SendProgress::Sent(1)
+    );
+    assert_eq!(
+        leader.transport.try_send(&replay).unwrap(),
+        SendProgress::Sent(1)
+    );
     for packet in harness.network.pending() {
         harness.network.deliver(packet.id).unwrap();
     }
@@ -1010,7 +1017,7 @@ fn send_simulated_frame(
                 bytes: frame
             }])
             .unwrap(),
-        1
+        SendProgress::Sent(1)
     );
     let packet = network
         .pending()

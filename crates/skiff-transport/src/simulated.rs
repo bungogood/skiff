@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 
 use crate::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, directed_control_prefix,
-    validate_receive_limits,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
+    directed_control_prefix, validate_receive_limits,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -179,7 +179,7 @@ impl Drop for SimulatedTransport {
 }
 
 impl DatagramTransport for SimulatedTransport {
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error> {
         let datagrams = directed_control_prefix(datagrams)?;
         let mut state = self.network.state.borrow_mut();
         for datagram in datagrams {
@@ -192,7 +192,7 @@ impl DatagramTransport for SimulatedTransport {
             };
             state.pending.insert(pending.id, pending);
         }
-        Ok(datagrams.len())
+        Ok(SendProgress::Sent(datagrams.len()))
     }
 
     fn try_receive(

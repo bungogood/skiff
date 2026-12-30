@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use skiff_core::{LogPosition, Message};
 use skiff_transport::protocol::encode;
 use skiff_transport::{
-    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SimulatedNetwork, TcpTransport,
-    UdpTransport,
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress, SimulatedNetwork,
+    TcpTransport, UdpTransport,
 };
 
 #[test]
@@ -81,7 +81,7 @@ fn tcp_delivers_frames_to_a_healthy_peer_with_another_peer_offline() {
                 },
             ])
             .unwrap(),
-        2
+        SendProgress::Queued(2)
     );
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut batch = VecDeque::new();
@@ -205,7 +205,10 @@ fn snapshot_offers_use_the_directed_path_only() {
         destination: group,
         bytes: &offer,
     };
-    assert_eq!(sender.try_send(&[directed, multicast]).unwrap(), 1);
+    assert_eq!(
+        sender.try_send(&[directed, multicast]).unwrap(),
+        SendProgress::Sent(1)
+    );
     assert!(matches!(
         sender.try_send(&[multicast]),
         Err(Error::InvalidInput(_))
@@ -293,7 +296,10 @@ fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
             bytes,
         })
         .collect();
-    assert_eq!(sender.try_send(&datagrams).unwrap(), datagrams.len());
+    assert_eq!(
+        sender.try_send(&datagrams).unwrap(),
+        SendProgress::Sent(datagrams.len())
+    );
 
     for (receiver_index, receiver) in receivers.iter_mut().enumerate() {
         let started = Instant::now();

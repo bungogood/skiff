@@ -57,6 +57,14 @@ peer on every transport. Multicast sends new entries and can share a repair
 for overlapping follower gaps; a single reported gap is repaired directly.
 The receiver processes all of these as ordinary AppendEntries.
 
+The send API reports a prefix count and one disposition for that prefix:
+socket-accepted, queued by the transport, or dropped. The reactor reuses the
+same batch descriptors when offering the remaining suffix. TCP drops frames
+when a peer's queue is full or backing off so the next peer can still
+make progress. Transport handoff and drop counters are separate; accepting a
+frame into a TCP queue does not mean it was written to the socket or
+acknowledged by a voter.
+
 V13 frames use CRC32C. Every frame declares the cluster's append budget.
 One or more appends share the same bounded batch
 layout, with the entry term stored only for inherited entries. UDP delivers a frame per

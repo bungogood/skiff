@@ -61,6 +61,27 @@ pub struct Datagram<'a> {
     pub bytes: &'a Frame,
 }
 
+/// The disposition of a contiguous prefix of a send batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendProgress {
+    /// Accepted by the socket. This does not imply delivery.
+    Sent(usize),
+    /// Accepted by the transport's queue, with no socket write implied yet.
+    Queued(usize),
+    /// The transport deliberately discarded this frame. Raft may regenerate it.
+    Dropped(usize),
+}
+
+impl SendProgress {
+    /// Number of frames handled, including intentional drops.
+    #[must_use]
+    pub const fn count(self) -> usize {
+        match self {
+            Self::Sent(count) | Self::Queued(count) | Self::Dropped(count) => count,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 /// A datagram received from a transport.
 pub struct ReceivedDatagram {
@@ -77,13 +98,15 @@ pub struct ReceivedDatagram {
 /// A stream adapter handles its own framing. The interface does not guarantee
 /// delivery or ordering; Raft handles missing or reordered frames.
 pub trait DatagramTransport {
-    /// Attempts to send an ordered prefix of the supplied datagrams.
+    /// Handles an ordered prefix without waiting. The caller retains the
+    /// unhandled suffix and can offer it again. A transport can report a drop
+    /// to retire work for a backpressured peer without blocking other peers.
     ///
     /// # Errors
     ///
-    /// Returns an I/O or configuration error, or [`Error::WouldBlock`] if no
-    /// datagram can be accepted immediately.
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error>;
+    /// Returns an I/O or configuration error, or [`Error::WouldBlock`] if the
+    /// transport can't make progress on this batch now.
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error>;
 
     /// Receives up to `max_datagrams` without blocking, replacing the contents
     /// of the caller's reusable batch.
@@ -101,7 +124,7 @@ pub trait DatagramTransport {
 }
 
 impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error> {
         (**self).try_send(datagrams)
     }
 

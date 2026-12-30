@@ -11,7 +11,10 @@ use rustls::{ClientConnection, ServerConnection, Stream};
 use socket2::{Domain, Protocol, Socket, Type};
 use tls::Tls;
 
-use crate::{Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, validate_receive_limits};
+use crate::{
+    Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
+    validate_receive_limits,
+};
 
 const HELLO_MAGIC: [u8; 4] = *b"SKTC";
 const HELLO_BYTES: usize = 6;
@@ -145,31 +148,39 @@ impl TcpTransport {
 }
 
 impl DatagramTransport for TcpTransport {
-    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
+    fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error> {
         let now = Instant::now();
-        let mut accepted = 0;
+        let mut queued = None;
+        let mut count = 0;
         for datagram in datagrams {
             if datagram.bytes.is_empty() || datagram.bytes.len() > usize::from(u16::MAX) {
-                return if accepted == 0 {
-                    Err(Error::InvalidInput("invalid TCP frame length"))
-                } else {
-                    Ok(accepted)
-                };
+                if count == 0 {
+                    return Err(Error::InvalidInput("invalid TCP frame length"));
+                }
+                break;
             }
             let Some(peer) = self.peers.get_mut(&datagram.destination) else {
-                return if accepted == 0 {
-                    Err(Error::InvalidInput("unknown TCP peer"))
-                } else {
-                    Ok(accepted)
-                };
+                if count == 0 {
+                    return Err(Error::InvalidInput("unknown TCP peer"));
+                }
+                break;
             };
-            if now >= peer.retry_at {
+            let can_queue = now >= peer.retry_at && peer.frames.has_room(datagram.bytes.len());
+            if queued.is_some_and(|prior| prior != can_queue) {
+                break;
+            }
+            if can_queue {
                 peer.frames.enqueue(datagram.bytes);
             }
-            accepted += 1;
+            queued = Some(can_queue);
+            count += 1;
         }
         self.pump_sends(now);
-        Ok(accepted)
+        Ok(if queued == Some(false) {
+            SendProgress::Dropped(count)
+        } else {
+            SendProgress::Queued(count)
+        })
     }
 
     fn try_receive(
@@ -300,13 +311,15 @@ struct SendQueue {
 }
 
 impl SendQueue {
-    fn enqueue(&mut self, frame: &Frame) {
+    fn has_room(&self, bytes: usize) -> bool {
         // Bound each peer independently. On overload, discard the new whole
         // frame rather than stall peers that can still form a quorum.
-        if self.queue.len() < QUEUE_FRAMES && self.queued_bytes + frame.len() <= QUEUE_BYTES {
-            self.queued_bytes += frame.len();
-            self.queue.push_back(frame.clone());
-        }
+        self.queue.len() < QUEUE_FRAMES && self.queued_bytes + bytes <= QUEUE_BYTES
+    }
+
+    fn enqueue(&mut self, frame: &Frame) {
+        self.queued_bytes += frame.len();
+        self.queue.push_back(frame.clone());
     }
 
     fn write(&mut self, stream: &mut impl Write, hello: &[u8]) -> io::Result<()> {
@@ -465,13 +478,16 @@ impl Incoming {
             return Ok(None);
         }
         self.offset = 0;
+        let mut bytes = self
+            .buffer
+            .split_to(std::mem::take(&mut self.frame_len))
+            .freeze();
+        let truncated = bytes.len() > max_bytes;
+        bytes.truncate(max_bytes);
         Ok(Some(ReceivedDatagram {
             source: self.peer.expect("handshake completed"),
-            bytes: self
-                .buffer
-                .split_to(std::mem::take(&mut self.frame_len))
-                .freeze(),
-            truncated: false,
+            bytes,
+            truncated,
         }))
     }
 }
@@ -524,4 +540,77 @@ fn read_available(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_peer_queue_returns_a_drop_prefix_before_the_healthy_peer() {
+        let full_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let full = full_listener.local_addr().unwrap();
+        let healthy = healthy_listener.local_addr().unwrap();
+        let mut transport =
+            TcpTransport::bind("127.0.0.1:0".parse().unwrap(), [full, healthy]).unwrap();
+        let frame = Frame::from_static(b"payload");
+        let queue = &mut transport.peers.get_mut(&full).unwrap().frames;
+        for _ in 0..QUEUE_FRAMES {
+            queue.enqueue(&frame);
+        }
+        let batch = [
+            Datagram {
+                destination: full,
+                bytes: &frame,
+            },
+            Datagram {
+                destination: healthy,
+                bytes: &frame,
+            },
+        ];
+        assert_eq!(
+            transport.try_send(&batch).unwrap(),
+            SendProgress::Dropped(1)
+        );
+        assert_eq!(
+            transport.try_send(&batch[1..]).unwrap(),
+            SendProgress::Queued(1)
+        );
+    }
+
+    #[test]
+    fn a_partially_read_frame_respects_the_current_receive_limit() {
+        let source: SocketAddr = "127.0.0.1:19302".parse().unwrap();
+        let mut transport = TcpTransport::bind("127.0.0.1:0".parse().unwrap(), [source]).unwrap();
+        let mut stream = TcpStream::connect(transport.local_addr()).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.write_all(b"SKTC").unwrap();
+        stream.write_all(&source.port().to_be_bytes()).unwrap();
+        stream.write_all(b"\0\x10ab").unwrap();
+        let mut batch = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !transport
+            .incoming
+            .front()
+            .is_some_and(|incoming| incoming.offset == 2 && incoming.frame_len == 16)
+        {
+            assert!(matches!(
+                transport.try_receive(1, 16, &mut batch),
+                Err(Error::WouldBlock)
+            ));
+            assert!(Instant::now() < deadline, "partial frame was not read");
+            std::thread::yield_now();
+        }
+        stream.write_all(b"cdefghijklmnop").unwrap();
+        loop {
+            match transport.try_receive(1, 5, &mut batch) {
+                Ok(()) => break,
+                Err(Error::WouldBlock) if Instant::now() < deadline => std::thread::yield_now(),
+                result => panic!("unexpected TCP receive result: {result:?}"),
+            }
+        }
+        assert_eq!(batch[0].bytes.as_ref(), b"abcde");
+        assert!(batch[0].truncated);
+    }
 }

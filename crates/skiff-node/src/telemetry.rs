@@ -28,9 +28,11 @@ macro_rules! instruments {
 instruments! {
     meter;
     handoff_frames: Counter<u64> = counter(meter, "skiff.network.handoff.frames",
-        "Frames retired by the runtime after handing them to the transport", "{datagram}"),
+        "Frames accepted by the socket or by a transport queue", "{datagram}"),
     outbound_drops: Counter<u64> = counter(meter, "skiff.network.outbound.drops",
         "Frames discarded because the outbound queue is full", "{datagram}"),
+    transport_drops: Counter<u64> = counter(meter, "skiff.network.transport.drops",
+        "Frames discarded by the transport during handoff", "{datagram}"),
     oldest_sent_frame_age_ns: Histogram<u64> =
         duration_histogram(meter, "skiff.network.outbound.oldest_sent.duration",
             "Age of the oldest frame accepted in an outbound send batch"),
@@ -147,6 +149,12 @@ impl Telemetry {
     pub(crate) fn outbound_queue_drop(&self) {
         if let Some(inner) = &self.inner {
             inner.outbound_drops.add(1, &[]);
+        }
+    }
+
+    pub(crate) fn transport_drop(&self, datagrams: usize) {
+        if let Some(inner) = &self.inner {
+            inner.transport_drops.add(as_u64(datagrams), &[]);
         }
     }
 
