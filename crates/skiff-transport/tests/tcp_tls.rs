@@ -11,6 +11,7 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use skiff_transport::protocol::MAX_DATAGRAM_BYTES;
 use skiff_transport::{Datagram, DatagramTransport, Error, Frame, TcpTransport};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -78,20 +79,19 @@ fn tls_transfers_framed_data_in_both_directions() {
         [(second_addr, &second.cert)],
     )
     .unwrap();
-    let large = Frame::from(vec![0x42; usize::from(u16::MAX)]);
     let small = Frame::from_static(b"next frame");
-    sender
-        .try_send(&[
-            Datagram {
-                destination: second_addr,
-                bytes: &large,
-            },
-            Datagram {
-                destination: second_addr,
-                bytes: &small,
-            },
-        ])
-        .unwrap();
+    let expected: Vec<_> = (0..64)
+        .map(|index| Frame::from(vec![index; MAX_DATAGRAM_BYTES]))
+        .chain([small.clone()])
+        .collect();
+    let batch: Vec<_> = expected
+        .iter()
+        .map(|bytes| Datagram {
+            destination: second_addr,
+            bytes,
+        })
+        .collect();
+    sender.try_send(&batch).unwrap();
     receiver
         .try_send(&[Datagram {
             destination: first_addr,
@@ -102,13 +102,13 @@ fn tls_transfers_framed_data_in_both_directions() {
     let deadline = Instant::now() + TIMEOUT;
     let mut forward = Vec::new();
     let mut reverse = Vec::new();
-    while forward.len() < 2 || reverse.is_empty() {
+    while forward.len() < expected.len() || reverse.is_empty() {
         forward.extend(receive(&mut receiver, first_addr));
         reverse.extend(receive(&mut sender, second_addr));
         assert!(Instant::now() < deadline, "TLS frames did not arrive");
         thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(forward, [large, small.clone()]);
+    assert_eq!(forward, expected);
     assert_eq!(reverse, [small]);
 }
 
@@ -174,7 +174,7 @@ fn tls_rejects_a_ca_valid_certificate_for_the_wrong_endpoint() {
 
 fn receive(transport: &mut TcpTransport, peer: SocketAddr) -> Vec<Frame> {
     let mut frames = VecDeque::new();
-    match transport.try_receive(4, usize::from(u16::MAX), &mut frames) {
+    match transport.try_receive(4, &mut frames) {
         Ok(()) => frames
             .into_iter()
             .map(|frame| {

@@ -16,7 +16,7 @@ use super::{
 use crate::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
     protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
-    validate_receive_limits,
+    validate_receive_batch,
 };
 
 const PING: u8 = 0;
@@ -236,18 +236,16 @@ impl DatagramTransport for DtlsUdp {
     fn try_receive(
         &mut self,
         max_datagrams: usize,
-        max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error> {
         received.clear();
-        validate_receive_limits(max_datagrams, max_datagram_bytes)?;
+        validate_receive_batch(max_datagrams)?;
         let now = Instant::now();
         self.maintain(now)?;
         if let Some(cipher) = self.group.as_mut().and_then(|group| group.cipher.as_mut()) {
             cipher.observe_clock(security::clock()?);
         }
-        self.udp
-            .try_receive(max_datagrams, MAX_DATAGRAM_BYTES, &mut self.inbound)?;
+        self.udp.try_receive(max_datagrams, &mut self.inbound)?;
         for mut packet in self.inbound.drain(..) {
             if packet.truncated {
                 continue;
@@ -260,7 +258,7 @@ impl DatagramTransport for DtlsUdp {
                         .and_then(|group| group.cipher.as_mut())
                         .is_some_and(|cipher| cipher.open(&mut packet))
                     && append_data_frame(&packet.bytes)
-                    && packet.bytes.len() <= max_datagram_bytes
+                    && packet.bytes.len() <= FRAME_BYTES
                     && received.len() < max_datagrams
                 {
                     received.push_back(packet);
@@ -284,7 +282,7 @@ impl DatagramTransport for DtlsUdp {
                         |connected, pinned, plaintext| {
                             match plaintext.split_first() {
                                 Some((&RAFT, bytes))
-                                    if bytes.len() <= max_datagram_bytes
+                                    if bytes.len() <= FRAME_BYTES
                                         && received.len() < max_datagrams =>
                                 {
                                     received.push_back(ReceivedDatagram {
@@ -579,7 +577,7 @@ mod tests {
 
     fn receive(node: &mut DtlsUdp) -> Vec<ReceivedDatagram> {
         let mut received = VecDeque::new();
-        match node.try_receive(32, MAX_DATAGRAM_BYTES, &mut received) {
+        match node.try_receive(32, &mut received) {
             Ok(()) => received.into(),
             Err(Error::WouldBlock) => Vec::new(),
             Err(error) => panic!("receive failed: {error}"),

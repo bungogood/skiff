@@ -87,9 +87,9 @@ impl SendProgress {
 pub struct ReceivedDatagram {
     /// Source socket address.
     pub source: SocketAddr,
-    /// Received payload, bounded by the requested maximum size.
+    /// Received payload, bounded by [`protocol::MAX_DATAGRAM_BYTES`].
     pub bytes: Frame,
-    /// Whether bytes beyond the requested maximum size were discarded.
+    /// Whether bytes beyond the receive ceiling were discarded.
     pub truncated: bool,
 }
 
@@ -109,7 +109,8 @@ pub trait DatagramTransport {
     fn try_send(&mut self, datagrams: &[Datagram<'_>]) -> Result<SendProgress, Error>;
 
     /// Receives up to `max_datagrams` without blocking, replacing the contents
-    /// of the caller's reusable batch.
+    /// of the caller's reusable batch. The wire format fixes the frame-size
+    /// ceiling; callers only choose how much work to poll at once.
     ///
     /// # Errors
     ///
@@ -118,7 +119,6 @@ pub trait DatagramTransport {
     fn try_receive(
         &mut self,
         max_datagrams: usize,
-        max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error>;
 }
@@ -131,16 +131,15 @@ impl<T: DatagramTransport + ?Sized> DatagramTransport for Box<T> {
     fn try_receive(
         &mut self,
         max_datagrams: usize,
-        max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error> {
-        (**self).try_receive(max_datagrams, max_datagram_bytes, received)
+        (**self).try_receive(max_datagrams, received)
     }
 }
 
-fn validate_receive_limits(max_datagrams: usize, max_datagram_bytes: usize) -> Result<(), Error> {
-    if max_datagrams == 0 || max_datagram_bytes == 0 {
-        return Err(Error::InvalidInput("receive limits must be positive"));
+fn validate_receive_batch(max_datagrams: usize) -> Result<(), Error> {
+    if max_datagrams == 0 {
+        return Err(Error::InvalidInput("receive batch size must be positive"));
     }
     Ok(())
 }

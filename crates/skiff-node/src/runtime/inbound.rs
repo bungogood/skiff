@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use skiff_core::{Event, Message, NodeId};
-use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
+use skiff_transport::protocol;
 use skiff_transport::{DatagramTransport, Error as TransportError, Frame, ReceivedDatagram};
 
 use super::{Application, Persistence, Runtime, RuntimeError};
@@ -135,11 +135,10 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn poll_inbound(&mut self) -> Result<(), RuntimeError> {
-        match self.transport.try_receive(
-            RECEIVE_BATCH,
-            MAX_DATAGRAM_BYTES,
-            &mut self.inbound.datagrams,
-        ) {
+        match self
+            .transport
+            .try_receive(RECEIVE_BATCH, &mut self.inbound.datagrams)
+        {
             Ok(()) | Err(TransportError::WouldBlock) => Ok(()),
             Err(error) => Err(RuntimeError::new(format!("receive failed: {error}"))),
         }

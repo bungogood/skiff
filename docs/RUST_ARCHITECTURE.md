@@ -57,6 +57,10 @@ peer on every transport. Multicast sends new entries and can share a repair
 for overlapping follower gaps; a single reported gap is repaired directly.
 The receiver processes all of these as ordinary AppendEntries.
 
+Receive polls limit the number of frames, not their size. The transport
+enforces the fixed wire ceiling of 1,452 bytes, and the decoder separately
+checks the cluster's configured budget.
+
 The send API reports a prefix count and one disposition for that prefix:
 socket-accepted, queued by the transport, or dropped. The reactor reuses the
 same batch descriptors when offering the remaining suffix. TCP drops frames

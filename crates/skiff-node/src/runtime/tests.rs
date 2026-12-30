@@ -53,7 +53,6 @@ impl DatagramTransport for PartialThenBlockedTransport {
     fn try_receive(
         &mut self,
         _max_datagrams: usize,
-        _max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), TransportError> {
         received.clear();
@@ -150,9 +149,7 @@ fn executes_persistence_and_send_effects_through_shared_interfaces() {
     );
 
     let Err(skiff_transport::Error::WouldBlock) =
-        runtime
-            .transport
-            .try_receive(1, MAX_DATAGRAM_BYTES, &mut VecDeque::new())
+        runtime.transport.try_receive(1, &mut VecDeque::new())
     else {
         panic!("expected the empty transport to block");
     };

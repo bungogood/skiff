@@ -13,7 +13,7 @@ use tls::Tls;
 
 use crate::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
-    validate_receive_limits,
+    protocol::MAX_DATAGRAM_BYTES, validate_receive_batch,
 };
 
 const HELLO_MAGIC: [u8; 4] = *b"SKTC";
@@ -153,7 +153,7 @@ impl DatagramTransport for TcpTransport {
         let mut queued = None;
         let mut count = 0;
         for datagram in datagrams {
-            if datagram.bytes.is_empty() || datagram.bytes.len() > usize::from(u16::MAX) {
+            if datagram.bytes.is_empty() || datagram.bytes.len() > MAX_DATAGRAM_BYTES {
                 if count == 0 {
                     return Err(Error::InvalidInput("invalid TCP frame length"));
                 }
@@ -186,11 +186,10 @@ impl DatagramTransport for TcpTransport {
     fn try_receive(
         &mut self,
         max_datagrams: usize,
-        max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error> {
         received.clear();
-        validate_receive_limits(max_datagrams, max_datagram_bytes)?;
+        validate_receive_batch(max_datagrams)?;
         let now = Instant::now();
         self.pump_sends(now);
         self.accept(now)?;
@@ -200,7 +199,7 @@ impl DatagramTransport for TcpTransport {
                 break;
             };
             let old_peer = incoming.peer;
-            match incoming.receive(&self.peers, max_datagram_bytes, self.tls.as_ref()) {
+            match incoming.receive(&self.peers, self.tls.as_ref()) {
                 Ok(frame) => {
                     if old_peer.is_none()
                         && let Some(peer) = incoming.peer
@@ -421,7 +420,6 @@ impl Incoming {
     fn receive(
         &mut self,
         peers: &BTreeMap<SocketAddr, Outgoing>,
-        max_bytes: usize,
         security: Option<&Tls>,
     ) -> io::Result<Option<ReceivedDatagram>> {
         if self.peer.is_none() {
@@ -457,7 +455,7 @@ impl Incoming {
                 return Ok(None);
             }
             let length = usize::from(u16::from_be_bytes([self.header[0], self.header[1]]));
-            if length == 0 || length > max_bytes {
+            if length == 0 || length > MAX_DATAGRAM_BYTES {
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
             // Only the unused tail stays writable. Reclaim the allocation if
@@ -478,16 +476,13 @@ impl Incoming {
             return Ok(None);
         }
         self.offset = 0;
-        let mut bytes = self
-            .buffer
-            .split_to(std::mem::take(&mut self.frame_len))
-            .freeze();
-        let truncated = bytes.len() > max_bytes;
-        bytes.truncate(max_bytes);
         Ok(Some(ReceivedDatagram {
             source: self.peer.expect("handshake completed"),
-            bytes,
-            truncated,
+            bytes: self
+                .buffer
+                .split_to(std::mem::take(&mut self.frame_len))
+                .freeze(),
+            truncated: false,
         }))
     }
 }
@@ -580,37 +575,35 @@ mod tests {
     }
 
     #[test]
-    fn a_partially_read_frame_respects_the_current_receive_limit() {
+    fn oversized_tcp_frames_are_rejected_before_reading_the_body() {
         let source: SocketAddr = "127.0.0.1:19302".parse().unwrap();
-        let mut transport = TcpTransport::bind("127.0.0.1:0".parse().unwrap(), [source]).unwrap();
+        let transport = TcpTransport::bind("127.0.0.1:0".parse().unwrap(), [source]).unwrap();
         let mut stream = TcpStream::connect(transport.local_addr()).unwrap();
-        stream.set_nodelay(true).unwrap();
         stream.write_all(b"SKTC").unwrap();
         stream.write_all(&source.port().to_be_bytes()).unwrap();
-        stream.write_all(b"\0\x10ab").unwrap();
-        let mut batch = VecDeque::new();
+        let length = u16::try_from(MAX_DATAGRAM_BYTES + 1).unwrap();
+        stream.write_all(&length.to_be_bytes()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !transport
-            .incoming
-            .front()
-            .is_some_and(|incoming| incoming.offset == 2 && incoming.frame_len == 16)
-        {
-            assert!(matches!(
-                transport.try_receive(1, 16, &mut batch),
-                Err(Error::WouldBlock)
-            ));
-            assert!(Instant::now() < deadline, "partial frame was not read");
-            std::thread::yield_now();
-        }
-        stream.write_all(b"cdefghijklmnop").unwrap();
+        let (socket, address) = loop {
+            match transport.listener.accept() {
+                Ok(connection) => break connection,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                result => panic!("unexpected TCP accept result: {result:?}"),
+            }
+        };
+        socket.set_nonblocking(true).unwrap();
+        let mut incoming = Incoming::new(socket, address, Instant::now(), None);
         loop {
-            match transport.try_receive(1, 5, &mut batch) {
-                Ok(()) => break,
-                Err(Error::WouldBlock) if Instant::now() < deadline => std::thread::yield_now(),
-                result => panic!("unexpected TCP receive result: {result:?}"),
+            match incoming.receive(&transport.peers, None) {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => break,
+                Ok(None) if Instant::now() < deadline => std::thread::yield_now(),
+                result => panic!("unexpected oversized TCP frame result: {result:?}"),
             }
         }
-        assert_eq!(batch[0].bytes.as_ref(), b"abcde");
-        assert!(batch[0].truncated);
+        assert_eq!(incoming.buffer.capacity(), 0);
     }
 }

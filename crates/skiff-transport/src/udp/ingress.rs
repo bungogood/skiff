@@ -4,7 +4,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::bypass::Receiver;
-use crate::{Frame, ReceivedDatagram};
+use crate::{Frame, ReceivedDatagram, protocol::MAX_DATAGRAM_BYTES};
 
 pub(super) struct MulticastRx {
     group: SocketAddrV4,
@@ -33,7 +33,6 @@ impl MulticastRx {
     pub(super) fn receive(
         &mut self,
         limit: usize,
-        max_bytes: usize,
         output: &mut VecDeque<ReceivedDatagram>,
     ) -> io::Result<()> {
         if output.len() < limit && self.pending.is_empty() {
@@ -43,20 +42,14 @@ impl MulticastRx {
                 {
                     self.pending.push_back(ReceivedDatagram {
                         source: source.into(),
-                        bytes: Frame::copy_from_slice(data),
-                        truncated: false,
+                        bytes: Frame::copy_from_slice(&data[..data.len().min(MAX_DATAGRAM_BYTES)]),
+                        truncated: data.len() > MAX_DATAGRAM_BYTES,
                     });
                 }
             }
         }
         let count = (limit - output.len()).min(self.pending.len());
-        for mut datagram in self.pending.drain(..count) {
-            if datagram.bytes.len() > max_bytes {
-                datagram.bytes.truncate(max_bytes);
-                datagram.truncated = true;
-            }
-            output.push_back(datagram);
-        }
+        output.extend(self.pending.drain(..count));
         Ok(())
     }
 }

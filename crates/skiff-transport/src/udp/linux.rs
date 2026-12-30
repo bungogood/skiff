@@ -8,7 +8,7 @@ use std::ptr;
 use bytes::BytesMut;
 use socket2::{SockAddr, SockAddrStorage};
 
-use super::{SOCKET_BATCH, prepare_buffer, received_frame};
+use super::{RECEIVE_SLOT_BYTES, SOCKET_BATCH, prepare_buffer, received_frame};
 use crate::{Datagram, Error, ReceivedDatagram};
 
 pub(super) fn send_batch(socket: &UdpSocket, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
@@ -67,13 +67,12 @@ pub(super) fn receive_batch(
     socket: &UdpSocket,
     received: &mut VecDeque<ReceivedDatagram>,
     limit: usize,
-    capacity: usize,
     buffer: &mut BytesMut,
 ) -> Result<(), Error> {
     while received.len() < limit {
-        prepare_buffer(buffer, capacity);
+        prepare_buffer(buffer);
         let slots = (limit - received.len())
-            .min(buffer.len() / capacity)
+            .min(buffer.len() / RECEIVE_SLOT_BYTES)
             .min(SOCKET_BATCH);
         let mut addresses: [SockAddrStorage; SOCKET_BATCH] =
             std::array::from_fn(|_| SockAddrStorage::zeroed());
@@ -87,7 +86,7 @@ pub(super) fn receive_batch(
             .iter_mut()
             .zip(&mut iovecs)
             .zip(&mut addresses)
-            .zip(buffer.chunks_exact_mut(capacity).take(slots))
+            .zip(buffer.chunks_exact_mut(RECEIVE_SLOT_BYTES).take(slots))
         {
             *iovec = libc::iovec {
                 iov_base: slot.as_mut_ptr().cast(),
@@ -136,7 +135,6 @@ pub(super) fn receive_batch(
                 .expect("IPv4 or IPv6 source address");
             received.push_back(received_frame(
                 buffer,
-                capacity,
                 message.msg_len as usize,
                 source,
                 header.msg_flags & libc::MSG_TRUNC != 0,

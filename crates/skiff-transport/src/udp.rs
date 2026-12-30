@@ -16,7 +16,9 @@ use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
-    directed_control_prefix, protocol::append_data_frame, validate_receive_limits,
+    directed_control_prefix,
+    protocol::{MAX_DATAGRAM_BYTES, append_data_frame},
+    validate_receive_batch,
 };
 
 #[cfg(target_os = "linux")]
@@ -26,6 +28,7 @@ use linux::{receive_batch, send_batch};
 
 const SOCKET_BATCH: usize = 32;
 const RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
+const RECEIVE_SLOT_BYTES: usize = MAX_DATAGRAM_BYTES + 1;
 
 #[derive(Debug)]
 /// A nonblocking datagram transport backed by [`UdpSocket`].
@@ -167,24 +170,19 @@ impl DatagramTransport for UdpTransport {
     fn try_receive(
         &mut self,
         max_datagrams: usize,
-        max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error> {
         received.clear();
-        validate_receive_limits(max_datagrams, max_datagram_bytes)?;
-        let capacity = max_datagram_bytes
-            .checked_add(1)
-            .ok_or(Error::InvalidInput("maximum datagram size is too large"))?;
+        validate_receive_batch(max_datagrams)?;
         receive_from(
             &self.socket,
             received,
             max_datagrams,
-            capacity,
             &mut self.receive_buffer,
         )?;
         #[cfg(all(target_os = "linux", any(feature = "af-xdp", feature = "dpdk")))]
         if let Some(ingress) = &mut self.ingress {
-            ingress.receive(max_datagrams, max_datagram_bytes, received)?;
+            ingress.receive(max_datagrams, received)?;
         }
         if received.is_empty() {
             Err(Error::WouldBlock)
@@ -217,35 +215,34 @@ fn send_to(socket: &UdpSocket, datagrams: &[Datagram<'_>]) -> Result<usize, Erro
 
 // Frames can outlive this call and share an allocation. Only the unused
 // tail stays writable; an idle poll does not consume a slot.
-fn prepare_buffer(buffer: &mut BytesMut, capacity: usize) {
-    if buffer.len() < capacity {
-        let slots = (RECEIVE_BUFFER_BYTES / capacity).clamp(1, SOCKET_BATCH);
+fn prepare_buffer(buffer: &mut BytesMut) {
+    if buffer.len() < RECEIVE_SLOT_BYTES {
+        let slots = (RECEIVE_BUFFER_BYTES / RECEIVE_SLOT_BYTES).clamp(1, SOCKET_BATCH);
         buffer.clear();
-        buffer.resize(capacity * slots, 0);
+        buffer.resize(RECEIVE_SLOT_BYTES * slots, 0);
     }
 }
 
 fn received_frame(
     buffer: &mut BytesMut,
-    capacity: usize,
     length: usize,
     source: SocketAddr,
     truncated: bool,
 ) -> ReceivedDatagram {
-    let max_datagram_bytes = capacity - 1;
-    let truncated = truncated || length > max_datagram_bytes;
-    let length = length.min(max_datagram_bytes);
+    let truncated = truncated || length > MAX_DATAGRAM_BYTES;
+    let length = length.min(MAX_DATAGRAM_BYTES);
     // Small entries may stay in the log for a long time. Keep them from
     // pinning the receive slab when their slot is at least four times as wide.
-    let bytes = if !truncated && length <= capacity / 4 && append_data_frame(&buffer[..length]) {
-        let bytes = Frame::copy_from_slice(&buffer[..length]);
-        buffer.advance(capacity);
-        bytes
-    } else {
-        let mut bytes = buffer.split_to(capacity).freeze();
-        bytes.truncate(length);
-        bytes
-    };
+    let bytes =
+        if !truncated && length <= RECEIVE_SLOT_BYTES / 4 && append_data_frame(&buffer[..length]) {
+            let bytes = Frame::copy_from_slice(&buffer[..length]);
+            buffer.advance(RECEIVE_SLOT_BYTES);
+            bytes
+        } else {
+            let mut bytes = buffer.split_to(RECEIVE_SLOT_BYTES).freeze();
+            bytes.truncate(length);
+            bytes
+        };
     ReceivedDatagram {
         source,
         bytes,
@@ -257,18 +254,17 @@ fn receive_from(
     socket: &UdpSocket,
     received: &mut VecDeque<ReceivedDatagram>,
     limit: usize,
-    capacity: usize,
     buffer: &mut BytesMut,
 ) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     if limit - received.len() > 1 {
-        return receive_batch(socket, received, limit, capacity, buffer);
+        return receive_batch(socket, received, limit, buffer);
     }
     while received.len() < limit {
-        prepare_buffer(buffer, capacity);
-        match socket.recv_from(&mut buffer[..capacity]) {
+        prepare_buffer(buffer);
+        match socket.recv_from(&mut buffer[..RECEIVE_SLOT_BYTES]) {
             Ok((length, source)) => {
-                received.push_back(received_frame(buffer, capacity, length, source, false));
+                received.push_back(received_frame(buffer, length, source, false));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -283,12 +279,11 @@ mod tests {
     use skiff_core::{Entry, Message};
 
     use super::*;
-    use crate::protocol::{MAX_DATAGRAM_BYTES, encode};
+    use crate::protocol::encode;
 
     #[test]
     fn small_appends_do_not_hold_large_receive_slots() {
         let source = "127.0.0.1:9402".parse().unwrap();
-        let capacity = MAX_DATAGRAM_BYTES + 1;
         for (command_len, copied) in [(24, true), (1200, false)] {
             let frame = encode(&Message::AppendEntries {
                 term: 1,
@@ -302,13 +297,13 @@ mod tests {
                 }),
             })
             .unwrap();
-            let mut slab = BytesMut::zeroed(2 * capacity);
+            let mut slab = BytesMut::zeroed(2 * RECEIVE_SLOT_BYTES);
             slab[..frame.len()].copy_from_slice(&frame);
             let slot = slab.as_ptr();
-            let received = received_frame(&mut slab, capacity, frame.len(), source, false);
+            let received = received_frame(&mut slab, frame.len(), source, false);
             assert_eq!(received.bytes, frame);
             assert_eq!(received.bytes.as_ptr() != slot, copied);
-            assert_eq!(slab.len(), capacity);
+            assert_eq!(slab.len(), RECEIVE_SLOT_BYTES);
         }
     }
 }

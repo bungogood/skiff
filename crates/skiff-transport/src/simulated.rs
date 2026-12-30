@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::{
     Datagram, DatagramTransport, Error, Frame, ReceivedDatagram, SendProgress,
-    directed_control_prefix, validate_receive_limits,
+    directed_control_prefix, protocol::MAX_DATAGRAM_BYTES, validate_receive_batch,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -198,11 +198,10 @@ impl DatagramTransport for SimulatedTransport {
     fn try_receive(
         &mut self,
         max_datagrams: usize,
-        max_datagram_bytes: usize,
         received: &mut VecDeque<ReceivedDatagram>,
     ) -> Result<(), Error> {
         received.clear();
-        validate_receive_limits(max_datagrams, max_datagram_bytes)?;
+        validate_receive_batch(max_datagrams)?;
         let mut state = self.network.state.borrow_mut();
         let queue = state
             .bound
@@ -215,8 +214,8 @@ impl DatagramTransport for SimulatedTransport {
             let Some(mut datagram) = queue.pop_front() else {
                 break;
             };
-            if datagram.bytes.len() > max_datagram_bytes {
-                datagram.bytes = datagram.bytes.slice(0..max_datagram_bytes);
+            if datagram.bytes.len() > MAX_DATAGRAM_BYTES {
+                datagram.bytes.truncate(MAX_DATAGRAM_BYTES);
                 datagram.truncated = true;
             }
             received.push_back(datagram);
