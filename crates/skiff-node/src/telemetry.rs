@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,8 @@ instruments! {
         "Frames discarded because the outbound queue is full", "{datagram}"),
     transport_drops: Counter<u64> = counter(meter, "skiff.network.transport.drops",
         "Frames discarded by the transport during handoff", "{datagram}"),
+    send_mtu_exceeded: Counter<u64> = counter(meter, "skiff.network.send.mtu_exceeded",
+        "UDP sends rejected with EMSGSIZE, by attempted destination", "{datagram}"),
     oldest_sent_frame_age_ns: Histogram<u64> =
         duration_histogram(meter, "skiff.network.outbound.oldest_sent.duration",
             "Age of the oldest frame accepted in an outbound send batch"),
@@ -155,6 +158,14 @@ impl Telemetry {
     pub(crate) fn transport_drop(&self, datagrams: usize) {
         if let Some(inner) = &self.inner {
             inner.transport_drops.add(as_u64(datagrams), &[]);
+        }
+    }
+
+    pub(crate) fn send_mtu_exceeded(&self, destination: SocketAddr) {
+        if let Some(inner) = &self.inner {
+            inner
+                .send_mtu_exceeded
+                .add(1, &[KeyValue::new("destination", destination.to_string())]);
         }
     }
 

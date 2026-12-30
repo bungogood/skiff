@@ -86,7 +86,8 @@ fn record_handoff<'a>(
     telemetry: &Telemetry,
     multicast: bool,
 ) -> usize {
-    let dropped = matches!(progress, SendProgress::Dropped(_));
+    let mtu_exceeded = progress == SendProgress::MtuExceeded;
+    let dropped = mtu_exceeded || matches!(progress, SendProgress::Dropped(_));
     let sent = matches!(progress, SendProgress::Sent(_));
     let observe = telemetry.enabled() && !dropped;
     let mut retired_bytes = 0;
@@ -95,6 +96,9 @@ fn record_handoff<'a>(
     for outbound in frames {
         let bytes = outbound.frame.len();
         retired_bytes += bytes;
+        if mtu_exceeded {
+            telemetry.send_mtu_exceeded(outbound.destination);
+        }
         if observe && let Some(queued_at) = outbound.queued_at {
             oldest = Some(oldest.map_or(queued_at, |time| time.min(queued_at)));
         }

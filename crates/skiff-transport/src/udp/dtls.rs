@@ -10,7 +10,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use zeroize::Zeroizing;
 
 use super::{
-    SOCKET_BATCH, UdpTransport,
+    SOCKET_BATCH, UdpTransport, message_too_large,
     security::{self, UDP_ENCRYPTION_OVERHEAD, UdpCipher},
 };
 use crate::{
@@ -224,6 +224,7 @@ impl DatagramTransport for DtlsUdp {
             now,
             |_, _, _| Ok(()),
         )? {
+            Some(progress) if progress.mtu_exceeded => Ok(SendProgress::MtuExceeded),
             Some(progress) if progress.sent && !progress.dropped => Ok(SendProgress::Sent(1)),
             Some(_) => Ok(SendProgress::Dropped(1)),
             None => {
@@ -428,6 +429,7 @@ struct Session {
 struct DrainProgress {
     sent: bool,
     dropped: bool,
+    mtu_exceeded: bool,
 }
 
 impl Session {
@@ -460,6 +462,7 @@ impl Session {
             match self.engine.poll_output(&mut output) {
                 Output::Packet(bytes) => match udp.socket().send_to(bytes, peer) {
                     Ok(_) => progress.sent = true,
+                    Err(error) if message_too_large(&error) => progress.mtu_exceeded = true,
                     Err(error)
                         if error.kind() == io::ErrorKind::WouldBlock
                             || error.kind() == io::ErrorKind::Interrupted =>

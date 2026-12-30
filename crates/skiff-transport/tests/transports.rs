@@ -276,6 +276,47 @@ fn portable_udp_sends_and_receives_datagrams() {
 }
 
 #[test]
+fn udp_reports_only_the_oversized_datagram_and_keeps_the_rest_sendable() {
+    let first = UdpSocket::bind(localhost(0)).unwrap();
+    let last = UdpSocket::bind(localhost(0)).unwrap();
+    for socket in [&first, &last] {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+    }
+    let mut sender = UdpTransport::bind(localhost(0)).unwrap();
+    let payload = Frame::from_static(b"okay");
+    // Larger than IPv4 can represent, including on loopback with a large MTU.
+    let oversized = Frame::from(vec![0; 65_536]);
+    let batch = [
+        Datagram {
+            destination: first.local_addr().unwrap(),
+            bytes: &payload,
+        },
+        Datagram {
+            destination: first.local_addr().unwrap(),
+            bytes: &oversized,
+        },
+        Datagram {
+            destination: last.local_addr().unwrap(),
+            bytes: &payload,
+        },
+    ];
+    assert_eq!(sender.try_send(&batch).unwrap(), SendProgress::Sent(1));
+    assert_eq!(
+        sender.try_send(&batch[1..]).unwrap(),
+        SendProgress::MtuExceeded
+    );
+    assert_eq!(sender.try_send(&batch[2..]).unwrap(), SendProgress::Sent(1));
+
+    let mut buffer = [0; 4];
+    for socket in [first, last] {
+        assert_eq!(socket.recv(&mut buffer).unwrap(), payload.len());
+        assert_eq!(&buffer, payload.as_ref());
+    }
+}
+
+#[test]
 fn udp_batches_keep_order_sources_and_truncation_across_receive_calls() {
     let mut sender = UdpTransport::bind(localhost(0)).unwrap();
     let source = sender.socket().local_addr().unwrap();

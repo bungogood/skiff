@@ -68,6 +68,9 @@ when a peer's queue is full or backing off so the next peer can still
 make progress. Transport handoff and drop counters are separate; accepting a
 frame into a TCP queue does not mean it was written to the socket or
 acknowledged by a voter.
+UDP `EMSGSIZE` retires the rejected frame and leaves other sends eligible.
+`skiff.network.send.mtu_exceeded` counts these failures by attempted
+destination. It does not change the cluster's append budget.
 
 V13 frames use CRC32C. Every frame declares the cluster's append budget.
 One or more appends share the same bounded batch

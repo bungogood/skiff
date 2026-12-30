@@ -161,6 +161,14 @@ impl DatagramTransport for UdpTransport {
                     }
                 }
                 Err(Error::WouldBlock) if sent > 0 => break,
+                Err(Error::Io(error)) if message_too_large(&error) => {
+                    // Report the successful prefix before retiring the failed
+                    // datagram at the front of the caller's next offer.
+                    if sent == 0 {
+                        return Ok(SendProgress::MtuExceeded);
+                    }
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -192,6 +200,10 @@ impl DatagramTransport for UdpTransport {
     }
 }
 
+fn message_too_large(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EMSGSIZE)
+}
+
 fn send_to(socket: &UdpSocket, datagrams: &[Datagram<'_>]) -> Result<usize, Error> {
     #[cfg(target_os = "linux")]
     if datagrams.len() > 1 {
@@ -203,7 +215,11 @@ fn send_to(socket: &UdpSocket, datagrams: &[Datagram<'_>]) -> Result<usize, Erro
                 Ok(length) if length == datagram.bytes.len() => break,
                 Ok(_) => return Err(io::Error::other("partial UDP datagram send").into()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent > 0 => {
+                Err(error)
+                    if sent > 0
+                        && (error.kind() == io::ErrorKind::WouldBlock
+                            || message_too_large(&error)) =>
+                {
                     return Ok(sent);
                 }
                 Err(error) => return Err(error.into()),

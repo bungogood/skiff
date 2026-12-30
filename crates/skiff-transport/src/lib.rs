@@ -70,6 +70,8 @@ pub enum SendProgress {
     Queued(usize),
     /// The transport deliberately discarded this frame. Raft may regenerate it.
     Dropped(usize),
+    /// The socket rejected the first frame with `EMSGSIZE`.
+    MtuExceeded,
 }
 
 impl SendProgress {
@@ -78,6 +80,7 @@ impl SendProgress {
     pub const fn count(self) -> usize {
         match self {
             Self::Sent(count) | Self::Queued(count) | Self::Dropped(count) => count,
+            Self::MtuExceeded => 1,
         }
     }
 }

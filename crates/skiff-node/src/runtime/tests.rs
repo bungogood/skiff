@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use skiff_storage::MemoryStorage;
 use skiff_transport::protocol::{self, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
     Datagram, DatagramTransport, Error as TransportError, Frame, ReceivedDatagram, SendProgress,
-    SimulatedNetwork,
+    SimulatedNetwork, UdpTransport,
 };
 
 use super::{
@@ -276,6 +276,35 @@ fn a_dropped_prefix_does_not_stop_the_rest_of_a_send_batch() {
     runtime.flush_outbound().unwrap();
     assert_eq!(runtime.outbound.frames.len(), 1);
     assert_eq!(runtime.outbound.bytes, 30);
+}
+
+#[test]
+fn an_mtu_error_does_not_stop_outbound_progress() {
+    let local = "127.0.0.1:0";
+    let healthy = UdpSocket::bind(local).unwrap();
+    healthy
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut runtime = runtime(UdpTransport::bind(local.parse().unwrap()).unwrap());
+    for (destination, bytes) in [
+        (
+            "127.0.0.1:9102".parse().unwrap(),
+            Frame::from(vec![0; 65_536]),
+        ),
+        (
+            healthy.local_addr().unwrap(),
+            Frame::from_static(b"healthy"),
+        ),
+    ] {
+        runtime
+            .enqueue_packet(destination, bytes, OutboundKind::Append, None)
+            .unwrap();
+    }
+    runtime.flush_outbound().unwrap();
+    let mut reply = [0; 7];
+    assert_eq!(healthy.recv(&mut reply).unwrap(), reply.len());
+    assert_eq!(&reply, b"healthy");
+    assert!(runtime.outbound.frames.is_empty());
 }
 
 #[test]
