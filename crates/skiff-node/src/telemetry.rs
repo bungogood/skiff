@@ -128,18 +128,11 @@ impl Telemetry {
         }
     }
 
-    pub(crate) fn multicast_bytes_sent(
-        &self,
-        live: usize,
-        gap_repair: usize,
-        replay: usize,
-        udp_repair: usize,
-    ) {
+    pub(crate) fn multicast_bytes_sent(&self, live: usize, gap_repair: usize, udp_repair: usize) {
         if let Some(inner) = &self.inner {
             for (kind, bytes) in [
                 ("live", live),
                 ("gap_repair", gap_repair),
-                ("replay", replay),
                 ("udp_repair", udp_repair),
             ] {
                 if bytes != 0 {

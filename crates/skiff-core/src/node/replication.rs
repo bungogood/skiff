@@ -194,19 +194,6 @@ struct AppendRange {
     through: LogIndex,
 }
 
-impl AppendRoute {
-    /// Route one materialized append to its planned destination.
-    #[must_use]
-    pub fn effect(self, message: Message) -> Effect {
-        match self {
-            Self::Peer(recipient) => Effect::Send { recipient, message },
-            Self::MulticastLive => Effect::MulticastAppend(message),
-            Self::MulticastRetry => Effect::MulticastReplay(message),
-            Self::GapRepair(recipient) => Effect::Repair { recipient, message },
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct LiveStream {
     // A leader must be able to send a current-term entry even if its
@@ -215,7 +202,6 @@ pub(super) struct LiveStream {
     sent: LogIndex,
     resolved_live: LogIndex,
     repaired_through: LogIndex,
-    probes: Vec<AppendRange>,
     repairs: Vec<(AppendRange, NodeId)>,
 }
 
@@ -251,25 +237,6 @@ impl LiveStream {
         } else {
             None
         }
-    }
-
-    fn emit_probes(&mut self, log: &LogState, term: Term, effects: &mut VecDeque<Effect>) {
-        self.probes.sort_unstable();
-        let mut through = 0;
-        for range in self.probes.drain(..) {
-            let after = range.after.max(through);
-            if after < range.through {
-                through = range.through;
-                Node::emit_range(
-                    log,
-                    term,
-                    AppendRange { after, through },
-                    AppendRoute::MulticastRetry,
-                    effects,
-                );
-            }
-        }
-        self.repaired_through = self.repaired_through.max(through);
     }
 
     fn emit_repairs(&mut self, log: &LogState, term: Term, effects: &mut VecDeque<Effect>) {
@@ -1135,14 +1102,12 @@ impl Node {
         let term = self.hard_state.current_term;
         let mut available = self.log.replication_index;
         let mut watermark = None;
-        let mut replay = None;
         if let Some(live) = &mut self.multicast {
             if mode == Replicate::Retry {
                 available = available.min(live.start.max(live.sent));
                 watermark = peer
                     .is_none()
                     .then_some(available.min(live.start.max(live.resolved_live)));
-                replay = Some(live);
             } else {
                 if peer.is_some() {
                     return;
@@ -1179,28 +1144,20 @@ impl Node {
             }
             let through = progress.eligible(&self.log, available, window, bytes);
             if let Some(range) = progress.plan_appends(through, mode) {
-                if let Some(live) = &mut replay
-                    && range.after < range.through
-                {
-                    live.probes.push(range);
-                } else {
-                    Self::emit_range(
-                        &self.log,
-                        term,
-                        range,
-                        AppendRoute::Peer(recipient),
-                        effects,
-                    );
-                }
+                Self::emit_range(
+                    &self.log,
+                    term,
+                    range,
+                    AppendRoute::Peer(recipient),
+                    effects,
+                );
             }
         }
-        if let Some(live) = replay {
-            live.emit_probes(&self.log, term, effects);
-        } else if peer.is_none() {
+        if peer.is_none() {
             // Equal appends stay adjacent so unicast can share one encoding.
             effects.make_contiguous()[start..].sort_unstable_by_key(|effect| {
-                if let Effect::Send {
-                    recipient,
+                if let Effect::SendAppend {
+                    route: AppendRoute::Peer(recipient),
                     message:
                         Message::AppendEntries {
                             prev_log_index,
@@ -1244,13 +1201,16 @@ impl Node {
             return;
         };
         if after == through {
-            effects.push_back(route.effect(Message::AppendEntries {
-                term,
-                prev_log_index: after,
-                prev_log_term,
-                leader_commit: log.commit_index,
-                entry: None,
-            }));
+            effects.push_back(Effect::SendAppend {
+                route,
+                message: Message::AppendEntries {
+                    term,
+                    prev_log_index: after,
+                    prev_log_term,
+                    leader_commit: log.commit_index,
+                    entry: None,
+                },
+            });
             return;
         }
         for index in after + 1..=through {
@@ -1258,13 +1218,16 @@ impl Node {
                 return;
             };
             let entry_term = entry.term;
-            effects.push_back(route.effect(Message::AppendEntries {
-                term,
-                prev_log_index: index - 1,
-                prev_log_term,
-                leader_commit: log.commit_index,
-                entry: Some(entry.into_owned()),
-            }));
+            effects.push_back(Effect::SendAppend {
+                route,
+                message: Message::AppendEntries {
+                    term,
+                    prev_log_index: index - 1,
+                    prev_log_term,
+                    leader_commit: log.commit_index,
+                    entry: Some(entry.into_owned()),
+                },
+            });
             prev_log_term = entry_term;
         }
     }

@@ -1091,10 +1091,10 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
     assert_eq!(runtime.node.commit_index(), 1025);
     assert_eq!(runtime.application.applied_index(), 0);
 
-    let election_generation = runtime.election_generation;
+    let election_generation = runtime.timers.election_generation;
     send_simulated_frame(&network, &mut peer, local, &heartbeat);
     runtime.receive().unwrap();
-    assert_eq!(runtime.election_generation, election_generation + 1);
+    assert_eq!(runtime.timers.election_generation, election_generation + 1);
 
     let vote = protocol::encode(&Message::RequestVote {
         term: 2,
@@ -1311,16 +1311,16 @@ fn receive_batch_reports_a_receipt_and_resumes_its_tail_after_sync() {
     }
     runtime.receive().unwrap();
     runtime.receive().unwrap();
-    assert_eq!(runtime.deferred_appends.len(), RECEIVE_BATCH);
+    assert_eq!(runtime.inbound.deferred_appends.len(), RECEIVE_BATCH);
     assert_eq!(runtime.node.log().len(), 2);
     assert_eq!(runtime.node.durable_index(), 0);
 
-    let generation = runtime.election_generation;
+    let generation = runtime.timers.election_generation;
     let heartbeat = protocol::encode(&append(0)).unwrap();
     send_simulated_frame(&network, &mut leader, follower, &heartbeat);
     runtime.receive().unwrap();
-    assert_eq!(runtime.election_generation, generation + 1);
-    assert_eq!(runtime.inbound_appends.len(), 1);
+    assert_eq!(runtime.timers.election_generation, generation + 1);
+    assert_eq!(runtime.inbound.appends.len(), 1);
 
     release.send(()).unwrap();
     while runtime.node.durable_index() < 2 {

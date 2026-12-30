@@ -1,18 +1,17 @@
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId, ProposalError,
-    RecoveredState, Role, Write,
+    AppendRoute, Effect, Entry, Event, HardState, LogRevision, Message, Node, NodeId,
+    ProposalError, RecoveredState, Role, Write,
 };
 
 const NO_EFFECTS: [Effect; 0] = [];
 
 fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Entry>)> {
     effects.iter().filter_map(|effect| {
-        let (Effect::Send { recipient, message }
-        | Effect::Repair {
-            recipient: Some(recipient),
+        let Effect::SendAppend {
+            route: AppendRoute::Peer(recipient) | AppendRoute::GapRepair(Some(recipient)),
             message,
-        }) = effect
+        } = effect
         else {
             return None;
         };
@@ -30,20 +29,8 @@ fn appends(effects: &[Effect]) -> impl Iterator<Item = (NodeId, u64, Option<&Ent
 
 fn live_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
     effects.iter().filter_map(|effect| {
-        let Effect::MulticastAppend(Message::AppendEntries {
-            entry: Some(entry), ..
-        }) = effect
-        else {
-            return None;
-        };
-        Some(entry.index)
-    })
-}
-
-fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
-    effects.iter().filter_map(|effect| {
-        let Effect::Repair {
-            recipient: None,
+        let Effect::SendAppend {
+            route: AppendRoute::MulticastLive,
             message: Message::AppendEntries {
                 entry: Some(entry), ..
             },
@@ -55,11 +42,14 @@ fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
     })
 }
 
-fn replay_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
+fn repair_indexes(effects: &[Effect]) -> impl Iterator<Item = u64> {
     effects.iter().filter_map(|effect| {
-        let Effect::MulticastReplay(Message::AppendEntries {
-            entry: Some(entry), ..
-        }) = effect
+        let Effect::SendAppend {
+            route: AppendRoute::GapRepair(None),
+            message: Message::AppendEntries {
+                entry: Some(entry), ..
+            },
+        } = effect
         else {
             return None;
         };
@@ -395,8 +385,8 @@ fn rejected_append_retries_from_the_follower_supplied_index() {
     );
     let effects = node.step(reject(2, 2, 2));
     let [
-        Effect::Send {
-            recipient: 2,
+        Effect::SendAppend {
+            route: skiff_core::AppendRoute::Peer(2),
             message:
                 Message::AppendEntries {
                     prev_log_index: 1,
@@ -472,7 +462,6 @@ fn multicast_tip_follows_whichever_follower_supplies_the_durable_quorum() {
     let retry = node.step(Event::HeartbeatTimeout);
     assert!(live_indexes(&retry).next().is_none());
     assert!(appends(&retry).all(|(_, _, entry)| entry.is_none_or(|entry| entry.index <= 6)));
-    assert!(replay_indexes(&retry).all(|index| index <= 6));
     assert_eq!(node.commit_index(), 4);
 
     // Now the slower follower finishes one entry at a time. The leader
@@ -604,7 +593,7 @@ fn nine_voters_send_one_copy_of_each_live_and_repair_entry_in_multicast_mode() {
         if multicast {
             assert!(live_indexes(&live).eq(1..=4));
             assert!(repair_indexes(&repairs).eq(2..=3));
-            assert!(replay_indexes(&fallback).next().is_none());
+            assert!(appends(&fallback).all(|(_, _, entry)| entry.is_none()));
             assert_eq!(
                 fallback
                     .iter()
@@ -748,8 +737,8 @@ fn recovery_probe_advertises_only_resolved_live_sends() {
     let watermarks = |node: &mut Node| {
         let effects = node.step(Event::HeartbeatTimeout);
         for recipient in [2, 3] {
-            assert!(effects.contains(&Effect::Send {
-                recipient,
+            assert!(effects.contains(&Effect::SendAppend {
+                route: AppendRoute::Peer(recipient),
                 message: Message::AppendEntries {
                     term: 1,
                     prev_log_index: 0,
@@ -898,7 +887,11 @@ fn selective_repair_keeps_raft_prefix_search_after_election() {
     );
     let term = node.hard_state().current_term;
     let retry = node.step(reject(2, term, 2));
-    assert!(replay_indexes(&retry).eq([2]));
+    assert!(
+        appends(&retry)
+            .filter_map(|(peer, _, entry)| { entry.map(|entry| (peer, entry.index)) })
+            .eq([(2, 2)])
+    );
     node.step(ack(2, term, 2));
     let heartbeat = node.step(Event::HeartbeatTimeout);
     assert!(heartbeat.contains(&Effect::Send {
@@ -933,10 +926,13 @@ fn a_fully_received_window_is_probed_for_a_durable_ack() {
         leader_commit: 0,
         entry: None,
     };
-    assert!(node.step(Event::HeartbeatTimeout).contains(&Effect::Send {
-        recipient: 2,
-        message: probe.clone(),
-    }));
+    assert!(
+        node.step(Event::HeartbeatTimeout)
+            .contains(&Effect::SendAppend {
+                route: AppendRoute::Peer(2),
+                message: probe.clone(),
+            })
+    );
     assert_eq!(node.peer_match_index(2), Some(0));
     assert_eq!(node.commit_index(), 0);
 

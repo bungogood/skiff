@@ -37,6 +37,11 @@ Wire v13 requires freshly bootstrapped voter directories.
    - [ ] Stage segment preparation outside snapshot activation and measure
      the remaining publication pause.
 3. **Bounded send work.**
+   - [x] Give receive, outbound, effect execution, timers, and snapshot
+     activation their own runtime modules. Group receive, send, and timer state.
+   - [x] Use directed prefix search on all transports. Keep multicast for
+     new entries and overlapping gaps. Pack cold read results directly
+     through the shared outbound path.
    - [ ] Replace per-entry send effects and receiver regrouping with bounded
      range work. Keep planned, transport-accepted, received, and durable
      progress distinct. Separate TCP queue drops from socket writes in metrics.

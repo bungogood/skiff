@@ -400,8 +400,8 @@ fn snapshot_only_election_and_below_floor_probe() {
             term: 5,
             position: LogPosition { index: 40, term: 4 },
         }));
-        assert!(effects.contains(&Effect::Send {
-            recipient: 2,
+        assert!(effects.contains(&Effect::SendAppend {
+            route: skiff_core::AppendRoute::Peer(2),
             message: Message::AppendEntries {
                 term: 5,
                 prev_log_index: 40,

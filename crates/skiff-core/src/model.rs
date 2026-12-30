@@ -269,14 +269,8 @@ pub enum Effect {
         term: Term,
         position: LogPosition,
     },
-    /// Publish one new append to the multicast group.
-    MulticastAppend(Message),
-    /// Replay an existing append on the group during retry or prefix search.
-    MulticastReplay(Message),
-    /// Fill a requested gap. Share the append on the group when the gap
-    /// overlaps across voters; otherwise send to the requesting voter.
-    Repair {
-        recipient: Option<NodeId>,
+    SendAppend {
+        route: AppendRoute,
         message: Message,
     },
     ReadColdAppend(ColdAppend),
@@ -292,7 +286,6 @@ pub enum Effect {
 pub enum AppendRoute {
     Peer(NodeId),
     MulticastLive,
-    MulticastRetry,
     /// Directed to one follower, or shared on the group for overlapping gaps.
     GapRepair(Option<NodeId>),
 }

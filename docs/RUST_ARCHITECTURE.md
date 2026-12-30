@@ -52,6 +52,11 @@ ordinary persistence effect queue.
 
 ## Transport
 
+Leader appends use one outbound packetizer. Prefix search is directed to each
+peer on every transport. Multicast sends new entries and can share a repair
+for overlapping follower gaps; a single reported gap is repaired directly.
+The receiver processes all of these as ordinary AppendEntries.
+
 V13 frames use CRC32C. Every frame declares the cluster's append budget.
 One or more appends share the same bounded batch
 layout, with the entry term stored only for inherited entries. UDP delivers a frame per

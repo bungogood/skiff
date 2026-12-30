@@ -417,8 +417,8 @@ fn cold_replication_limits_the_first_window_without_reading_distant_pages() {
     let indexes: Vec<_> = sent
         .into_iter()
         .filter_map(|effect| {
-            if let Effect::Send {
-                recipient: 2,
+            if let Effect::SendAppend {
+                route: skiff_core::AppendRoute::Peer(2),
                 message:
                     Message::AppendEntries {
                         entry: Some(entry), ..
