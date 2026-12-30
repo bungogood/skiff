@@ -22,14 +22,18 @@ Wire v13 requires freshly bootstrapped voter directories.
      and an ordered term/vote write without granting an early reply.
    - [ ] Profile receive allocation bytes, RSS, and CPU on the Linux
      workload, including packed appends and follower catch-up.
-   - [ ] Exercise control progress while application callbacks and cold
-     repair are stalled. Bound remaining per-turn work in the effect and
-     outbound paths.
+   - [x] Exercise heartbeat and term progress during a stalled cold leader
+     repair read. Check that a result cannot send after the leader steps down.
+   - [ ] Exercise control progress while application callbacks are stalled.
+     Bound remaining per-turn work in the effect and outbound paths.
    - [x] Remove filesystem I/O from the shared history-index lock. Check
      that append and segment rotation can finish during a planned cold read.
    - [x] Read archived application batches on a worker. Verify a durable
      vote can proceed during a stalled replay read.
-   - [ ] Take cold replication repair off the Raft transition path.
+   - [x] Move leader-side archived AppendEntries reads onto the history worker.
+   - [ ] Remove the remaining synchronous history lookups from follower
+     prefix checks and snapshot planning. Establish that the Rust reactor
+     implements the modeled nonwaiting queue interface.
    - [ ] Stage segment preparation outside snapshot activation and measure
      the remaining publication pause.
 3. **Bounded send work.**

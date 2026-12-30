@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use skiff_core::{
-    Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term, Timer, Write,
+    ColdAppend, Effect, Entry, Event, LogIndex, Message, Node, NodeId, ProposalError, Role, Term,
+    Timer, Write,
 };
 use skiff_transport::protocol::{self, AppendBatch, MAX_DATAGRAM_BYTES};
 use skiff_transport::{
@@ -18,10 +19,10 @@ use crate::{
     telemetry::Telemetry,
 };
 
+mod history;
 mod persistence;
-mod replay;
+use history::{HistoryReads, ReadKind};
 pub(crate) use persistence::{Persistence, Writer, WriterLimits, max_wal_record_bytes};
-use replay::Replay;
 
 const RECEIVE_BATCH: usize = 64;
 const RECEIVE_WORK: usize = 256;
@@ -228,7 +229,7 @@ pub(crate) struct Runtime<
     inbound_appends: VecDeque<Message>,
     inbound_append_source: NodeId,
     effects: VecDeque<Effect>,
-    replay: Option<Replay>,
+    history: Option<HistoryReads>,
     replay_entries: Vec<Entry>,
     busy_poll: bool,
     append_frame_bytes: usize,
@@ -335,7 +336,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             inbound_appends: VecDeque::new(),
             inbound_append_source: 0,
             effects: VecDeque::new(),
-            replay: None,
+            history: None,
             replay_entries: Vec::new(),
             busy_poll: false,
             append_frame_bytes: config.append_frame_bytes,
@@ -362,11 +363,11 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         self
     }
 
-    pub(crate) fn with_replay<E: fmt::Display>(
+    pub(crate) fn with_history_reads<E: fmt::Display>(
         mut self,
         read: impl FnMut(std::ops::Range<LogIndex>) -> Result<Vec<Entry>, E> + Send + 'static,
     ) -> std::io::Result<Self> {
-        self.replay = Some(Replay::spawn(read)?);
+        self.history = Some(HistoryReads::spawn(read)?);
         Ok(self)
     }
 
@@ -389,12 +390,12 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
 
     fn turn(&mut self, stop: &AtomicBool, next_snapshot: &mut Instant) -> Result<(), RuntimeError> {
         let replay_pending = self.node.applied_index() < self.node.commit_index();
-        self.poll_replay()?;
         for _ in 0..WAL_COMPLETIONS_PER_TURN {
             if !self.poll_storage(Duration::ZERO)? {
                 break;
             }
         }
+        self.poll_history()?;
         self.poll_snapshots()?;
         self.flush_outbound()?;
         let receive_needs_poll = self.receive()?;
@@ -415,6 +416,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
         if replay_pending && !self.replay_in_flight() && !stop.load(Ordering::Relaxed) {
             self.deliver(Event::ResumeApplication)?;
         }
+        self.start_cold_repair()?;
         if self.telemetry.enabled() && now >= *next_snapshot {
             self.observe_metrics();
             *next_snapshot = now + METRICS_SNAPSHOT_INTERVAL;
@@ -686,7 +688,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     fn poll_snapshots(&mut self) -> Result<(), RuntimeError> {
         // Keep the requested application range stable until it completes.
         // In particular, don't wait for reclamation while its reader is busy.
-        if self.replay_in_flight() {
+        if self.history.as_ref().is_some_and(HistoryReads::in_flight) {
             return Ok(());
         }
         if let Some(snapshots) = &mut self.snapshots
@@ -700,16 +702,35 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
     }
 
     fn replay_in_flight(&self) -> bool {
-        self.replay.as_ref().is_some_and(|replay| replay.pending)
+        self.history
+            .as_ref()
+            .is_some_and(|history| history.replay_pending)
     }
 
-    fn poll_replay(&mut self) -> Result<(), RuntimeError> {
-        let Some(replay) = &mut self.replay else {
+    fn start_cold_repair(&mut self) -> Result<(), RuntimeError> {
+        if let Some(history) = &mut self.history {
+            history.start_repair(|repair| self.node.accepts_cold_append(repair))?;
+        }
+        Ok(())
+    }
+
+    fn poll_history(&mut self) -> Result<(), RuntimeError> {
+        let Some(history) = &mut self.history else {
             return Ok(());
         };
-        let Some(result) = replay.poll()? else {
+        let Some(result) = history.poll()? else {
             return Ok(());
         };
+        if let ReadKind::Repair(repair) = result.kind {
+            self.telemetry.repair_read(result.duration);
+            if !self.node.accepts_cold_append(repair) {
+                return Ok(());
+            }
+            let entries = result.entries.map_err(|error| {
+                RuntimeError::new(format!("cold replication read failed: {error}"))
+            })?;
+            return self.send_cold_append(repair, entries);
+        }
         self.telemetry.replay_read(result.duration);
         let entries = result
             .entries
@@ -719,6 +740,61 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
             .apply(&entries)
             .map_err(|error| RuntimeError::caused_by("application", error))?;
         self.deliver(Event::ApplicationCompleted(completed))
+    }
+
+    fn send_cold_append(
+        &mut self,
+        repair: ColdAppend,
+        entries: Vec<Entry>,
+    ) -> Result<(), RuntimeError> {
+        let mut entries = entries.into_iter();
+        let mut previous_term = repair
+            .anchor_term
+            .or_else(|| entries.next().map(|entry| entry.term))
+            .ok_or_else(|| RuntimeError::new("missing cold append predecessor"))?;
+        if repair.after == repair.through {
+            self.effects
+                .push_back(repair.route.effect(Message::AppendEntries {
+                    term: repair.term,
+                    prev_log_index: repair.after,
+                    prev_log_term: previous_term,
+                    leader_commit: repair.leader_commit,
+                    entry: None,
+                }));
+        }
+        for entry in entries {
+            let term = entry.term;
+            self.effects
+                .push_back(repair.route.effect(Message::AppendEntries {
+                    term: repair.term,
+                    prev_log_index: entry.index - 1,
+                    prev_log_term: previous_term,
+                    leader_commit: repair.leader_commit,
+                    entry: Some(entry),
+                }));
+            previous_term = term;
+        }
+        self.queue_effects(None)?;
+        self.flush_outbound()
+    }
+
+    fn apply_range(&mut self, after: LogIndex, through: LogIndex) -> Result<(), RuntimeError> {
+        if self.node.application_uses_history(after)
+            && let Some(history) = &mut self.history
+        {
+            return history.request_replay(after, through);
+        }
+        let entries = self
+            .node
+            .application_entries(after, through, &mut self.replay_entries)
+            .map_err(|error| RuntimeError::new(format!("committed log read failed: {error}")))?;
+        let completed = self
+            .application
+            .apply(entries)
+            .map_err(|error| RuntimeError::caused_by("application", error))?;
+        self.replay_entries.clear();
+        self.step(Event::ApplicationCompleted(completed));
+        Ok(())
     }
 
     fn drain_snapshot_writes(&mut self) -> Result<(), RuntimeError> {
@@ -845,6 +921,15 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     )));
                 }
                 Effect::Persist(write) => write,
+                Effect::ReadColdAppend(append) => {
+                    let history = self.history.as_mut().ok_or_else(|| {
+                        RuntimeError::new("cold append requires a history worker")
+                    })?;
+                    if !history.enqueue_repair(append) {
+                        self.telemetry.rejected_input("cold_repair_backpressure", 1);
+                    }
+                    continue;
+                }
                 Effect::Send { recipient, message } => {
                     let message = if let Some(reply) = receive_reply.as_deref_mut() {
                         let Some(message) = self.defer_append_reply(reply, recipient, message)?
@@ -892,24 +977,7 @@ impl<T: DatagramTransport, S: Persistence, A: Application> Runtime<T, S, A> {
                     continue;
                 }
                 Effect::Apply { after, through } => {
-                    if self.node.application_uses_history(after)
-                        && let Some(replay) = &mut self.replay
-                    {
-                        replay.request(after, through)?;
-                        continue;
-                    }
-                    let entries = self
-                        .node
-                        .application_entries(after, through, &mut self.replay_entries)
-                        .map_err(|error| {
-                            RuntimeError::new(format!("committed log read failed: {error}"))
-                        })?;
-                    let completed = self
-                        .application
-                        .apply(entries)
-                        .map_err(|error| RuntimeError::caused_by("application", error))?;
-                    self.replay_entries.clear();
-                    self.step(Event::ApplicationCompleted(completed));
+                    self.apply_range(after, through)?;
                     continue;
                 }
             };

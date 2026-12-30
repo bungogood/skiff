@@ -70,6 +70,8 @@ instruments! {
         "Time spent loading and decoding WAL history pages", "ns"),
     replay_read_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.replay.read.duration",
         "Time spent reading a committed application batch from the WAL"),
+    repair_read_ns: Histogram<u64> = duration_histogram(meter, "skiff.wal.repair.read.duration",
+        "Time spent reading a cold replication range from the WAL"),
     local_log_index: Gauge<u64> = index_gauge(meter, "skiff.log.local.last.index",
         "Highest accepted local log index, including entries awaiting durability"),
     hot_log_entries: Gauge<u64> = meter
@@ -101,6 +103,12 @@ instruments! {
 }
 
 impl Telemetry {
+    pub(crate) fn repair_read(&self, duration: Duration) {
+        if let Some(inner) = &self.inner {
+            inner.repair_read_ns.record(duration_ns(duration), &[]);
+        }
+    }
+
     pub(crate) fn replay_read(&self, duration: Duration) {
         if let Some(inner) = &self.inner {
             inner.replay_read_ns.record(duration_ns(duration), &[]);

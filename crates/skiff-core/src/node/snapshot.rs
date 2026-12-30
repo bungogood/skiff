@@ -119,6 +119,7 @@ impl Node {
             log.replication_index = index;
             log.durable_index = index;
             log.hot_base = index;
+            log.hot_base_term = plan.anchor.position.term;
             log.hot_base_bytes = plan.anchor.byte_end;
         } else if index > log.hot_base {
             log.discard_hot_prefix(index);

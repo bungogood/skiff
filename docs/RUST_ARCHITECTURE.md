@@ -43,6 +43,12 @@ ordinary persistence effect queue.
    begins with empty state or a restored local snapshot. A new committed
    request can trigger replay of the remaining prefix. External side effects
    need their own replay and retry policy.
+- Cold leader appends also use the history worker. The reactor plans a
+  bounded range using the maximum entry charge, then checks leadership, term,
+  log revision, and retained floor before sending completed work. An
+  overloaded repair queue relies on normal Raft retry. A read completion
+  carries no follower match credit. `skiff.wal.repair.read.duration`
+  records the disk read time.
 
 ## Transport
 
@@ -199,6 +205,7 @@ for proof-only edits, and rerun `verify.sh` after edits to extracted Rust.
 | --- | --- |
 | Transport → core | [TransportContract](../verification/TransportContract.lean): UDP admits complete datagrams; TCP length framing returns a whole sent frame from a frame boundary. Both models supply the same provenance property, which lifts through a shared decoder. Delivery can be lost, delayed, duplicated, or reordered at the core boundary. |
 | Storage → core | [StorageContract](../verification/StorageContract.lean) and [WalPublication](../verification/WalPublication.lean): a completion witnesses an exact stable prefix, and the modeled snapshot root recovers one complete image/WAL pair across publication and reclamation. [DurableVote](../verification/DurableVote.lean) checks the validator shared by memory and disk, and proves one vote per term in a linear history of writes and modeled two-slot recovery. |
+| Reactor handoff | [ReceiptRepair](../verification/ReceiptRepair.lean) checks the extracted cold-repair completion fence and models bounded queue admission: a stalled disk worker does not gate control, and a full network queue returns backpressure. The model assumes nonwaiting queue operations; it does not prove Rust/OS scheduling or reactor latency. |
 | Core | [CommitCertificate](../verification/CommitCertificate.lean) composes the leader's quorum rank and extracted Rust commit calculation: each advance has a majority witnessing the exact prefix in the modeled match history. [Election](../verification/Election.lean) connects granted replies to recorded votes and proves election uniqueness for majorities backed by durable histories. |
 | Election across terms | [LeaderCompleteness](../verification/LeaderCompleteness.lean) proves later leaders retain committed entries given the vote-log evidence in its premises. |
 | Core → client | [ClientContract](../verification/ClientContract.lean) identifies the result on successful apply. Ending the wait without a reply leaves worker progress unchanged: the request may expire in the queue, commit later, or already be committed. Retrying submits a new request. |

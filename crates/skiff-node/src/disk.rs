@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use skiff_core::Node;
+use skiff_core::{Entry, Node};
 use skiff_storage::{Config, FileStorage, VoterStorage};
+use skiff_transport::protocol::APPEND_OVERHEAD_BYTES;
 use skiff_transport::{DatagramTransport, DtlsGroup, DtlsUdp, TcpTransport, UdpTransport};
 
 use crate::VoterError;
@@ -65,6 +67,12 @@ pub(super) fn open<A: Application>(
             .map(|settings| settings.max_bytes.get()),
     )?;
     let node = node
+        .with_cold_append_reads(
+            NonZeroU64::new(Entry::replication_bytes_for(
+                config.append_frame_bytes() - APPEND_OVERHEAD_BYTES,
+            ))
+            .expect("replication charge is nonzero"),
+        )
         .with_replication_window(config.performance.replication_window)
         .with_replication_window_bytes(config.performance.replication_window_bytes)
         .with_uncommitted_bytes(config.performance.uncommitted_bytes);
@@ -83,7 +91,7 @@ pub(super) fn open<A: Application>(
         application,
     )?
     .with_busy_poll(config.performance.busy_poll)
-    .with_replay(read)?;
+    .with_history_reads(read)?;
     if let Some(transfer) = transfer {
         runtime = runtime.with_snapshot_transfer(transfer);
     }

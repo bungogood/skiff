@@ -279,10 +279,32 @@ pub enum Effect {
         recipient: Option<NodeId>,
         message: Message,
     },
+    ReadColdAppend(ColdAppend),
     ResetTimer(Timer),
     /// Apply the requested committed range `(after, through]`.
     Apply {
         after: LogIndex,
         through: LogIndex,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppendRoute {
+    Peer(NodeId),
+    MulticastLive,
+    MulticastRetry,
+    /// Directed to one follower, or shared on the group for overlapping gaps.
+    GapRepair(Option<NodeId>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ColdAppend {
+    pub route: AppendRoute,
+    pub term: Term,
+    pub revision: LogRevision,
+    pub leader_commit: LogIndex,
+    pub after: LogIndex,
+    pub through: LogIndex,
+    /// The snapshot anchor need not have a physical record.
+    pub anchor_term: Option<Term>,
 }

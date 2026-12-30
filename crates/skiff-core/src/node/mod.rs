@@ -16,8 +16,8 @@ use core::cell::Cell;
 use core::num::{NonZeroU32, NonZeroU64};
 
 use crate::{
-    Effect, Entry, Event, HardState, HistoryReadStats, LogHistory, LogIndex, LogPosition, Message,
-    NodeId, Role,
+    ColdAppend, Effect, Entry, Event, HardState, HistoryReadStats, LogHistory, LogIndex,
+    LogPosition, Message, NodeId, Role,
 };
 use election::PendingHardState;
 use log::LogState;
@@ -76,6 +76,27 @@ impl Node {
     pub fn with_replication_window_bytes(mut self, bytes: NonZeroU64) -> Self {
         self.replication_window_bytes = bytes.get();
         self
+    }
+
+    /// Emit asynchronous reads for leader repair of archived WAL entries.
+    /// `max_entry_bytes` must bound the replication charge of every entry.
+    #[must_use]
+    pub fn with_cold_append_reads(mut self, max_entry_bytes: NonZeroU64) -> Self {
+        self.log.cold_entry_bytes = Some(max_entry_bytes);
+        self
+    }
+
+    /// Check a deferred read again before sending its result.
+    #[must_use]
+    pub fn accepts_cold_append(&self, append: ColdAppend) -> bool {
+        self.role() == Role::Leader
+            && self.pending_write.is_none()
+            && log::cold_append_matches(
+                (self.hard_state.current_term, self.log.revision),
+                (append.term, append.revision),
+                self.log.anchor.position.index,
+                append.after,
+            )
     }
 
     /// Bounds admission ahead of commit. A new leader may admit its first

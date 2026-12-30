@@ -18,9 +18,11 @@ pub(super) struct LogState {
     // Entries after the anchor through hot_base live only in durable storage.
     pub(super) anchor: Anchor,
     pub(super) hot_base: LogIndex,
+    pub(super) hot_base_term: Term,
     pub(super) hot_base_bytes: u64,
     pub(super) history: Option<Box<dyn LogHistory>>,
     pub(super) history_error: RefCell<Option<String>>,
+    pub(super) cold_entry_bytes: Option<core::num::NonZeroU64>,
     pub(super) inherited_index: LogIndex,
     pub(super) revision: LogRevision,
     pub(super) replication_index: LogIndex,
@@ -89,13 +91,20 @@ impl LogState {
         if through <= after {
             return through;
         }
-        let end = self.byte_end(after).saturating_add(bytes);
         if after >= self.hot_base {
+            let end = self.byte_end(after).saturating_add(bytes);
             let start = usize::try_from(after - self.hot_base).expect("hot log index fits usize");
             let limit = usize::try_from(through - self.hot_base).expect("hot log index fits usize");
             let fit = self.byte_ends[start..limit].partition_point(|&offset| offset <= end);
             return after + fit.max(1) as LogIndex;
         }
+        if let Some(max_entry) = self.cold_entry_bytes {
+            // Plan a safe window without reading the WAL. Keep the cold
+            // request entirely in the durable archived prefix.
+            let count = (bytes / max_entry).clamp(1, 256);
+            return through.min(self.hot_base).min(after.saturating_add(count));
+        }
+        let end = self.byte_end(after).saturating_add(bytes);
         let history = self.history.as_ref().expect("archived log has a reader");
         let (mut low, mut high) = match history.window_bounds(after, through, end) {
             Ok(bounds) => bounds,
@@ -123,6 +132,9 @@ impl LogState {
         if index == self.anchor.position.index {
             return Some(self.anchor.position.term);
         }
+        if index == self.hot_base {
+            return Some(self.hot_base_term);
+        }
         if let Some(offset) = self.hot_offset(index) {
             return self.entries.get(offset).map(|entry| entry.term);
         }
@@ -148,6 +160,7 @@ impl LogState {
             "cannot truncate the anchor"
         );
         if keep < self.hot_base {
+            self.hot_base_term = self.term_at(keep).unwrap_or(0);
             self.hot_base_bytes = self.byte_end(keep);
             self.hot_base = keep;
         }
@@ -180,6 +193,7 @@ impl LogState {
     pub(super) fn discard_hot_prefix(&mut self, through: LogIndex) {
         let discard = usize::try_from(through - self.hot_base).expect("hot log index fits usize");
         self.hot_base = through;
+        self.hot_base_term = self.entries[discard - 1].term;
         self.hot_base_bytes = self.byte_ends[discard - 1];
         self.entries.drain(..discard);
         self.byte_ends.drain(..discard);
@@ -197,4 +211,13 @@ pub(super) fn can_replace_suffix(
     tail_index: LogIndex,
 ) -> bool {
     retained_term != incoming_term && commit_index < incoming_index && durable_index == tail_index
+}
+
+pub(super) fn cold_append_matches(
+    current: (Term, LogRevision),
+    planned: (Term, LogRevision),
+    retained_floor: LogIndex,
+    after: LogIndex,
+) -> bool {
+    current.0 == planned.0 && current.1 == planned.1 && retained_floor <= after
 }

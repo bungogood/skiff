@@ -49,6 +49,7 @@ pub struct RecoveryScan {
     through: LogIndex,
     byte_end: u64,
     tail_term: Term,
+    previous_term: Term,
     tail_len: usize,
     error: Option<RecoveryError>,
 }
@@ -66,6 +67,7 @@ impl RecoveryScan {
             through: 0,
             byte_end: 0,
             tail_term: 0,
+            previous_term: 0,
             tail_len: 0,
             error: None,
         }
@@ -94,6 +96,7 @@ impl RecoveryScan {
             through: position.index,
             byte_end,
             tail_term: position.term,
+            previous_term: position.term,
             tail_len: 0,
             error,
         }
@@ -140,6 +143,7 @@ impl RecoveryScan {
             Ok(byte_end) => {
                 self.through = index;
                 self.byte_end = byte_end;
+                self.previous_term = self.tail_term;
                 self.tail_term = term;
                 self.tail_len = command_len;
             }
@@ -242,6 +246,7 @@ impl Node {
         let floor = scan.anchor.position.index;
         node.log.anchor = scan.anchor;
         node.log.hot_base = floor;
+        node.log.hot_base_term = scan.anchor.position.term;
         node.log.hot_base_bytes = scan.anchor.byte_end;
         match tail {
             None if durable_index == floor => {}
@@ -252,6 +257,7 @@ impl Node {
                     && entry.command.len() == scan.tail_len =>
             {
                 node.log.hot_base = durable_index - 1;
+                node.log.hot_base_term = scan.previous_term;
                 node.log.hot_base_bytes = scan.byte_end - entry.replication_bytes();
                 node.log.push(entry);
             }

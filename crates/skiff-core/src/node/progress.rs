@@ -92,7 +92,9 @@ impl Node {
         let candidate =
             leader_commit_candidate(self.log.durable_index, matches[matches.len() - quorum]);
         let previous = self.log.commit_index;
-        let candidate_term = if candidate > previous {
+        // This term's entries start after the inherited suffix. A match in
+        // that suffix cannot advance commit and needs no archive lookup.
+        let candidate_term = if candidate > previous && candidate > self.log.inherited_index {
             self.log.term_at(candidate)
         } else {
             None

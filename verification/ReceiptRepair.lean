@@ -31,6 +31,42 @@ theorem rust_retry_spec (durable received : U64) (fresh : Bool) :
   · let after := core.cmp.impls.OrdU64.max durable received
     exact ⟨after, by simp [Skiff.node.receipt.retry_after, after], by simp [after]⟩
 
+theorem rust_cold_append_matches_iff (current planned : U64)
+    (revision plannedRevision : Skiff.model.LogRevision) (floor after : U64) :
+    Skiff.node.log.cold_append_matches (current, revision) (planned, plannedRevision)
+      floor after = .ok true ↔
+    current = planned ∧ revision = plannedRevision ∧ floor.val ≤ after.val := by
+  simp [Skiff.node.log.cold_append_matches,
+    Skiff.model.LogRevision.Insts.CoreCmpPartialEqLogRevision.eq]
+  repeat' split <;> simp_all [UScalar.eq_equiv]
+
+/-- A bounded handoff model. Full or empty queues return immediately in the
+model. Whether Rust/OS operations implement that interface is a separate
+refinement obligation. -/
+structure Handoffs (Work Frame : Type) where
+  disk : Option Work
+  network : Option Frame
+  handled : Nat
+
+def tryOffer (pending : Option α) (item : α) : Option α × Bool :=
+  match pending with
+  | none => (some item, true)
+  | some prior => (some prior, false)
+
+def handleControl (state : Handoffs Work Frame) (reply : Frame) :
+    Handoffs Work Frame × Bool :=
+  let (network, accepted) := tryOffer state.network reply
+  ({ state with network, handled := state.handled + 1 }, accepted)
+
+theorem stalled_disk_does_not_gate_control (job : Work) (reply : Frame) (handled : Nat) :
+    handleControl (⟨some job, none, handled⟩ : Handoffs Work Frame) reply =
+      (⟨some job, some reply, handled + 1⟩, true) := rfl
+
+theorem full_network_returns_backpressure (disk : Option Work) (queued reply : Frame)
+    (handled : Nat) :
+    handleControl (⟨disk, some queued, handled⟩ : Handoffs Work Frame) reply =
+      (⟨disk, some queued, handled + 1⟩, false) := rfl
+
 /-- Sender-side progress for one peer in one leader's log stream. `incarnation`
 changes on receiver restart. A different leader or log stream starts a new `Peer`. -/
 structure Peer where
@@ -204,6 +240,9 @@ example :
 assert_no_sorry initial_valid
 assert_no_sorry rust_received_spec
 assert_no_sorry rust_retry_spec
+assert_no_sorry rust_cold_append_matches_iff
+assert_no_sorry stalled_disk_does_not_gate_control
+assert_no_sorry full_network_returns_backpressure
 assert_no_sorry step_preserves_valid
 assert_no_sorry receipt_never_advances_durability
 assert_no_sorry durability_never_regresses

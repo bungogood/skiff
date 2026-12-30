@@ -1020,8 +1020,7 @@ fn send_simulated_frame(
     network.deliver(packet.id).unwrap();
 }
 
-#[test]
-fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
+fn recovered_disk_voter(last: LogIndex) -> (tempfile::TempDir, FileStorage, Node, Vec<Entry>) {
     let directory = tempfile::tempdir().unwrap();
     let config = Config {
         segment_bytes: 16 * 1024,
@@ -1034,7 +1033,7 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
             voted_for: None,
         })
         .unwrap();
-    let entries: Vec<_> = (1..=1025)
+    let entries: Vec<_> = (1..=last)
         .map(|index| Entry {
             index,
             term: 1,
@@ -1046,6 +1045,12 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
     drop(storage);
 
     let (storage, node) = FileStorage::open_node(directory.path(), config, 1, [2, 3]).unwrap();
+    (directory, storage, node, entries)
+}
+
+#[test]
+fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
+    let (_directory, storage, node, entries) = recovered_disk_voter(1025);
     let mut read = storage.retained_reader();
     let (started, reading) = mpsc::channel();
     let (release, resume) = mpsc::channel();
@@ -1063,7 +1068,7 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
         Telemetry::default(),
     )
     .unwrap()
-    .with_replay(move |range| {
+    .with_history_reads(move |range| {
         started.send(range.clone()).unwrap();
         resume.recv_timeout(timeout).unwrap();
         let batch = read(range)?;
@@ -1113,13 +1118,118 @@ fn blocked_archived_replay_allows_a_durable_vote_before_application_resumes() {
     release.send(()).unwrap();
     let deadline = std::time::Instant::now() + timeout;
     while runtime.replay_in_flight() {
-        runtime.poll_replay().unwrap();
+        runtime.poll_history().unwrap();
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
     assert_eq!(runtime.application.applied_index(), 1024);
     runtime.deliver(Event::ResumeApplication).unwrap();
     assert_eq!(runtime.application.applied_index(), 1025);
+}
+
+#[test]
+fn cold_repair_leaves_control_live_and_discards_a_result_after_step_down() {
+    let (_directory, storage, node, log) = recovered_disk_voter(8);
+    let mut read = storage.retained_reader();
+    let (started, reading) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let network = SimulatedNetwork::default();
+    let local = "127.0.0.1:19201".parse().unwrap();
+    let peer = "127.0.0.1:19202".parse().unwrap();
+    let other = "127.0.0.1:19203".parse().unwrap();
+    let mut runtime = Runtime::new(
+        node.with_cold_append_reads(1500.try_into().unwrap()),
+        network.bind(local).unwrap(),
+        storage,
+        BTreeMap::from([(2, peer), (3, other)]),
+        runtime_config(),
+        Telemetry::default(),
+    )
+    .unwrap()
+    .with_history_reads(move |range| {
+        started.send(range.clone()).unwrap();
+        resume.recv_timeout(timeout).unwrap();
+        read(range)
+    })
+    .unwrap();
+    let receive = |runtime: &mut Runtime<_, _>, message| {
+        runtime
+            .deliver(Event::Received { from: 2, message })
+            .unwrap();
+    };
+    runtime.deliver(Event::Campaign).unwrap();
+    receive(
+        &mut runtime,
+        Message::VoteResponse {
+            term: 2,
+            granted: true,
+        },
+    );
+    receive(
+        &mut runtime,
+        Message::AppendResponse {
+            term: 2,
+            accepted: false,
+            match_index: 0,
+            retry_index: 4,
+        },
+    );
+    runtime.start_cold_repair().unwrap();
+    assert_eq!(reading.recv_timeout(timeout).unwrap(), 3..5);
+    runtime.deliver(Event::HeartbeatTimeout).unwrap();
+    assert!(network.pending().into_iter().any(|packet| {
+        packet.destination == other
+            && matches!(
+                protocol::decode(packet.bytes).unwrap(),
+                Message::AppendEntries {
+                    term: 2,
+                    entry: None,
+                    ..
+                }
+            )
+    }));
+    assert_eq!(runtime.node.take_history_read_stats().pages_loaded, 0);
+
+    for step_down in [false, true] {
+        if step_down {
+            runtime.start_cold_repair().unwrap();
+            assert_eq!(reading.recv_timeout(timeout).unwrap(), 3..5);
+            receive(
+                &mut runtime,
+                Message::AppendResponse {
+                    term: 3,
+                    accepted: false,
+                    match_index: 0,
+                    retry_index: 1,
+                },
+            );
+            assert_eq!(runtime.node.role(), Role::Follower);
+        }
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + timeout;
+        while runtime.history.as_ref().unwrap().in_flight() {
+            runtime.poll_history().unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut sent = Vec::new();
+        for packet in network.pending() {
+            let message = protocol::decode(packet.bytes).unwrap();
+            if packet.destination == peer
+                && let Some(entry) = appended_entry(&message)
+            {
+                sent.push(entry.clone());
+            }
+            network.drop_datagram(packet.id).unwrap();
+        }
+        if step_down {
+            assert_eq!(sent, []);
+        } else {
+            assert_eq!(sent, log[3..4]);
+            runtime.deliver(Event::HeartbeatTimeout).unwrap();
+        }
+    }
 }
 
 #[test]
