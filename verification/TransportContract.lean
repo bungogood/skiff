@@ -23,7 +23,7 @@ theorem Provenance.decode {Frame Message : Type} {sent : List (Nat × Frame)}
   exact List.mem_flatMap.mpr ⟨(source, frame), transport source frame received,
     List.mem_map.mpr ⟨message, decoded, rfl⟩⟩
 
-/-- UDP hands the runtime a bounded datagram and marks truncation.
+/-- UDP discards oversized datagrams before handing complete frames to the runtime.
 Membership models the assumed origin of the datagram under crash faults. -/
 def UdpDelivered (sent : List (Nat × List Nat)) (limit source : Nat)
     (payload : List Nat) : Prop :=

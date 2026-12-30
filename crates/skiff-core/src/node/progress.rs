@@ -4,7 +4,7 @@ use crate::{Effect, Entry, LogIndex, LogRevision};
 
 use super::{
     Node, RoleState,
-    append_ack::{AppendAck, append_ack},
+    append_ack::{AppendAck, append_ack, newly_durable_match},
     commit::{follower_commit_index, leader_commit_candidate, leader_commit_index},
 };
 
@@ -22,7 +22,7 @@ impl Node {
         let context = self.ack_context();
         match &self.role {
             RoleState::Follower(Some(progress)) => {
-                if let Some(matched) = progress.newly_durable_match(previous, index)
+                if let Some(matched) = newly_durable_match(progress.matched, previous, index)
                     && let AppendAck::Send(effect) = append_ack(matched, context)
                 {
                     effects.push_back(effect);

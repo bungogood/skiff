@@ -331,19 +331,6 @@ impl FollowerProgress {
         self.requested_commit = self.requested_commit.max(leader_commit);
     }
 
-    pub(super) fn newly_durable_match(
-        &self,
-        previous: LogIndex,
-        durable: LogIndex,
-    ) -> Option<MatchedAppend> {
-        // Every prefix of the validated match belongs to this leader.
-        let through = self.matched.through.min(durable);
-        (through > previous).then_some(MatchedAppend {
-            through,
-            ..self.matched
-        })
-    }
-
     fn defer_append(&mut self, append: DeferredAppend) {
         let bytes = append.entry.command.len();
         if self.reordered.len() < usize::from(MAX_REORDER_ENTRIES)

@@ -24,7 +24,8 @@ theorem send_iff (matched : MatchedAppend) (context : AckContext)
   | mk role leader current revision durable =>
     cases role <;> cases leader <;> simp [append_ack, lift,
       Skiff.model.LogRevision.Insts.CoreCmpPartialEqLogRevision.eq]
-    all_goals (repeat' split) <;> simp_all [UScalar.eq_equiv] <;> omega
+    (repeat' split) <;> simp_all [UScalar.eq_equiv]
+    omega
 
 theorem accept_durable_iff (completed current : Skiff.model.LogRevision)
     (through durable tail : U64) :
@@ -33,6 +34,26 @@ theorem accept_durable_iff (completed current : Skiff.model.LogRevision)
   simp [Skiff.node.progress.accept_durable,
     Skiff.model.LogRevision.Insts.CoreCmpPartialEqLogRevision.eq]
   repeat' split <;> simp_all [UScalar.eq_equiv]
+
+theorem newly_durable_match_spec (matched : MatchedAppend) (previous durable : U64)
+    (part : MatchedAppend) :
+    newly_durable_match matched previous durable = .ok (some part) ↔
+    part.leader = matched.leader ∧ part.term = matched.term ∧
+      part.revision = matched.revision ∧ previous.val < part.through.val ∧
+      part.through.val = min matched.through.val durable.val := by
+  constructor
+  · intro projected
+    by_cases advances : previous.val < matched.through.val ∧ previous.val < durable.val
+    · simp [newly_durable_match, lift, advances] at projected
+      subst part
+      simpa using advances
+    · simp [newly_durable_match, lift, advances] at projected
+  · rintro ⟨leader, term, revision, advanced, through⟩
+    have advances : previous.val < matched.through.val ∧ previous.val < durable.val := by omega
+    have endIndex : part.through = core.cmp.impls.OrdU64.min matched.through durable :=
+      UScalar.eq_of_val_eq (by simpa using through)
+    cases part
+    simp_all [newly_durable_match, lift]
 
 -- Abstract log history. A recorded match carries a witness for the contents
 -- of the whole prefix. Rust stores its endpoint under the follower's match.
@@ -110,9 +131,36 @@ theorem sent_prefix_is_durable {Entry : Type} {s : LogState Entry} (history : Re
     exact List.prefix_take_iff.mpr ⟨match_prefix, by simpa [watermark, match_length] using covered⟩
   · simpa [through_eq] using match_length
 
+/-- A completion that syncs only part of a recorded match witnesses exactly
+that shorter prefix. Staging a batch does not make the whole batch durable. -/
+theorem sent_newly_durable_prefix_is_durable {Entry : Type} {s : LogState Entry}
+    (history : Reachable s) (matched : PrefixWitness Entry) (recorded : matched ∈ s.recorded)
+    (context : AckContext) (watermark : context.durable.val = s.durable.length)
+    (previous : U64) (part : MatchedAppend)
+    (projected : newly_durable_match matched.request previous context.durable = .ok (some part))
+    (recipient : U32) (term through retry : U64)
+    (sent : append_ack part context =
+      .ok (.Send (.Send recipient (.AppendResponse term true through retry)))) :
+    context.revision = s.revision ∧ matched.entries.take through.val <+: s.durable ∧
+      previous.val < through.val ∧ through.val = min matched.request.through.val context.durable.val := by
+  obtain ⟨_, _, revision, advanced, bounded⟩ :=
+    (newly_durable_match_spec matched.request previous context.durable part).mp projected
+  obtain ⟨current, agrees, length⟩ := (reachable_prefixes history).2 matched recorded
+  let trimmed : PrefixWitness Entry := ⟨part, matched.entries.take part.through.val⟩
+  have fits : part.through.val ≤ matched.entries.length := by omega
+  have recordedPart := history.accept trimmed (revision.trans current)
+    ((List.take_prefix ..).trans agrees) (by simp [trimmed, min_eq_left fits])
+  obtain ⟨_, _, _, _, _, _, _, rfl, _⟩ := (send_iff part context recipient term through retry).mp sent
+  obtain ⟨currentRevision, durable, _⟩ :=
+    sent_prefix_is_durable recordedPart trimmed (by simp) context watermark
+      recipient term part.through retry sent
+  exact ⟨currentRevision, durable, advanced, bounded⟩
+
 assert_no_sorry send_iff
 assert_no_sorry accept_durable_iff
+assert_no_sorry newly_durable_match_spec
 assert_no_sorry reachable_prefixes
 assert_no_sorry sent_prefix_is_durable
+assert_no_sorry sent_newly_durable_prefix_is_durable
 
 end Skiff.AppendAck

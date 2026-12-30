@@ -245,24 +245,30 @@ for proof-only edits, and rerun `verify.sh` after edits to extracted Rust.
 | --- | --- |
 | Transport → core | [TransportContract](../verification/TransportContract.lean): UDP admits complete datagrams; TCP length framing returns a whole sent frame from a frame boundary. Both models supply the same provenance property, which lifts through a shared decoder. Delivery can be lost, delayed, duplicated, or reordered at the core boundary. |
 | Storage → core | [StorageContract](../verification/StorageContract.lean) and [WalPublication](../verification/WalPublication.lean): a completion witnesses an exact stable prefix, and the modeled snapshot root recovers one complete image/WAL pair across publication and reclamation. [DurableVote](../verification/DurableVote.lean) checks the validator shared by memory and disk, and proves one vote per term in a linear history of writes and modeled two-slot recovery. |
-| Reactor handoff | [ReceiptRepair](../verification/ReceiptRepair.lean) checks the extracted cold-repair completion fence and models bounded queue admission: a stalled disk worker does not gate control, and a full network queue returns backpressure. The model assumes nonwaiting queue operations; it does not prove Rust/OS scheduling or reactor latency. |
+| Recovery scan | [Recovery](../verification/Recovery.lean) checks vote and entry validation and proves that accepted scan steps preserve contiguous indexes, term order, and cumulative byte offsets for the records storage supplies. It does not prove that the filesystem scan selects those records. |
+| Reactor handoff | [ReceiptRepair](../verification/ReceiptRepair.lean) checks the extracted leader-side cold-repair fence and receipt index decisions. Its bounded queue model assumes nonwaiting operations; it does not verify Rust/OS scheduling, the follower-side prefix read fence, or reactor latency. |
+| Follower ACK and commit | [AppendAck](../verification/AppendAck.lean) checks the extracted ACK and durable-completion predicates. Given a recorded prefix witness, it proves that a sync covering only part of a matched batch can ACK exactly that durable part. [Progress](../verification/Progress.lean) checks the follower's commit bounds and the suffix replacement predicate. |
 | Core | [CommitCertificate](../verification/CommitCertificate.lean) composes the leader's quorum rank and extracted Rust commit calculation: each advance has a majority witnessing the exact prefix in the modeled match history. [Election](../verification/Election.lean) connects granted replies to recorded votes and proves election uniqueness for majorities backed by durable histories. |
 | Election across terms | [LeaderCompleteness](../verification/LeaderCompleteness.lean) proves later leaders retain committed entries given the vote-log evidence in its premises. |
 | Core → client | [ClientContract](../verification/ClientContract.lean) identifies the result on successful apply. Ending the wait without a reply leaves worker progress unchanged: the request may expire in the queue, commit later, or already be committed. Retrying submits a new request. |
 
 The adapter models assume correct source attribution under the crash-fault
 model and that the filesystem and decoder match their models. They do not
-verify the sockets, filesystem, or complete Rust codec. The extracted
+verify the sockets, filesystem, or complete Rust codec. Snapshot publication
+assumes the file and root sync order; it does not prove that snapshot transfer
+and installation implement that model. The extracted
 [DTLS admission](../verification/DtlsAdmission.lean) checks admission decisions
-separately.
+separately. The receipt model rejects stale feedback when it is labeled with
+an old incarnation; production wire receipts have no incarnation field and
+use term checks and expiry for advisory repair state.
 
 The exact-prefix certificate is historical: each member witnessed a durable
 copy at publication, even when its ACK arrives later. The modeled history
 retains those witnesses through watermark updates and leader appends. The
-remaining Rust proof is to derive that history from reachable
-`Node::step`, `Node::propose`, `Node::resume_append`, and `Node::recover`
-calls under the adapter contracts. The direct core API accepts test-injected
-votes, ACKs, and storage completions (see [the leader quorum
+remaining Rust proof is to derive that history from reachable core
+transitions under the adapter contracts, including `step_with_appends`,
+archived prefix completion, recovery, and snapshot activation. The direct
+core API accepts test-injected votes, ACKs, and storage completions (see [the leader quorum
 tests](../crates/skiff-core/tests/leader_quorum.rs)); those events only carry
 their intended meaning when the adapters supply the corresponding evidence.
 [LogMatching](../verification/LogMatching.lean) connects the follower's

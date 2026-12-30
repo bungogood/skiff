@@ -11,6 +11,20 @@ pub(super) struct MatchedAppend {
     pub(super) through: LogIndex,
 }
 
+pub(super) fn newly_durable_match(
+    matched: MatchedAppend,
+    previous: LogIndex,
+    durable: LogIndex,
+) -> Option<MatchedAppend> {
+    // Every prefix of the validated match belongs to this leader.
+    let through = matched.through.min(durable);
+    if through > previous {
+        Some(MatchedAppend { through, ..matched })
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct AckContext {
     role: Role,
