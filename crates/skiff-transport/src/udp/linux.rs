@@ -83,11 +83,12 @@ pub(super) fn receive_batch(
         }; SOCKET_BATCH];
         // SAFETY: Null pointers and zero lengths are valid initial header values.
         let mut messages: [libc::mmsghdr; SOCKET_BATCH] = unsafe { std::mem::zeroed() };
+        let (receive_slots, _) = buffer.as_chunks_mut::<RECEIVE_SLOT_BYTES>();
         for (((message, iovec), address), slot) in messages
             .iter_mut()
             .zip(&mut iovecs)
             .zip(&mut addresses)
-            .zip(buffer.chunks_exact_mut(RECEIVE_SLOT_BYTES).take(slots))
+            .zip(&mut receive_slots[..slots])
         {
             *iovec = libc::iovec {
                 iov_base: slot.as_mut_ptr().cast(),
