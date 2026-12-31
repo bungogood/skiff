@@ -218,12 +218,25 @@ point-to-point alternative.
 The deterministic harness runs the production event/effect path with
 simulated delivery and in-memory storage. It checks election, commit and
 apply, loss, reordering, partition/heal, restart, and persistence failures.
-File tests cover the WAL separately. Run:
+The seeded test varies delivery order, drops, duplicates, one-way cuts,
+and restarts for both unicast and multicast. It then removes faults and
+requires all three voters to apply the same exact log, including a command
+submitted after healing. Elections and heartbeats are explicit events and
+the seeded test uses inline in-memory sync; scripted tests separately stall
+the writer. File tests cover the real WAL separately. Run:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+```
+
+The workspace run exercises 32 seeds per profile. To replay a failing seed
+or sweep a larger sample:
+
+```sh
+SKIFF_SIM_SEED=17 cargo test -p skiff-node seeded_faults_heal
+SKIFF_SIM_CASES=1024 cargo test -p skiff-node seeded_faults_heal
 ```
 
 ### Lean verification

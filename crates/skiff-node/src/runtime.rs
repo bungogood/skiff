@@ -122,6 +122,8 @@ pub(crate) trait Application {
 #[derive(Debug, Default)]
 pub(crate) struct ContiguousApplication {
     applied: LogIndex,
+    #[cfg(test)]
+    applied_entries: Vec<Entry>,
 }
 
 impl Application for ContiguousApplication {
@@ -144,6 +146,8 @@ impl Application for ContiguousApplication {
         if let Some(entry) = entries.last() {
             self.applied = entry.index;
         }
+        #[cfg(test)]
+        self.applied_entries.extend_from_slice(entries);
         Ok(self.applied)
     }
 }

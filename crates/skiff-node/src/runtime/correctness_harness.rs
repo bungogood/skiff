@@ -19,6 +19,8 @@ use super::{
 };
 use crate::telemetry::Telemetry;
 
+mod seeded;
+
 const NODE_IDS: [NodeId; 3] = [1, 2, 3];
 
 fn encode_initial_appends(leader_commit: LogIndex, entries: &[Entry]) -> Frame {
@@ -282,6 +284,12 @@ impl Harness {
                 "node {id}: applied={applied} apply_requested={apply_requested} commit={commit} durable={durable} tail={tail}"
             );
             assert_eq!(runtime.application.applied_index(), applied);
+            let applied_len = usize::try_from(applied).expect("applied index fits in the log");
+            assert_eq!(
+                runtime.application.applied_entries,
+                node.log()[..applied_len],
+                "node {id} applied different entries"
+            );
             let durable_len = usize::try_from(durable).expect("durable index fits in the log");
             assert_eq!(
                 runtime.storage.recovered_state().unwrap().log,
