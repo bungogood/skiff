@@ -816,7 +816,6 @@ impl Node {
 
     pub(super) fn report_append_progress(&mut self, effects: &mut VecDeque<Effect>) {
         let last = self.last_log_index();
-        let next = last.saturating_add(1);
         let RoleState::Follower(Some(progress)) = &mut self.role else {
             return;
         };
@@ -829,7 +828,15 @@ impl Node {
                 message: Message::AppendReceipt { term, through },
             });
         }
-        // Prefer stopping before the first retained entry. If all later
+        // A multicast repair must start after a prefix this leader can
+        // match. An unverified local suffix may belong to an older leader.
+        let gap_after = if self.multicast.is_some() {
+            through.max(self.log.anchor.position.index)
+        } else {
+            last
+        };
+        let next = gap_after.saturating_add(1);
+        // Prefer stopping before the first buffered entry. If all later
         // bodies were discarded, the observed index itself also needs repair.
         let missing_through = progress
             .reordered
@@ -837,7 +844,7 @@ impl Node {
             .map_or(progress.observed_ahead, |(&buffered, _)| {
                 buffered.saturating_sub(1)
             });
-        if missing_through > last && next > progress.reported_gap {
+        if missing_through > gap_after && next > progress.reported_gap {
             progress.reported_gap = next;
             effects.push_back(Effect::Send {
                 recipient: progress.matched.leader,

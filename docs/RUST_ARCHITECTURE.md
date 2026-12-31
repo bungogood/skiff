@@ -221,9 +221,11 @@ apply, loss, reordering, partition/heal, restart, and persistence failures.
 The seeded test varies delivery order, drops, duplicates, one-way cuts,
 and restarts for both unicast and multicast. It then removes faults and
 requires all three voters to apply the same exact log, including a command
-submitted after healing. Elections and heartbeats are explicit events and
-the seeded test uses inline in-memory sync; scripted tests separately stall
-the writer. File tests cover the real WAL separately. Run:
+submitted after healing. Elections and heartbeats are explicit events.
+Each profile runs with inline sync and with a scheduled disk that can
+delay completions and lose queued writes on restart. Scripted tests
+separately stall the actual writer thread; file tests cover the real WAL
+and constructed crash images. Run:
 
 ```sh
 cargo fmt --all -- --check
@@ -231,8 +233,9 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-The workspace run exercises 32 seeds per profile. To replay a failing seed
-or sweep a larger sample:
+The workspace run exercises 32 seeds per network/disk pair and separately
+retains seed `1180`, which exposed a stuck multicast repair after failover.
+To replay a seed or sweep a larger sample:
 
 ```sh
 SKIFF_SIM_SEED=17 cargo test -p skiff-node seeded_faults_heal

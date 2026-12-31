@@ -9,7 +9,8 @@ The leader also waits for its own WAL to become durable.
 
 - A follower can retain out-of-order appends within its bounded receive window
   and report a missing range. A large jump can reveal a gap without retaining
-  the packet.
+  the packet. Gap requests start after the prefix matched with the current
+  leader, so an older conflicting local suffix cannot block repair.
 - The leader can repair a gap over a directed path or replay to the group when
   several followers need the same range. Status probes help distinguish lost
   data from a lost acknowledgment. Repairs can read older entries by index

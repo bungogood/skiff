@@ -44,11 +44,26 @@ struct PendingFrame {
     message: Message,
 }
 
-struct Harness {
+trait SimulationDisk: Default + Persistence {
+    fn stable(&self) -> &MemoryStorage;
+    fn restart(self) -> Self;
+}
+
+impl SimulationDisk for MemoryStorage {
+    fn stable(&self) -> &MemoryStorage {
+        self
+    }
+
+    fn restart(self) -> Self {
+        MemoryStorage::restart(self)
+    }
+}
+
+struct Harness<S: SimulationDisk = MemoryStorage> {
     network: SimulatedNetwork,
     addresses: BTreeMap<NodeId, SocketAddr>,
     multicast_group: Option<SocketAddr>,
-    nodes: BTreeMap<NodeId, Runtime<SimulatedTransport, MemoryStorage>>,
+    nodes: BTreeMap<NodeId, Runtime<SimulatedTransport, S>>,
     leaders_by_term: BTreeMap<Term, NodeId>,
     committed_log: Vec<Entry>,
 }
@@ -59,6 +74,12 @@ impl Harness {
     }
 
     fn with_voters(voters: &[NodeId], multicast_group: Option<SocketAddr>) -> Self {
+        Self::with_disk(voters, multicast_group)
+    }
+}
+
+impl<S: SimulationDisk> Harness<S> {
+    fn with_disk(voters: &[NodeId], multicast_group: Option<SocketAddr>) -> Self {
         let mut harness = Self {
             network: SimulatedNetwork::default(),
             addresses: voters
@@ -74,21 +95,17 @@ impl Harness {
         harness.nodes = voters
             .iter()
             .copied()
-            .map(|id| (id, harness.open(id, MemoryStorage::default())))
+            .map(|id| (id, harness.open(id, S::default())))
             .collect();
         harness
     }
 
-    fn open(
-        &self,
-        id: NodeId,
-        storage: MemoryStorage,
-    ) -> Runtime<SimulatedTransport, MemoryStorage> {
+    fn open(&self, id: NodeId, storage: S) -> Runtime<SimulatedTransport, S> {
         let peers = peer_map(id, &self.addresses);
         let node = Node::recover(
             id,
             peers.keys().copied(),
-            storage.recovered_state().unwrap(),
+            storage.stable().recovered_state().unwrap(),
         )
         .unwrap();
         let mut transport = self.network.bind(self.addresses[&id]).unwrap();
@@ -292,7 +309,7 @@ impl Harness {
             );
             let durable_len = usize::try_from(durable).expect("durable index fits in the log");
             assert_eq!(
-                runtime.storage.recovered_state().unwrap().log,
+                runtime.storage.stable().recovered_state().unwrap().log,
                 node.log()[..durable_len]
             );
             if node.role() == Role::Leader {
