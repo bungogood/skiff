@@ -224,6 +224,16 @@ impl<S: SimulationDisk> Harness<S> {
     }
 
     fn drain(&mut self) -> Result<(), RuntimeError> {
+        let voters: Vec<_> = self.nodes.keys().copied().collect();
+        self.drain_to(&voters)
+    }
+
+    fn drain_to(&mut self, voters: &[NodeId]) -> Result<(), RuntimeError> {
+        let excluded: Vec<_> = self
+            .addresses
+            .iter()
+            .filter_map(|(voter, &address)| (!voters.contains(voter)).then_some(address))
+            .collect();
         for _ in 0..100 {
             let pending = self.network.pending();
             if pending.is_empty() {
@@ -231,10 +241,13 @@ impl<S: SimulationDisk> Harness<S> {
                 return Ok(());
             }
             for frame in pending {
-                self.network.deliver(frame.id).unwrap();
+                if excluded.contains(&frame.source) {
+                    self.network.drop_datagram(frame.id).unwrap();
+                } else {
+                    self.network.deliver_except(frame.id, &excluded).unwrap();
+                }
             }
-            let voters: Vec<_> = self.nodes.keys().copied().collect();
-            for id in voters {
+            for &id in voters {
                 self.poll(id)?;
             }
         }
@@ -242,18 +255,13 @@ impl<S: SimulationDisk> Harness<S> {
     }
 
     fn drain_partitioned(&mut self, isolated: NodeId) -> Result<(), RuntimeError> {
-        for _ in 0..100 {
-            let Some(frame) = self.pending().into_iter().next() else {
-                self.assert_invariants();
-                return Ok(());
-            };
-            if frame.from == isolated || frame.to == isolated {
-                self.drop(&frame);
-            } else {
-                self.deliver(&frame)?;
-            }
-        }
-        panic!("partitioned network did not settle after 100 deterministic decisions");
+        let voters: Vec<_> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|&id| id != isolated)
+            .collect();
+        self.drain_to(&voters)
     }
 
     fn elect_one(&mut self) -> Result<(), RuntimeError> {

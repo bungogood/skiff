@@ -97,9 +97,9 @@ impl Persistence for DelayedDisk {
 fn follower_quorum_cannot_commit_until_the_leader_syncs() {
     let mut harness = Harness::<DelayedDisk>::with_disk(&NODE_IDS, None);
     harness.campaign(1).unwrap();
-    settle(&mut harness);
+    settle(&mut harness, &NODE_IDS);
     harness.propose(1, b"before faults").unwrap();
-    settle(&mut harness);
+    settle(&mut harness, &NODE_IDS);
 
     harness
         .propose(1, b"leader still waiting for sync")
@@ -116,17 +116,13 @@ fn follower_quorum_cannot_commit_until_the_leader_syncs() {
     assert_eq!(leader.commit_index(), 1);
     harness.restart(1);
     assert_eq!(harness.nodes[&1].node.last_log_index(), 1);
-    heal_and_check(&mut harness);
+    heal_and_check(&mut harness, &NODE_IDS, b"after healing");
 }
 
 #[test]
 fn multicast_repairs_past_an_old_leader_suffix() {
-    replay(
-        1180,
-        Some(GROUP.parse().unwrap()),
-        "inline",
-        exercise_faults::<MemoryStorage>,
-    );
+    let (mut harness, _) = exercise_faults::<MemoryStorage>(1180, Some(GROUP.parse().unwrap()));
+    heal_and_check(&mut harness, &NODE_IDS, b"after healing");
 }
 
 #[test]
@@ -147,8 +143,13 @@ fn seeded_faults_heal_and_preserve_the_applied_log() {
     let group = GROUP.parse().unwrap();
     for seed in seeds {
         for multicast in [None, Some(group)] {
-            replay(seed, multicast, "inline", exercise_faults::<MemoryStorage>);
-            replay(seed, multicast, "delayed", exercise_faults::<DelayedDisk>);
+            replay(
+                seed,
+                multicast,
+                "inline",
+                exercise_recovery::<MemoryStorage>,
+            );
+            replay(seed, multicast, "delayed", exercise_recovery::<DelayedDisk>);
         }
     }
 }
@@ -163,14 +164,28 @@ fn replay(seed: u64, multicast: Option<SocketAddr>, disk: &str, run: fn(u64, Opt
     }
 }
 
-fn exercise_faults<S: SimulationDisk>(seed: u64, multicast: Option<SocketAddr>) {
+fn exercise_recovery<S: SimulationDisk>(seed: u64, multicast: Option<SocketAddr>) {
+    let (mut harness, mut schedule) = exercise_faults::<S>(seed, multicast);
+    let isolated = NODE_IDS[schedule.choose(NODE_IDS.len())];
+    let quorum: Vec<_> = NODE_IDS
+        .into_iter()
+        .filter(|&voter| voter != isolated)
+        .collect();
+    heal_and_check(&mut harness, &quorum, b"while minority is isolated");
+    heal_and_check(&mut harness, &NODE_IDS, b"after healing");
+}
+
+fn exercise_faults<S: SimulationDisk>(
+    seed: u64,
+    multicast: Option<SocketAddr>,
+) -> (Harness<S>, Schedule) {
     let mut schedule = Schedule(seed);
     let mut harness = Harness::<S>::with_disk(&NODE_IDS, multicast);
     harness.campaign(1).unwrap();
-    settle(&mut harness);
+    settle(&mut harness, &NODE_IDS);
     assert_eq!(harness.nodes[&1].node.role(), Role::Leader);
     harness.propose(1, b"before faults").unwrap();
-    settle(&mut harness);
+    settle(&mut harness, &NODE_IDS);
 
     let mut cut = None;
     for step in 0..STEPS {
@@ -216,7 +231,7 @@ fn exercise_faults<S: SimulationDisk>(seed: u64, multicast: Option<SocketAddr>) 
         }
         harness.assert_invariants();
     }
-    heal_and_check(&mut harness);
+    (harness, schedule)
 }
 
 fn deliver_frame<S: SimulationDisk>(
@@ -258,11 +273,11 @@ fn disk_tick<S: SimulationDisk>(harness: &mut Harness<S>, voter: NodeId) -> bool
     completed
 }
 
-fn settle<S: SimulationDisk>(harness: &mut Harness<S>) {
+fn settle<S: SimulationDisk>(harness: &mut Harness<S>, voters: &[NodeId]) {
     for _ in 0..100 {
-        harness.drain().unwrap();
+        harness.drain_to(voters).unwrap();
         let mut completed = false;
-        for voter in NODE_IDS {
+        for &voter in voters {
             harness.poll(voter).unwrap();
             completed |= disk_tick(harness, voter);
         }
@@ -273,54 +288,58 @@ fn settle<S: SimulationDisk>(harness: &mut Harness<S>) {
     panic!("network and disks did not settle");
 }
 
-fn heal_and_check<S: SimulationDisk>(harness: &mut Harness<S>) {
-    let leader = heal_election(harness);
-    harness.propose(leader, b"after healing").unwrap();
+fn heal_and_check<S: SimulationDisk>(
+    harness: &mut Harness<S>,
+    voters: &[NodeId],
+    command: &'static [u8],
+) {
+    let leader = heal_election(harness, voters);
+    harness.propose(leader, command).unwrap();
     for _ in 0..100 {
         harness.heartbeat(leader).unwrap();
-        settle(harness);
+        settle(harness, voters);
         let winner = &harness.nodes[&leader].node;
-        if harness.nodes.values().all(|runtime| {
+        if voters.iter().all(|voter| {
+            let runtime = &harness.nodes[voter];
             runtime.node.log() == winner.log()
                 && runtime.node.applied_index() == winner.last_log_index()
         }) {
             let applied = &harness.nodes[&leader].application.applied_entries;
             assert_eq!(applied, &harness.committed_log);
             assert_eq!(applied.first().unwrap().command.as_ref(), b"before faults");
-            assert_eq!(applied.last().unwrap().command.as_ref(), b"after healing");
+            assert_eq!(applied.last().unwrap().command.as_ref(), command);
             return;
         }
     }
     for (voter, runtime) in &harness.nodes {
         eprintln!("voter {voter}: {:#?}", runtime.node);
     }
-    panic!("healed voters could not apply the same log");
+    panic!("healed voters {voters:?} could not apply the same log");
 }
 
-fn heal_election<S: SimulationDisk>(harness: &mut Harness<S>) -> NodeId {
+fn heal_election<S: SimulationDisk>(harness: &mut Harness<S>, voters: &[NodeId]) -> NodeId {
     for _ in 0..10 {
-        for node in NODE_IDS {
+        for &node in voters {
             harness.heartbeat(node).unwrap();
         }
-        settle(harness);
-        let highest_term = harness
-            .nodes
-            .values()
-            .map(|runtime| runtime.node.hard_state().current_term)
+        settle(harness, voters);
+        let highest_term = voters
+            .iter()
+            .map(|voter| harness.nodes[voter].node.hard_state().current_term)
             .max()
             .unwrap();
-        if let Some((&leader, _)) = harness.nodes.iter().find(|(_, runtime)| {
+        if let Some(&leader) = voters.iter().find(|&voter| {
+            let runtime = &harness.nodes[voter];
             runtime.node.role() == Role::Leader
                 && runtime.node.hard_state().current_term == highest_term
         }) {
             return leader;
         }
         // Once faults stop, let the most up-to-date candidate time out first.
-        let (&candidate, _) = harness
-            .nodes
+        let &candidate = voters
             .iter()
-            .max_by_key(|(_, runtime)| {
-                runtime
+            .max_by_key(|&voter| {
+                harness.nodes[voter]
                     .node
                     .log()
                     .last()
